@@ -27,12 +27,14 @@ class InputContractTest(unittest.TestCase):
 
         self.assertEqual(
             (movie.title, movie.year, movie.media_type, movie.raw_query),
-            ("康斯坦丁", "2005", "movie", "康斯坦丁 2005"),
+            ("康斯坦丁 2005", "", "movie", "康斯坦丁 2005"),
         )
         self.assertEqual(
             (series.title, series.year, series.media_type, series.raw_query),
-            ("康斯坦丁", "2014", "series", "康斯坦丁 2014"),
+            ("康斯坦丁 2014", "", "series", "康斯坦丁 2014"),
         )
+        self.assertEqual(movie.year_alternative, ("康斯坦丁", "2005"))
+        self.assertEqual(series.year_alternative, ("康斯坦丁", "2014"))
 
     def test_nfkc_and_punctuation_keep_the_full_title(self):
         parsed = classify_search_input("《蝙蝠侠：黑暗骑士》")
@@ -99,8 +101,30 @@ class InputContractTest(unittest.TestCase):
     def test_year_is_not_an_ambiguous_bare_number(self):
         parsed = classify_search_input("蝙蝠侠 1989")
 
-        self.assertEqual(parsed.year, "1989")
+        self.assertEqual((parsed.title, parsed.year), ("蝙蝠侠 1989", ""))
+        self.assertEqual(parsed.year_alternative, ("蝙蝠侠", "1989"))
         self.assertFalse(has_ambiguous_bare_number("蝙蝠侠 1989", parsed))
+
+    def test_four_digit_titles_remain_intact_without_explicit_year_syntax(self):
+        for query, title, alternative in (
+            ("1917", "1917", None),
+            ("1917 2019", "1917 2019", ("1917", "2019")),
+            ("Blade Runner 2049 电影", "Blade Runner 2049", ("Blade Runner", "2049")),
+            ("Blade Runner 2099 S01", "Blade Runner 2099", ("Blade Runner", "2099")),
+            ("Blade Runner 2049 2017", "Blade Runner 2049 2017", ("Blade Runner 2049", "2017")),
+        ):
+            with self.subTest(query=query):
+                parsed = classify_search_input(query)
+                self.assertEqual((parsed.title, parsed.year), (title, ""))
+                self.assertEqual(parsed.year_alternative, alternative)
+        self.assertEqual(classify_search_input("Blade Runner 2099 S01").season_number, 1)
+
+    def test_explicit_release_year_is_separate_from_four_digit_title(self):
+        for query in ('Blade Runner 2049 (2017)', '"Blade Runner 2049" 2017'):
+            with self.subTest(query=query):
+                parsed = classify_search_input(query)
+                self.assertEqual((parsed.title, parsed.year), ("Blade Runner 2049", "2017"))
+                self.assertIsNone(parsed.year_alternative)
 
     def test_quoted_pure_number_is_an_explicit_title_not_a_year(self):
         for query in ('"1917"', "“1917”"):

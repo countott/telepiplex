@@ -77,6 +77,111 @@ def wikipedia_result():
 
 
 class WorkDiscoveryTest(unittest.TestCase):
+    def test_four_digit_titles_use_source_titles_and_verified_years(self):
+        entities = {
+            "Q1": {"english_title": "1917", "year": "2019", "media_type": "movie"},
+            "Q2": {"english_title": "Blade Runner", "year": "1982", "media_type": "movie"},
+            "Q3": {"english_title": "Blade Runner 2049", "year": "2017", "media_type": "movie"},
+            "Q4": {"english_title": "Blade Runner 2099", "year": "2026", "media_type": "series"},
+            "Q5": {"english_title": "Blade Runner", "year": "2001", "media_type": "movie"},
+        }
+
+        def wikipedia(payload):
+            language = "zh" if payload["source_queries"]["wikipedia_zh"] else "en"
+            return {"status": "ok", "facts": [
+                {
+                    "wikibase_item": qid, "language": language,
+                    "title": entity["english_title"], "search_rank": position,
+                }
+                for position, (qid, entity) in enumerate(entities.items(), start=1)
+            ]}
+
+        for query, qids in (
+            ("1917", ["Q1"]),
+            ('"1917" 2019 电影', ["Q1"]),
+            ("1917 2019", ["Q1"]),
+            ("Blade Runner 2049 电影", ["Q3"]),
+            ("Blade Runner 2049 2017", ["Q3"]),
+            ("Blade Runner 2049 (1982)", []),
+            ("Blade Runner 2099", ["Q4"]),
+            ("Blade Runner 2099 S01", ["Q4"]),
+            ("Blade Runner 1982", ["Q2"]),
+            ("Blade Runner (1982)", ["Q2"]),
+            ("Blade Runner", ["Q2", "Q5"]),
+        ):
+            with self.subTest(query=query):
+                roots = discover_root_works(
+                    classify_search_input(query), wikipedia,
+                    lambda ids: {qid: entities[qid] for qid in ids if qid in entities},
+                )
+                self.assertEqual([root["qid"] for root in roots], qids)
+                self.assertTrue(all(root["exact_title"] for root in roots))
+
+    def test_year_alternative_reuses_candidates_before_querying_a_shorter_title(self):
+        def resolve(raw_query, initial_qids):
+            calls = []
+
+            def search_wikidata(title):
+                calls.append(title)
+                return initial_qids if title == raw_query else ["Q12"]
+
+            roots = discover_root_works(
+                classify_search_input(raw_query),
+                lambda _payload: {"status": "not_found", "facts": []},
+                lambda qids: {
+                    qid: {"english_title": "1982", "year": "2019", "media_type": "movie"}
+                    for qid in qids if qid == "Q12"
+                },
+                wikidata_search=search_wikidata,
+            )
+            return [root["qid"] for root in roots], calls
+
+        self.assertEqual(resolve("1982 2019", ["Q12"]), (["Q12"], ["1982 2019"]))
+        self.assertEqual(resolve("1982 2019", []), (["Q12"], ["1982 2019", "1982"]))
+
+    def test_wrong_year_does_not_redirect_a_different_year_screen_work(self):
+        entities = {
+            "Q1": {
+                "english_title": "Blade Runner 2049", "year": "2017",
+                "media_type": "movie", "adaptation_ids": ["Q2"],
+            },
+            "Q2": {"english_title": "Blade Runner", "year": "1982", "media_type": "movie"},
+        }
+        for query in ("Blade Runner 2049 (1982)", "Blade Runner 2049 1982"):
+            with self.subTest(query=query):
+                candidates = discover_root_works(
+                    classify_search_input(query),
+                    lambda _payload: {"status": "not_found", "facts": []},
+                    lambda qids: {qid: entities[qid] for qid in qids},
+                    wikidata_search=lambda _title: ["Q1"],
+                )
+                self.assertEqual(candidates, [])
+
+    def test_numbered_titles_quoted_in_the_lead_are_not_identity_aliases(self):
+        def wikipedia(payload):
+            language = "zh" if payload["source_queries"]["wikipedia_zh"] else "en"
+            return {"status": "ok", "facts": [{
+                "wikibase_item": "Q1", "language": language, "search_rank": 1,
+                "title": "Blade Runner 2049", "official_english_title": "Blade Runner 2049",
+                "extract": "Blade Runner 2049 precedes the series \"Blade Runner 2099\".",
+            }]}
+
+        def wikidata(_qids):
+            return {"Q1": {
+                "english_title": "Blade Runner 2049", "year": "2017",
+                "media_type": "movie", "aliases": ["银翼杀手2049"],
+            }}
+
+        self.assertEqual(
+            discover_root_works(classify_search_input("Blade Runner 2099"), wikipedia, wikidata),
+            [],
+        )
+        candidates = discover_root_works(
+            classify_search_input("银翼杀手2049 电影"), wikipedia, wikidata,
+        )
+        self.assertEqual([item["qid"] for item in candidates], ["Q1"])
+        self.assertNotIn("Blade Runner 2099", candidates[0]["aliases"])
+
     def test_transient_wikipedia_failure_retries_the_same_language_once(self):
         calls = []
 

@@ -2,7 +2,7 @@ import asyncio
 from copy import deepcopy
 from unittest.mock import AsyncMock, Mock
 
-from telepiplex_search.content_cache import ContentCache
+from telepiplex_search.content_cache import ContentCache, cache_key, normalized_query
 from telepiplex_search.service import SearchFeature
 from telepiplex_search.series_scope import apply_series_scope
 from tests.test_feature_service import FakeHost, FakeRuntime, series_ranked_search_plan, search_plan
@@ -47,6 +47,27 @@ def test_discovery_cache_keeps_confirmation_rebinds_ids_and_never_caches_failure
             except ValueError:
                 pass
         assert feature._build_uncached_plan.await_count == 4
+    asyncio.run(run())
+
+
+def test_discovery_cache_ignores_candidates_from_old_title_matching():
+    async def run():
+        feature = SearchFeature(config={}, host=FakeHost())
+        query = "Blade Runner 2099"
+        old_key = cache_key({
+            "version": 1, "query": normalized_query(query),
+            "config": feature.config, "lock": None,
+        })
+        feature.content_cache.put("discovery", old_key, search_plan(), 900)
+        feature._build_uncached_plan = AsyncMock(return_value=series_ranked_search_plan())
+
+        await feature._build_plan(query, "first")
+        await feature._build_plan("  Blade Runner 2099 ", "second")
+
+        feature._build_uncached_plan.assert_awaited_once_with(
+            query, "first", locked_identity=None,
+        )
+
     asyncio.run(run())
 
 

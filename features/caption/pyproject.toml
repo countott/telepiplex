@@ -11,3 +11,9 @@ dependencies = ["telepiplex-plugin-sdk==2.4.0", "PyYAML>=6.0.2", "opencc-python-
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[project.scripts]
+telepiplex-subtitle-style = "telepiplex_caption.subtitle_style.cli:main"
+
+[tool.setuptools.package-data]
+"telepiplex_caption.subtitle_style" = ["template.ass"]

@@ -106,6 +106,7 @@ from .enrichment_policy import (
 from .prowlarr_query import (
     build_prowlarr_query,
     build_prowlarr_query_chain,
+    is_latin_or_numeric_title,
 )
 from .prowlarr_waves import plan_prowlarr_waves
 from .source_schedule import SourceRequestKey, SourceScheduler
@@ -134,9 +135,6 @@ from .series_scope import (
     series_scope_options,
 )
 from .work_discovery import build_root_work_search_plan
-
-
-_LATIN = re.compile(r"[A-Za-z]")
 
 
 def _text(value) -> str:
@@ -5220,7 +5218,7 @@ class SearchFeature:
         *,
         locked_identity: tuple[str, str] | None = None,
     ):
-        key = cache_key({"version": 1, "query": normalized_query(raw_query),
+        key = cache_key({"version": 2, "query": normalized_query(raw_query),
                          "config": self.config, "lock": locked_identity})
         cached = self.content_cache.get("discovery", key)
         if cached is not None:
@@ -7139,10 +7137,10 @@ class SearchFeature:
         retrieval = contract.get("retrieval") or {}
         identity = contract.get("identity") or {}
         english = " ".join(str(identity.get("english_title") or "").split())
-        if not english or not _LATIN.search(english):
+        if not is_latin_or_numeric_title(english):
             raise FeatureError(
                 "english_title_missing",
-                "Prowlarr search requires a canonical Latin title",
+                "Prowlarr search requires a canonical Latin or numeric title",
             )
         media_type = str(retrieval.get("media_type") or "")
         scope = str(retrieval.get("scope") or "work")

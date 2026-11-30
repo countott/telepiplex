@@ -20,7 +20,11 @@ OTHER_MEDIA_EXTENSIONS = {
     ".aac", ".ac3", ".dts", ".flac", ".mka", ".mp3", ".wav",
 }
 
-_YEAR = re.compile(r"(?<!\d)(19\d{2}|20\d{2})(?!\d)")
+_PARENTHESIZED_YEAR = re.compile(r"[（(]\s*((?:19|20)\d{2})\s*[）)]")
+_YEAR_AFTER_SCOPE = re.compile(
+    r"(?i)\b(?:S\d{1,2}(?:E\d{1,4})?|Season[ ._-]+\d{1,2})"
+    r"[ ._-]+((?:19|20)\d{2})(?=[ ._-]|$)"
+)
 _EPISODE_START = re.compile(
     r"(?i)(?:\bS\d{1,2}E\d{1,4}\b|\b\d{1,2}x\d{1,4}\b|"
     r"\b(?:S|Season[ ._-]*)\d{1,2}\s*[-–—_.]\s*\d{1,4}\b|"
@@ -45,6 +49,7 @@ _QUALITY_START = re.compile(
     r"bluray|bdrip|remux|hdtv|x26[45]|h[ ._-]*26[45]|hevc|avc|"
     r"aac|dts|ddp?|eac3|atmos|truehd)\b"
 )
+_SOURCE_SUFFIX = re.compile(r"(?i)(?<=\d)[ ._-]+source$")
 _SUBTITLE_SUFFIX_NOISE = re.compile(
     r"(?i)(?:^|[ ._-])(?:chs|cht|chi|sc|tc|gb|big5|zh[ ._-]*(?:cn|tw|"
     r"hans|hant)|eng|en|jpn|ja|kor|ko|fre|fra|fr|ger|deu|de|spa|"
@@ -200,16 +205,33 @@ def parse_auxiliary_video_marker(
     )
 
 
+def marked_release_year(value: str) -> int | None:
+    """Use explicit year syntax while leaving bare title numbers intact."""
+    value = unicodedata.normalize("NFKC", value)
+    parenthesized = _PARENTHESIZED_YEAR.findall(value)
+    if parenthesized and not _PARENTHESIZED_YEAR.sub("", value).strip(" ._-"):
+        return None
+    years = set(parenthesized) | set(_YEAR_AFTER_SCOPE.findall(value))
+    return int(years.pop()) if len(years) == 1 else None
+
+
+def strip_release_source_suffix(value: str) -> str:
+    return _SOURCE_SUFFIX.sub("", value)
+
+
 def _filename_title(fact: FileFact) -> tuple[str, int | None]:
     value = unicodedata.normalize("NFKC", PurePosixPath(fact.basename).stem)
-    year_match = _YEAR.search(value)
-    year = int(year_match.group(1)) if year_match else None
-    value = re.sub(r"[（(]\s*(?:19|20)\d{2}\s*[）)]", " ", value)
+    value = strip_release_source_suffix(value)
+    if numeric_title := _PARENTHESIZED_YEAR.fullmatch(value.strip()):
+        return numeric_title.group(1), None
+    year = marked_release_year(value)
+    if year is not None:
+        value = _PARENTHESIZED_YEAR.sub(" ", value)
     cut_points = [
         match.start()
         for match in (
-            _YEAR.search(value),
             _EPISODE_START.search(value),
+            _YEAR_AFTER_SCOPE.search(value),
             _AUXILIARY_VIDEO_MARKER.search(value),
             _QUALITY_START.search(value),
             _SUBTITLE_SUFFIX_NOISE.search(value),

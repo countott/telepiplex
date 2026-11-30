@@ -171,18 +171,18 @@ def _get(
 
 def _classification(title: str, extract: str) -> tuple[str, str]:
     text = f"{title} {extract}"
-    numeric_title = re.match(
-        r"^\s*((?:19|20)\d{2})(?=\s|$|[\(（])",
-        title,
+    qualifier = re.search(r"\s*[(（]([^()（）]+)[)）]\s*$", title)
+    work_title = title[:qualifier.start()] if qualifier else title
+    qualified_year = (
+        re.match(
+            r"\s*((?:19|20)[0-9]{2})\s*(?:年\s*)?"
+            r"(?:film|movie|(?:television|tv|web)\s+series|电影|電影|电视剧|電視劇|剧集|劇集)\s*$",
+            qualifier.group(1), re.IGNORECASE,
+        )
+        if qualifier else None
     )
-    year_text = text
-    if numeric_title:
-        start, end = numeric_title.span(1)
-        year_text = f"{title[:start]} {title[end:]} {extract}"
-    year_match = re.search(
-        r"(?<!\d)(19\d{2}|20\d{2})(?!\d)",
-        year_text,
-    )
+    intro = re.sub(rf"^[《“\"'\s]*{re.escape(work_title)}", "", extract, count=1, flags=re.I)
+    year_match = qualified_year or re.search(r"(?<!\d)((?:19|20)[0-9]{2})(?!\d)", intro)
     lowered = text.casefold()
     lowered_title = title.casefold()
     series_signals = (

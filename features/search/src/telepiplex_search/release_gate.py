@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 
 _TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 _YEAR = re.compile(r"^(?:19|20)\d{2}$")
+_PARENTHESIZED_YEAR = re.compile(r"(?:^|[\s._-])\(\s*((?:19|20)\d{2})\s*\)(?=$|[\s._-])")
 _SPECIAL_WORDS = {
     "special",
     "specials",
@@ -21,7 +22,7 @@ _SPECIAL_WORDS = {
     "bonus",
     "bonuses",
 }
-_RELEASE_WORDS = {
+_SCOPE_WORDS = {
     "complete",
     "collection",
     "series",
@@ -31,6 +32,25 @@ _RELEASE_WORDS = {
     "全集",
     "全剧",
     "全季",
+}
+_SCOPE_NUMBER = re.compile(
+    r"(?:s\d{1,2}(?:e\d{1,3})*|e\d{1,3}|\d{1,2}x\d{1,3}|\d{1,3})"
+)
+_EDITION_WORDS = {
+    "directors",
+    "director",
+    "cut",
+    "extended",
+    "unrated",
+    "theatrical",
+    "remastered",
+    "criterion",
+    "imax",
+}
+_YEAR_PREFIX_WORDS = _SCOPE_WORDS | _EDITION_WORDS | {"to"}
+_RELEASE_WORDS = {
+    *_SCOPE_WORDS,
+    *_EDITION_WORDS,
     "web",
     "webrip",
     "webdl",
@@ -78,15 +98,6 @@ _RELEASE_WORDS = {
     "proper",
     "repack",
     "internal",
-    "directors",
-    "director",
-    "cut",
-    "extended",
-    "unrated",
-    "theatrical",
-    "remastered",
-    "criterion",
-    "imax",
 }
 _WHOLE_SERIES = re.compile(
     r"(?i)\b(?:complete(?:[ ._-]+series)?|full[ ._-]+series|"
@@ -133,19 +144,26 @@ def _text(value) -> str:
     )
 
 
-def _tokens(value: str) -> tuple[str, ...]:
+def _token_matches(value: str) -> tuple[re.Match[str], ...]:
     value = re.sub(r"^(?:\s*\[[^\]]+\]\s*)+", "", _text(value))
-    return tuple(token.casefold() for token in _TOKEN.findall(value))
+    return tuple(_TOKEN.finditer(value))
+
+
+def _tokens(value: str) -> tuple[str, ...]:
+    return tuple(match.group().casefold() for match in _token_matches(value))
 
 
 def _identity_aliases(contract: dict) -> tuple[tuple[str, ...], ...]:
     identity = contract.get("identity") or {}
-    values = [
+    primary_titles = (
         identity.get("english_title"),
         identity.get("official_english_title"),
         identity.get("romanized_original_title"),
         identity.get("canonical_search_title"),
         identity.get("original_title"),
+    )
+    values = [
+        *primary_titles,
         *((identity.get("aliases") or []) if isinstance(
             identity.get("aliases"), list
         ) else []),
@@ -153,25 +171,24 @@ def _identity_aliases(contract: dict) -> tuple[tuple[str, ...], ...]:
             identity.get("query_titles"), list
         ) else []),
     ]
-    retrieval = contract.get("retrieval") or {}
-    retrieval_queries = retrieval.get("queries")
-    if not isinstance(retrieval_queries, list):
-        retrieval_queries = []
-    for retrieval_query in [retrieval.get("query"), *retrieval_queries]:
-        values.append(re.sub(
-            r"(?i)\bS\d{1,2}(?:E\d{1,3})?\b",
-            " ",
-            str(retrieval_query or ""),
-        ))
-    aliases = []
+    # A short alias ending before a number in an official title would let a
+    # different numbered work use that number as release metadata.
+    truncated_titles = set()
+    for value in primary_titles:
+        tokens = _tokens(value)
+        truncated_titles.update(
+            tokens[:index]
+            for index, token in enumerate(tokens)
+            if index and _YEAR.fullmatch(token)
+        )
+    aliases = set()
     for value in values:
         if isinstance(value, dict):
             value = value.get("name") or value.get("title")
         alias = _tokens(value)
-        if alias and alias not in aliases:
-            aliases.append(alias)
-    aliases.sort(key=lambda item: (-len(item), item))
-    return tuple(aliases)
+        if alias and alias not in truncated_titles:
+            aliases.add(alias)
+    return tuple(sorted(aliases, key=lambda item: (-len(item), item)))
 
 
 def _is_release_marker(token: str) -> bool:
@@ -186,10 +203,9 @@ def _is_release_marker(token: str) -> bool:
 
 
 def _identity_match(
-    title: str,
+    release_tokens: tuple[str, ...],
     aliases: tuple[tuple[str, ...], ...],
 ) -> tuple[bool, tuple[int, int], str]:
-    release_tokens = _tokens(title)
     for alias in aliases:
         if len(alias) > len(release_tokens):
             continue
@@ -200,6 +216,33 @@ def _identity_match(
             continue
         return True, (0, len(alias)), "identity:" + " ".join(alias)
     return False, (0, 0), ""
+
+
+def _release_years(
+    matches: tuple[re.Match[str], ...],
+    release_tokens: tuple[str, ...],
+    alias_span: tuple[int, int],
+) -> tuple[str, ...]:
+    end = alias_span[1]
+    last_title_token = matches[end - 1]
+    years = {
+        match.start(1): match.group(1)
+        for match in _PARENTHESIZED_YEAR.finditer(
+            last_title_token.string, last_title_token.end(),
+        )
+    }
+    for index in range(end, len(release_tokens)):
+        token = release_tokens[index]
+        if _YEAR.fullmatch(token):
+            years[matches[index].start()] = token
+        elif (
+            token not in _YEAR_PREFIX_WORDS
+            and not _SCOPE_NUMBER.fullmatch(token)
+            and release_tokens[index - 1:index + 2] != ("director", "s", "cut")
+        ):
+            # Only clearly marked years can follow technical tags and groups.
+            break
+    return tuple(years[position] for position in sorted(years))
 
 
 def _contains_special_content(
@@ -386,7 +429,7 @@ def _aired_years(
 
 
 def _year_rejection(
-    years: set[str],
+    years: tuple[str, ...],
     *,
     target_scope: str,
     expected_year: str,
@@ -397,7 +440,7 @@ def _year_rejection(
     if target_scope == "movie":
         if not years:
             return "missing_year"
-        if expected_year and expected_year not in years:
+        if expected_year and years[0] != expected_year:
             return "year_mismatch"
         return ""
     if not years or target_scope == "episode":
@@ -410,7 +453,7 @@ def _year_rejection(
         )
         return (
             "year_mismatch"
-            if verified and years.isdisjoint(verified)
+            if verified and verified.isdisjoint(years)
             else ""
         )
     if target_scope == "whole_series":
@@ -554,8 +597,10 @@ def gate_releases(items: list[dict], contract: dict) -> ReleaseGateResult:
         seen.add(key)
 
         title = _text(item.get("title"))
+        matches = _token_matches(title)
+        release_tokens = tuple(match.group().casefold() for match in matches)
         identity_match, alias_span, identity_evidence = _identity_match(
-            title,
+            release_tokens,
             aliases,
         )
         if not identity_match:
@@ -565,9 +610,8 @@ def gate_releases(items: list[dict], contract: dict) -> ReleaseGateResult:
                 False, "unknown", (), (), False, (), reason
             ))
             continue
-        years = set(re.findall(r"(?<!\d)(?:19|20)\d{2}(?!\d)", title))
         year_rejection = _year_rejection(
-            years,
+            _release_years(matches, release_tokens, alias_span),
             target_scope=target_scope,
             expected_year=expected_year,
             contract=contract,

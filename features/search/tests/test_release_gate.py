@@ -56,6 +56,178 @@ def series_contract(
 
 
 class ReleaseGateTest(unittest.TestCase):
+    def test_numeric_movie_title_is_not_a_release_year(self):
+        contract = {
+            "identity": {"english_title": "1917", "year": "2019"},
+            "retrieval": {
+                "media_type": "movie",
+                "scope": "movie",
+                "queries": ["1917 2019"],
+            },
+        }
+        result = gate_releases(
+            [
+                release("[Group2026] 1917.(2019).1080p.BluRay", "a"),
+                release("1917.1080p.BluRay", "b"),
+                release("1917.1080p.BluRay-Group2019", "c"),
+                release("1917.2020.1080p.BluRay", "d"),
+                release("1917.2019.1080p.Group2026", "e"),
+            ],
+            contract,
+        )
+
+        self.assertEqual([item["title"] for item in result.eligible], [
+            "[Group2026] 1917.(2019).1080p.BluRay",
+            "1917.2019.1080p.Group2026",
+        ])
+        self.assertEqual(result.rejection_counts, {
+            "missing_year": 2,
+            "year_mismatch": 1,
+        })
+
+    def test_numbered_movie_matches_its_own_release_year(self):
+        contract = {
+            "identity": {"english_title": "Blade Runner 2049", "year": "2017"},
+            "retrieval": {
+                "media_type": "movie",
+                "scope": "movie",
+                "queries": ["Blade Runner 2049 2017"],
+            },
+        }
+        result = gate_releases(
+            [
+                release("Blade.Runner.2049.2017.1080p.BluRay", "a"),
+                release("Blade.Runner.2049.2049.1080p.BluRay", "b"),
+                release("Blade.Runner.2099.2017.1080p.BluRay", "c"),
+            ],
+            contract,
+        )
+
+        self.assertEqual([item["title"] for item in result.eligible], [
+            "Blade.Runner.2049.2017.1080p.BluRay",
+        ])
+        self.assertEqual(result.rejection_counts, {
+            "identity_mismatch": 1,
+            "year_mismatch": 1,
+        })
+
+    def test_movie_year_can_follow_an_identified_edition(self):
+        for title, year, releases in (
+            ("1917", "2019", ("1917.IMAX.2019.1080p",)),
+            ("Blade Runner", "1982", (
+                "Blade.Runner.Directors.Cut.1982.1080p",
+                "Blade.Runner.Director’s.Cut.1982.1080p",
+                "Blade.Runner.Remastered.1982.1080p",
+            )),
+        ):
+            with self.subTest(title=title):
+                contract = {
+                    "identity": {"english_title": title, "year": year},
+                    "retrieval": {"media_type": "movie", "scope": "movie"},
+                }
+
+                result = gate_releases(
+                    [release(item, suffix) for item, suffix in zip(releases, "abc")],
+                    contract,
+                )
+
+                self.assertEqual(tuple(item["title"] for item in result.eligible), releases)
+                self.assertEqual(result.rejection_counts, {})
+
+    def test_retrieval_query_does_not_supply_release_identity(self):
+        contract = series_contract(scope="whole_series", expected_seasons=(1,))
+        contract["retrieval"]["queries"] = ["The Office Wife"]
+
+        result = gate_releases(
+            [release("The.Office.Wife.S01.1080p", "a")], contract,
+        )
+
+        self.assertEqual(result.eligible, ())
+        self.assertEqual(result.rejection_counts, {"identity_mismatch": 1})
+
+    def test_movie_year_cannot_disguise_a_sequel_or_series_release(self):
+        contract = {
+            "identity": {"english_title": "Blade Runner", "year": "1982"},
+            "retrieval": {"media_type": "movie", "scope": "movie"},
+        }
+        result = gate_releases(
+            [
+                release("Blade.Runner.1982.2160p.BluRay", "a"),
+                release("Blade.Runner.2049.1982.2160p.BluRay", "b"),
+                release("Blade.Runner.1982.S01.2160p.WEB-DL", "c"),
+                release("Blade.Runner.1982.S01E01.2160p.WEB-DL", "d"),
+                release("Blade.Runner.1982.1992.Directors.Cut.2160p.BluRay", "e"),
+            ],
+            contract,
+        )
+
+        self.assertEqual([item["title"] for item in result.eligible], [
+            "Blade.Runner.1982.2160p.BluRay",
+            "Blade.Runner.1982.1992.Directors.Cut.2160p.BluRay",
+        ])
+        self.assertEqual(result.rejection_counts, {
+            "scope_mismatch": 2,
+            "year_mismatch": 1,
+        })
+
+    def test_numbered_series_title_and_explicit_years_are_independent(self):
+        for scope in ("whole_series", "season"):
+            with self.subTest(scope=scope):
+                contract = series_contract(
+                    scope=scope, expected_seasons=(1,), season=1,
+                )
+                contract["identity"] = {
+                    "official_english_title": "Blade Runner 2099",
+                    "year": "2026",
+                    "aliases": ["Blade Runner"],
+                }
+                contract["items"][0]["aired"] = "2026-11-30"
+                titles = [
+                    "Blade.Runner.2099.S01.2160p.AMZN.WEB-DL.DV.HDR10+.DDP5.1.Atmos.H265.MP4-BTM",
+                    "Blade.Runner.2099.2026.S01.2160p",
+                    "Blade.Runner.2099.S01.2025.2160p",
+                    "Blade.Runner.2049.2017.1080p.BluRay",
+                    "Blade.Runner.2099.S01.2160p.Group2025",
+                    "Blade.Runner.2099.S01.2025p",
+                    "Blade.Runner.2099.S01.1080p.(2025).WEB-DL",
+                    "Blade.Runner.2099.S01.1080p.(2026).WEB-DL",
+                ]
+
+                result = gate_releases(
+                    [release(title, suffix) for title, suffix in zip(titles, "abcdefgh")],
+                    contract,
+                )
+
+                self.assertEqual([item["title"] for item in result.eligible], [
+                    titles[0], titles[1], titles[4], titles[5], titles[7],
+                ])
+                self.assertEqual(result.rejection_counts, {
+                    "identity_mismatch": 1,
+                    "year_mismatch": 2,
+                })
+
+    def test_short_alias_does_not_accept_other_numbered_works(self):
+        contract = series_contract(
+            scope="episode", expected_seasons=(1,), season=1, episode=1,
+        )
+        contract["identity"] = {
+            "official_english_title": "Blade Runner 2099",
+            "year": "2026",
+            "aliases": ["Blade Runner"],
+        }
+
+        result = gate_releases(
+            [
+                release("Blade.Runner.2099.S01E01.1080p", "a"),
+                release("Blade.Runner.2049.S01E01.1080p", "b"),
+                release("Blade.Runner.S01E01.1080p", "c"),
+            ],
+            contract,
+        )
+
+        self.assertEqual(len(result.eligible), 1)
+        self.assertEqual(result.rejection_counts, {"identity_mismatch": 2})
+
     def test_veep_s01_passes_root_identity_and_season_scope(self):
         contract = series_contract(
             scope="season",

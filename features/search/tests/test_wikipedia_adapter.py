@@ -260,6 +260,17 @@ class WikipediaAdapterTest(unittest.TestCase):
             ),
             ("2019", "movie"),
         )
+        self.assertEqual(
+            _classification(
+                "Blade Runner 2099",
+                "Blade Runner 2099 is a 2026 American television series.",
+            ),
+            ("2026", "series"),
+        )
+        self.assertEqual(
+            _classification("Blade Runner 2099", "Blade Runner 2099 is a television series."),
+            ("", "series"),
+        )
 
     def test_conflicting_animation_and_movie_signals_leave_type_unknown(self):
         self.assertEqual(

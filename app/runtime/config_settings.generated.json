@@ -279,7 +279,7 @@
       }
     },
     "search": {
-      "version": "2.12.0",
+      "version": "2.12.1",
       "config_schema_version": 2,
       "defaults": {
         "category_folder": [
@@ -771,7 +771,7 @@
       }
     },
     "rename": {
-      "version": "2.5.0",
+      "version": "2.5.1",
       "config_schema_version": 2,
       "defaults": {
         "category_folder": [

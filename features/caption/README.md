@@ -42,6 +42,27 @@ ASS 中极少量无法显示的 OP／ED 单字特效（有效时间语法、`Eff
 
 缺少视频时长、FPS 或完整发布信息时，不能确认相应兼容性；无视频时会报告 `video_timing_unverified`。时码结构与视频时长检查不等于逐句对白同步，`timing_verified` 不会被自动设为真。这些自动检查也不替代翻译准确性的人工审校。存在非零 Shooter 延迟且未应用校正的字幕会拒绝。候选检查有上限，达到上限会说明结果只是已检查候选中的最优项。
 
+## ASS 样式整理工具
+
+`telepiplex_caption.subtitle_style` 提供可由 Caption 和存量整理调用的 ASS 处理模块。命令行在本地分析源文件，按审过的事件决定生成独立副本。
+
+```sh
+telepiplex-subtitle-style inspect Movie.chi.ass > inspection.json
+telepiplex-subtitle-style propose Movie.chi.ass --base-url "$TELEPIPLEX_SUBTITLE_AI_BASE_URL" \
+  --model "$TELEPIPLEX_SUBTITLE_AI_MODEL" > decisions.json
+# 审查 decisions.json 里的分类和证据后生成副本
+telepiplex-subtitle-style render Movie.chi.ass --decisions decisions.json --output preview/Movie.chi.ass
+telepiplex-subtitle-style batch /path/to/read-only-samples --decisions-dir decisions --output-dir preview
+```
+
+从源码运行时可用 `PYTHONPATH=features/caption/src python3 -m telepiplex_caption.subtitle_style` 代替命令。AI 接入使用支持 Chat Completions 的 API 地址，凭据由 `TELEPIPLEX_SUBTITLE_AI_API_KEY` 提供。只有主动运行 `propose` 才会将候选事件及部分上下文交给配置的模型。模型返回可复核的角色与依据，用户也可按 `inspect` 的候选手工填写决定。新入库接线可在 Caption 已选字幕与首次上传之间调用同一模块。
+
+决定文件保存 `source_sha256`、`rules_version`、`template_sha256` 和 `decisions`。每个决定填写 `event_ids`、`role`、`evidence`。既有单事件双语需填写 `language_boundary`，从 1 开始数原文的硬换行。批量决定文件与源目录结构一致，在原文件名后追加 `.json`，例如 `Title/Title.chi.ass.json`。
+
+可给 `propose` 加 `--event 63` 限定候选，重复传入可选多条。确认有效布局尺寸后使用 `--layout 1920x1080`，确认无 BOM 的旧字幕编码后可用 `--encoding gb18030` 或 `--encoding big5`。手工决定分别通过 `layout_res` 和 `source_encoding` 保留这些输入。
+
+试转逐份核对源哈希，采用随包版本的 ASS 模板。双语合并校验时间、图层和边距，保留各语言内容及换行。缺少必要分辨率、内联样式可能覆盖新样式、存在未知语义或受保护特效的事件保留原样。首版处理已确认的普通文本样式，清理演职员、改字和写回媒体库均需独立审核；命令行输出用于比对的副本和记录。
+
 ## 免费来源与实际边界
 
 1.3.0 保留 18 个适配器，默认采用“精简常用”方案，按作品类型、授权与可用输入选择来源。免费个人 Key 可后补；不调用付费下载、AI 翻译或转写服务。接入数量不等于独立字幕库存数或随时可自动下载的站点数。

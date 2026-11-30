@@ -16,6 +16,11 @@ _DISAMBIGUATION_SUFFIX = re.compile(
 )
 
 
+def is_latin_or_numeric_title(title: str) -> bool:
+    title = title.strip()
+    return bool(re.search(r"[A-Za-z]", title) or re.fullmatch(r"[0-9]+", title))
+
+
 def _clean_title(value: str) -> str:
     title = _DISAMBIGUATION_SUFFIX.sub("", str(value or ""))
     title = re.sub(r"[^\w%]+", " ", title, flags=re.UNICODE)
@@ -121,7 +126,7 @@ def build_prowlarr_query_chain(
     if foreign_work:
         latin_titles = [
             title for title in titles
-            if re.search(r"[A-Za-z]", str(title or ""))
+            if is_latin_or_numeric_title(str(title or ""))
         ]
         if not latin_titles:
             raise ValueError("foreign_search_title_missing")

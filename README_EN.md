@@ -278,8 +278,8 @@ The v3 main YAML stores directory references, shared credentials and one automat
 | Host | `3.11.0` |
 | SDK | `2.4.0` |
 | `download` | `2.4.0` |
-| `search` | `2.12.0` |
-| `rename` | `2.5.0` |
+| `search` | `2.12.1` |
+| `rename` | `2.5.1` |
 | `sync` | `2.1.4` |
 | `caption` | `1.4.0` |
 

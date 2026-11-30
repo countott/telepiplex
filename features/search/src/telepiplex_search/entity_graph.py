@@ -23,9 +23,10 @@ def _text(value) -> str:
 
 def normalize_title(value) -> str:
     value = unicodedata.normalize("NFKC", _text(value)).casefold()
-    value = re.sub(r"(?<!\d)(?:19\d{2}|20\d{2})(?!\d)", " ", value)
     value = re.sub(
-        r"[\(（]\s*(?:电影|電影|film|movie|电视剧|電視劇|series)\s*[\)）]$",
+        r"\(\s*(?:(?:19|20)\d{2}\s*年?\s*)?"
+        r"(?:电影|電影|film|movie|电视剧|電視劇|剧集|劇集|"
+        r"tv\s+series|television\s+series|web\s+series|series|miniseries|anime)\s*\)$",
         "",
         value,
     )

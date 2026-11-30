@@ -1,8 +1,11 @@
+import pytest
+
 from telepiplex_rename.file_facts import (
     build_file_facts,
     parse_file_evidence,
 )
 from telepiplex_rename.content_probe import build_metadata_probe
+from telepiplex_rename.file_groups import build_provisional_groups
 
 
 def _facts(*nodes):
@@ -41,7 +44,7 @@ def test_veep_year_is_qualifier_not_part_of_title_key():
     assert subtitle_evidence.directory_hints == ("also-wrong",)
 
 
-def test_release_year_and_source_tag_are_not_part_of_title_identity():
+def test_unmarked_four_digit_suffix_survives_provisional_identity():
     fact = _facts({
         "file_id": "raw-movie",
         "relative_path": "任意目录/Raw.Movie.2024.Source.mkv",
@@ -50,9 +53,82 @@ def test_release_year_and_source_tag_are_not_part_of_title_identity():
 
     evidence = parse_file_evidence(fact)
 
-    assert evidence.title_candidates == ("Raw Movie",)
-    assert evidence.title_key == "rawmovie"
-    assert evidence.year_hint == 2024
+    assert evidence.title_candidates == ("Raw Movie 2024",)
+    assert evidence.title_key == "rawmovie2024"
+    assert evidence.year_hint is None
+
+
+@pytest.mark.parametrize(("filename", "query", "year_hint"), [
+    ("1917.mkv", "1917", ""),
+    ("1917.2019.1080p.mkv", "1917 2019", "2019"),
+    ("Blade.Runner.2049.2017.2160p.mkv", "Blade Runner 2049 2017", "2017"),
+    ("Blade.Runner.2099.S01E01.2160p.mkv", "Blade Runner 2099", ""),
+    ("Blade Runner 2099 (2026) S01E01.mkv", "Blade Runner 2099 (2026)", "2026"),
+    ("Silver Horizon 2099 2102 S01E01.mkv", "Silver Horizon 2099 2102", ""),
+    ("Raw.Movie.2024.Source.mkv", "Raw Movie 2024", "2024"),
+])
+def test_probe_preserves_numbered_titles_for_metadata_search(filename, query, year_hint):
+    probe = build_metadata_probe({
+        "resource_name": filename,
+        "file_tree": [{"relative_path": filename}],
+    })
+
+    assert probe["identity_query"] == query
+    assert query in probe["identity_candidates"]
+    assert probe["year_hint"] == year_hint
+    assert not probe["requires_recovery"]
+
+
+def test_provisional_groups_do_not_merge_distinct_numbered_filename_titles():
+    names = (
+        "1917.mkv",
+        "1917.2019.1080p.mkv",
+        "Blade.Runner.2049.2017.2160p.mkv",
+        "Blade.Runner.2099.S01E01.2160p.mkv",
+        "Blade Runner 2099 (2026) S01E02.mkv",
+    )
+    facts = _facts(*({"file_id": name, "relative_path": name} for name in names))
+    groups = build_provisional_groups([parse_file_evidence(fact) for fact in facts])
+
+    assert {group.title_key: group.source_ids for group in groups} == {
+        "1917": (names[0],),
+        "19172019": (names[1],),
+        "bladerunner20492017": (names[2],),
+        "bladerunner2099": (names[4], names[3]),
+    }
+
+
+def test_probe_does_not_discard_numbered_title_on_prefix_majority():
+    probe = build_metadata_probe({
+        "resource_name": "Blade Runner",
+        "file_tree": [{"relative_path": filename} for filename in (
+            "Blade.Runner.S01E01.mkv",
+            "Blade.Runner.S01E02.mkv",
+            "Blade.Runner.2099.S01E03.mkv",
+        )],
+    })
+
+    assert probe["identity_query"] == ""
+    assert probe["query_confidence"] == "low"
+    assert probe["requires_recovery"]
+    assert "identity_conflict" in probe["recovery_reasons"]
+    assert set(probe["identity_candidates"]) == {"Blade Runner", "Blade Runner 2099"}
+
+
+def test_probe_keeps_consensus_with_marked_year_and_release_markers():
+    probe = build_metadata_probe({
+        "resource_name": "Veep",
+        "file_tree": [{"relative_path": filename} for filename in (
+            "Veep.S07E01.mkv",
+            "Veep.S07E02.1080p.mkv",
+            "Veep (2012) S07E03.mkv",
+        )],
+    })
+
+    assert probe["identity_query"] == "Veep"
+    assert probe["query_confidence"] == "high"
+    assert probe["year_hint"] == "2012"
+    assert not probe["requires_recovery"]
 
 
 def test_video_and_subtitle_keep_independent_filename_identity():

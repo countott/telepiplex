@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+import unicodedata
 from dataclasses import dataclass
 from urllib.parse import parse_qs, unquote, urlparse
 
@@ -12,7 +13,7 @@ from .query_normalization import (
     normalize_query_text,
 )
 from .search_query import extract_douban_subject_id
-from .search_resolution import parse_search_intent, quoted_numeric_title
+from .search_resolution import parse_search_intent
 
 
 @dataclass(frozen=True)
@@ -45,13 +46,15 @@ class ParsedInput:
     urls: tuple[str, ...] = ()
     fallback_title: str = ""
     reason: str = ""
+    year_alternative: tuple[str, str] | None = None
 
 
 _TRAILING_BARE_NUMBER = re.compile(r"(?<!\d)(\d{1,3})\s*$")
-_LEADING_QUOTED_NUMERIC_TITLE = re.compile(
-    r'^\s*(?:"(?P<ascii>(?:19|20)\d{2})"|'
-    r'“(?P<curly>(?:19|20)\d{2})”)'
-    r'(?=\s|$)'
+_RELEASE_YEAR = re.compile(r"(?:19|20)[0-9]{2}")
+_TRAILING_RELEASE_YEAR = re.compile(rf"\s+({_RELEASE_YEAR.pattern})$")
+_PARENTHESIZED_YEAR = re.compile(rf"\(\s*({_RELEASE_YEAR.pattern})\s*年?\s*\)")
+_LEADING_QUOTED_TITLE = re.compile(
+    r'^\s*(?:"([^"]+)"|“([^”]+)”|《([^》]+)》)(?=\s|\(|$)'
 )
 _MEDIA_TYPE_TOKEN = re.compile(
     r"(?i)(?<!\S)"
@@ -377,25 +380,19 @@ def classify_search_input(raw_query: str) -> ParsedInput:
             reason="natural_language_not_supported",
         )
 
-    leading_numeric_match = _LEADING_QUOTED_NUMERIC_TITLE.match(
-        collapsed_query
-    )
-    leading_numeric_title = (
-        (
-            leading_numeric_match.group("ascii")
-            or leading_numeric_match.group("curly")
-        )
-        if leading_numeric_match
-        else ""
-    )
-    explicit_numeric_title = quoted_numeric_title(collapsed_query)
-    raw_query = (
-        explicit_numeric_title
-        or normalize_query_text(collapsed_query)
-    )
-    intent = parse_search_intent(
-        collapsed_query if explicit_numeric_title else raw_query
-    )
+    input_text = unicodedata.normalize("NFKC", collapsed_query)
+    quoted = _LEADING_QUOTED_TITLE.match(input_text)
+    quoted_title = ""
+    if quoted:
+        suffix = normalize_query_text(input_text[quoted.end():])
+        intent = parse_search_intent(suffix)
+        qualifiers = _MEDIA_TYPE_TOKEN.sub(" ", intent["title"]).strip()
+        if not qualifiers or _RELEASE_YEAR.fullmatch(qualifiers):
+            quoted_title = normalize_query_text(
+                next(value for value in quoted.groups() if value)
+            )
+    if not quoted_title:
+        intent = parse_search_intent(normalize_query_text(input_text))
     scope = str(intent.get("scope") or "movie_or_series")
     if scope == "movie_or_series":
         scope = "work"
@@ -412,30 +409,32 @@ def classify_search_input(raw_query: str) -> ParsedInput:
         title = _MEDIA_TYPE_TOKEN.sub(" ", title)
     if scope in {"whole_series", "season", "episode"}:
         media_type = "series"
-    year = str(intent.get("year") or "").strip()
-    if leading_numeric_title:
-        remainder = collapsed_query[leading_numeric_match.end():]
-        release_year = re.search(
-            r"(?<!\d)((?:19|20)\d{2})(?!\d)",
-            remainder,
-        )
-        if release_year:
-            year = release_year.group(1)
-            title = leading_numeric_title
-    if year:
-        title = re.sub(
-            rf"(?<!\d){re.escape(year)}(?!\d)",
-            " ",
-            title,
-        )
     title = " ".join(title.split())
+    year = ""
+    year_alternative = None
+    if quoted_title:
+        year, title = title, quoted_title
+    else:
+        parentheses = list(_PARENTHESIZED_YEAR.finditer(input_text))
+        if parentheses:
+            marked_year = parentheses[-1]
+            suffix = parse_search_intent(
+                normalize_query_text(input_text[marked_year.end():])
+            )
+            marker = re.search(rf"\s+{marked_year.group(1)}\s*年?$", title)
+            if marker and not _MEDIA_TYPE_TOKEN.sub(" ", suffix["title"]).strip():
+                title, year = title[:marker.start()], marked_year.group(1)
+        if not year and (trailing_year := _TRAILING_RELEASE_YEAR.search(title)):
+            year_alternative = title[:trailing_year.start()], trailing_year.group(1)
     normalized_raw_query = " ".join(
         item for item in (title, year) if item
     )
     numeric_tokens = []
-    match = _TRAILING_BARE_NUMBER.search(raw_query)
+    match = _TRAILING_BARE_NUMBER.search(title)
     if match and not (
-        intent.get("year")
+        quoted_title
+        or year
+        or year_alternative
         or intent.get("season_number") is not None
         or intent.get("episode_number") is not None
     ):
@@ -450,6 +449,7 @@ def classify_search_input(raw_query: str) -> ParsedInput:
         season_number=intent.get("season_number"),
         episode_number=intent.get("episode_number"),
         numeric_tokens=tuple(numeric_tokens),
+        year_alternative=year_alternative,
     )
 
 

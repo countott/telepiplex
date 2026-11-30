@@ -10,8 +10,10 @@ import unicodedata
 
 from .file_facts import (
     build_file_facts,
+    marked_release_year,
     parse_auxiliary_video_marker,
     parse_file_evidence,
+    strip_release_source_suffix,
 )
 
 
@@ -141,6 +143,9 @@ def _identity_query_value(raw_value: str) -> str:
     value = _VIDEO.sub("", value)
     value = _SUBTITLE.sub("", value)
     value = _SITE_PREFIX.sub("", value)
+    value = strip_release_source_suffix(value)
+    if numeric_title := re.fullmatch(r"\s*[（(]((?:19|20)\d{2})[）)]\s*", value):
+        return numeric_title.group(1)
     value = re.sub(r"^\s*[（(](?:19|20)\d{2}[）)]\s*", "", value)
     bracket_identity = _bracket_release_identity(value)
     if bracket_identity:
@@ -222,7 +227,7 @@ def _bracket_identity_candidates(groups: list[str]) -> list[str]:
 
 
 def _is_numeric_identity(value: str) -> bool:
-    return bool(re.fullmatch(r"\d{1,3}", " ".join(_text(value).split())))
+    return bool(re.fullmatch(r"\d{1,4}", " ".join(_text(value).split())))
 
 
 def _is_usable_identity(value: str, *, allow_numeric: bool = False) -> bool:
@@ -237,7 +242,7 @@ def _is_usable_identity(value: str, *, allow_numeric: bool = False) -> bool:
         return False
     if re.fullmatch(r"[0-9a-f]{12,}", normalized):
         return False
-    if re.fullmatch(r"\d{1,3}", normalized) and not allow_numeric:
+    if _is_numeric_identity(normalized) and not allow_numeric:
         return False
     if re.fullmatch(r"(?i)S\d{1,4}E\d{1,4}(?:E\d{1,4})*", normalized):
         return False
@@ -248,8 +253,6 @@ def _is_usable_identity(value: str, *, allow_numeric: bool = False) -> bool:
         "aac", "audio", "big", "cht", "chs", "dual", "dub", "eng",
         "esp", "gb", "ing", "jpn", "multi", "sub", "subs", "ukr",
     }:
-        return False
-    if re.fullmatch(r"[（(]?(?:19|20)\d{2}[）)]?", normalized):
         return False
     return True
 
@@ -321,11 +324,12 @@ def _file_identity_consensus(
         counts = Counter(_identity_key(candidate) for candidate in candidates)
         normalized, count = counts.most_common(1)[0]
         if count != len(candidates):
+            # An unmarked numeric suffix can name a different work. Explicit
+            # years and release markers are already removed from these keys.
             if count > len(candidates) / 2 and all(
-                _identity_key(candidate).startswith(
-                    _identity_key(normalized)
-                )
-                for candidate in candidates
+                key.startswith(normalized)
+                and not key.removeprefix(normalized)[:1].isdigit()
+                for key in counts
             ):
                 return next(
                     candidate
@@ -344,7 +348,7 @@ def _file_identity_consensus(
         candidate = _identity_query_value(PurePosixPath(path).name)
         if _is_usable_identity(candidate) or (
             _is_numeric_identity(candidate)
-            and _has_strong_file_identity_evidence(path)
+            and (len(candidate) == 4 or _has_strong_file_identity_evidence(path))
         ):
             filename_candidates.append(candidate)
     filename_consensus, filename_conflict = consensus(
@@ -539,11 +543,8 @@ def _probe_identity_contract(
 
     def add(source: str, candidate: str, relative_path: str = "") -> None:
         candidate = " ".join(_text(candidate).split())
-        allow_numeric = source.startswith("filename")
-        if not (
-            _is_usable_identity(candidate, allow_numeric=allow_numeric)
-            or (allow_numeric and _is_numeric_identity(candidate))
-        ):
+        allow_numeric = source.startswith("filename") or candidate == identity_query
+        if not _is_usable_identity(candidate, allow_numeric=allow_numeric):
             return
         key = _identity_key(candidate)
         if key and not any(_identity_key(item) == key for item in candidates):
@@ -624,6 +625,29 @@ def _probe_identity_contract(
     }
 
 
+def _identity_year_hint(
+    payload: dict, paths: list[str], identity_query: str, shape: str,
+) -> str:
+    title_key = _identity_key(identity_query)
+    if not title_key:
+        return ""
+    source_names = [_root_name(payload), *(PurePosixPath(path).name for path in paths[:8])]
+    marked_years = set()
+    for source_name in source_names:
+        if _identity_key(_identity_query_value(source_name)) != title_key:
+            continue
+        stem = _SUBTITLE.sub("", _VIDEO.sub("", source_name))
+        if year := marked_release_year(stem):
+            marked_years.add(year)
+    if marked_years:
+        return str(marked_years.pop()) if len(marked_years) == 1 else ""
+    # Preserve a legacy movie lookup hint without removing it from the title.
+    if shape == "movie":
+        if match := re.search(r"\S\s+((?:19|20)\d{2})$", identity_query):
+            return match.group(1)
+    return ""
+
+
 def build_metadata_probe(payload: dict) -> dict:
     """Return a root identity query and a separate, bounded content shape."""
 
@@ -690,21 +714,10 @@ def build_metadata_probe(payload: dict) -> dict:
         identity_paths,
         identity_query,
     )
-    year_match = re.search(
-        r"(?<!\d)(19\d{2}|20\d{2})(?!\d)",
-        " ".join((
-            _text(_root_name(payload)),
-            identity_query,
-            *(
-                _text(PurePosixPath(path).name)
-                for path in identity_paths[:8]
-            ),
-        )),
-    )
     return {
         "identity_query": identity_query,
         **identity_contract,
-        "year_hint": year_match.group(1) if year_match else "",
+        "year_hint": _identity_year_hint(payload, identity_paths, identity_query, shape),
         "content_shape": shape,
         "observed_seasons": sorted(seasons),
         "observed_episodes": [{

@@ -2936,7 +2936,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
                     item["resource_name"]
                     for item in feature.inventory_sessions[(10, 123)]["pending"]
                 ],
-                ["English Movie", "Raw Movie"],
+                ["English Movie", "Raw Movie 2024"],
             )
 
     async def test_inventory_scan_paginates_past_one_thousand_tree_nodes(self):
@@ -4452,6 +4452,38 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             "/Downloads/Movie.2024.mkv",
         )
 
+    async def test_direct_download_sends_unambiguous_numeric_title_evidence(self):
+        host = FakeHost()
+        feature = RenameFeature(
+            config={"unorganized_path": "/Unorganized", "storage_timeout": 3},
+            host=host,
+        )
+        runtime = FakeRuntime()
+        feature.bind_runtime(runtime)
+        await feature.download_completed({
+            "event_id": "event-numbered-title",
+            "payload": {
+                "job_id": "job-numbered-title", "selected_path": "/Movies",
+                "user_id": 123, "chat_id": 10,
+                "operation_id": "op-numbered-title", "operation_revision": 2,
+                "final_path": "/Downloads/1917.mkv", "resource_name": "1917.mkv",
+                "file_tree": [{
+                    "name": "1917.mkv",
+                    "relative_path": "1917.mkv",
+                    "path": "/Downloads/1917.mkv",
+                    "is_dir": False,
+                    "size": 1000,
+                }],
+            },
+        })
+        await runtime.wait()
+
+        self.assertEqual(host.metadata_payload["query"], "1917")
+        probe = host.metadata_payload["probe"]
+        self.assertEqual(probe["identity_candidates"], ["1917"])
+        self.assertEqual(probe["year_hint"], "")
+        self.assertEqual(probe["content_shape"], "movie")
+
     @patch("telepiplex_rename.query_recovery.recover_query_with_ai")
     async def test_low_confidence_probe_recovers_before_search_metadata(
         self, ai_mock
@@ -5878,9 +5910,9 @@ class FeatureSourceContractTest(unittest.TestCase):
         )
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
-        self.assertEqual(manifest["version"], "2.5.0")
+        self.assertEqual(manifest["version"], "2.5.1")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
-        self.assertIn('version = "2.5.0"', project)
+        self.assertIn('version = "2.5.1"', project)
         self.assertIn('telepiplex-plugin-sdk==2.4.0', project)
 
     def test_inventory_command_is_visible_and_config_command_is_hidden(self):
@@ -5896,8 +5928,8 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/rename-2.5.0.tpx", source)
-        self.assertNotIn("dist/rename-2.5.0.tpx", source)
+        self.assertIn("/tmp/rename-2.5.1.tpx", source)
+        self.assertNotIn("dist/rename-2.5.1.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

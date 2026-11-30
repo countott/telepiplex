@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from typing import Callable
@@ -19,6 +20,7 @@ from .errors import SearchPlanningError
 
 _CJK = re.compile(r"[\u3400-\u9fff]")
 _LEAD_QUOTED_TITLE = re.compile(r"[《“\"]([^》”\"]+)[》”\"]")
+_YEAR_SHAPED_TOKEN = re.compile(r"(?<!\d)(?:19|20)[0-9]{2}(?!\d)")
 
 
 def _text(value) -> str:
@@ -34,11 +36,17 @@ def _unique(values) -> list[str]:
     return result
 
 
+def _has_numbered_title(title: str) -> bool:
+    title = unicodedata.normalize("NFKC", title)
+    return title.isdecimal() or bool(_YEAR_SHAPED_TOKEN.search(title))
+
+
 def _lead_title_aliases(page: dict) -> list[str]:
     lead = _text(page.get("extract"))[:800]
     return _unique(
         match.group(1)
         for match in _LEAD_QUOTED_TITLE.finditer(lead)
+        if not _has_numbered_title(match.group(1))
     )
 
 
@@ -306,6 +314,9 @@ def _discover_root_works(
     looked_up = _wikidata_lookup_with_retry(wikidata_lookup, zh_qids)
     entities = dict(looked_up) if isinstance(looked_up, dict) else {}
     expected_title = normalize_title(parsed.title)
+    alternate_title, alternate_year = parsed.year_alternative or ("", "")
+    normalized_alternate = normalize_title(alternate_title)
+    numbered_title = _has_numbered_title(parsed.title)
 
     def normalized_titles(qid: str, entity: dict) -> set[str]:
         pages = pages_by_qid.get(qid) or ()
@@ -315,6 +326,7 @@ def _discover_root_works(
             *(entity.get("aliases") or ()),
             *(page.get("title") for page in pages),
             *(page.get("canonical_title") for page in pages),
+            *(page.get("official_english_title") for page in pages),
             *(
                 title
                 for page in pages
@@ -323,9 +335,20 @@ def _discover_root_works(
             *(alias for page in pages for alias in page.get("aliases") or ()),
         ))
         return {
-            normalize_title(value) for value in values
-            if normalize_title(value)
+            normalized for value in values
+            if (normalized := normalize_title(value))
         }
+
+    def title_match_rank(qid: str, entity: dict) -> int:
+        titles = normalized_titles(qid, entity)
+        if expected_title in titles:
+            return 0
+        if (
+            normalized_alternate in titles
+            and _text(entity.get("year"))[:4] == alternate_year
+        ):
+            return 1
+        return 2
 
     def wikipedia_best_rank(qid: str) -> int:
         return min(
@@ -341,7 +364,8 @@ def _discover_root_works(
         if expected_title in titles:
             return True
         return bool(
-            wikipedia_best_rank(qid) == 1
+            not numbered_title
+            and wikipedia_best_rank(qid) == 1
             and expected_title
             and any(
                 title.startswith(expected_title)
@@ -362,11 +386,32 @@ def _discover_root_works(
                 _wikidata_lookup_with_retry(wikidata_lookup, missing)
             )
 
-    search_qids: list[str] = []
-    if wikidata_search is not None:
+    seed_qids = list(pages_by_qid)
+
+    def add_search_results(found) -> None:
+        missing = []
+        for raw_qid in found or ():
+            qid = _text(raw_qid).upper()
+            if (
+                qid.startswith("Q")
+                and qid[1:].isdigit()
+                and qid not in seed_qids
+            ):
+                seed_qids.append(qid)
+                if qid not in entities:
+                    missing.append(qid)
+        if missing:
+            entities.update(
+                _wikidata_lookup_with_retry(wikidata_lookup, missing)
+            )
+
+    if title_future is not None:
         admitted_wikipedia = any(
             _structurally_eligible(parsed, entities.get(qid) or {})
-            and ranked_wikipedia_admitted(qid)
+            and (
+                ranked_wikipedia_admitted(qid)
+                or title_match_rank(qid, entities[qid]) < 2
+            )
             for qid in pages_by_qid
         )
         try:
@@ -375,37 +420,47 @@ def _discover_root_works(
             if not admitted_wikipedia:
                 raise
             found = ()
-        for raw_qid in found or ():
-            qid = _text(raw_qid).upper()
-            if (
-                qid.startswith("Q")
-                and qid[1:].isdigit()
-                and qid not in search_qids
-            ):
-                search_qids.append(qid)
-
-    seed_qids = list(pages_by_qid)
-    seed_qids.extend(qid for qid in search_qids if qid not in seed_qids)
+        add_search_results(found)
+        if alternate_title and not any(
+            _structurally_eligible(parsed, entities.get(qid) or {})
+            and title_match_rank(qid, entities[qid]) < 2
+            for qid in seed_qids
+        ):
+            add_search_results(
+                _wikidata_search_with_retry(wikidata_search, alternate_title)
+            )
     if not seed_qids:
         return []
-    missing = [qid for qid in seed_qids if qid not in entities]
-    if missing:
-        entities.update(
-            _wikidata_lookup_with_retry(wikidata_lookup, missing)
-        )
-    exact_seed_qids = [
-        qid for qid in seed_qids
+    exact_seed_ranks = {
+        qid: rank for qid in seed_qids
         if isinstance(entities.get(qid), dict)
-        and expected_title in normalized_titles(qid, entities[qid])
-    ]
+        and (rank := title_match_rank(qid, entities[qid])) < 2
+    }
+    exact_seed_qids = list(exact_seed_ranks)
+    conflicting_screen_seeds = {
+        qid for qid in exact_seed_qids
+        if parsed.year
+        and _text(entities[qid].get("media_type")).casefold() in {"movie", "series"}
+        and (year := _text(entities[qid].get("year"))[:4])
+        and parsed.year != year
+    }
 
     relation_paths: dict[str, list[dict]] = {}
-    queue = [(qid, 0) for qid in exact_seed_qids]
+    relation_seeds = list(exact_seed_qids)
+    if normalized_alternate:
+        relation_seeds.extend(
+            qid for qid in seed_qids
+            if qid not in exact_seed_ranks
+            and isinstance(entities.get(qid), dict)
+            and _text(entities[qid].get("media_type")).casefold() not in {"movie", "series"}
+            and normalized_alternate in normalized_titles(qid, entities[qid])
+        )
+    queue = [(qid, 0) for qid in relation_seeds]
     expanded = set()
     entity_budget = 60
     while queue and len(entities) < entity_budget:
         source_qid, depth = queue.pop(0)
-        if source_qid in expanded or depth >= 2:
+        if source_qid in expanded or source_qid in conflicting_screen_seeds or depth >= 2:
             continue
         expanded.add(source_qid)
         entity = entities.get(source_qid)
@@ -449,6 +504,13 @@ def _discover_root_works(
             if isinstance(entities.get(edge["to_qid"]), dict):
                 queue.append((edge["to_qid"], depth + 1))
 
+    if alternate_year:
+        relation_paths = {
+            qid: path for qid, path in relation_paths.items()
+            if exact_seed_ranks.get(path[0]["from_qid"]) == 0
+            or _text((entities.get(qid) or {}).get("year"))[:4] == alternate_year
+        }
+
     title_admitted = {
         qid
         for qid in seed_qids
@@ -463,6 +525,7 @@ def _discover_root_works(
         not title_admitted
         and not exact_seed_qids
         and not parsed.year
+        and not numbered_title
         and not parsed.media_type
         and parsed.scope == "work"
     )
@@ -599,7 +662,7 @@ def _discover_root_works(
             )),
             "source_fact": source_fact,
             "_sort": (
-                0 if exact else 1,
+                exact_seed_ranks.get(qid, 2),
                 len(path),
                 first_order.get(qid, 1_000_000),
                 seed_qids.index(qid) if qid in seed_qids else 1_000_000,

@@ -12,12 +12,25 @@ from telepiplex_search.release_score import (
     score_release_details,
 )
 from telepiplex_search.context import runtime_context
-from telepiplex_search.prowlarr_query import build_prowlarr_query
+from telepiplex_search.prowlarr_query import build_prowlarr_query, build_prowlarr_query_chain
 from telepiplex_search.search_query import parse_douban_page_title
 from telepiplex_search.search_resolution import candidate_to_prowlarr_query, parse_search_intent
 
 
 class SearchUtilsTest(unittest.TestCase):
+    def test_verified_numeric_movie_title_can_be_queried(self):
+        contract = {
+            "identity": {
+                "official_english_title": "1917",
+                "original_language": "en",
+                "year": "2019",
+            },
+            "retrieval": {"media_type": "movie", "scope": "movie"},
+            "evidence": {"decision": {"scope": "movie"}},
+        }
+
+        self.assertEqual(build_prowlarr_query_chain(contract, '"1917"'), ["1917 2019"])
+
     def test_canonical_queries_are_minimal(self):
         self.assertEqual(
             build_prowlarr_query("Kill Bill Vol. 1", "movie"),
