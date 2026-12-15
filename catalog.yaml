@@ -1850,5 +1850,15 @@ plugins:
           branch: main
           commit: d672a2433e769892403abedda6728040cfbe5a82
         url: https://github.com/countott/telepiplex/releases/download/sync-v2.1.4/sync-2.1.4.tpx
-release: download-v2.5.0
+      2.2.0:
+        host_api: '>=1.11,<2.0'
+        provides:
+        - library.sync
+        requires: []
+        sha256: 9fdb2c8f0de78987d3cff874b5591c36da00543640922d93008e04730190923a
+        source:
+          branch: main
+          commit: 8a15083bbb99a4f307ca64d207db5df5842e7287
+        url: https://github.com/countott/telepiplex/releases/download/sync-v2.2.0/sync-2.2.0.tpx
+release: sync-v2.2.0
 schema_version: 1
