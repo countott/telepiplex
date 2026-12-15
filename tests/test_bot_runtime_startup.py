@@ -29,7 +29,7 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
     async def test_core_runtime_version_matches_current_host_release(self):
         bot_module = await asyncio.to_thread(load_bot_module)
 
-        self.assertEqual(bot_module.get_version(), "v3.11.0-host")
+        self.assertEqual(bot_module.get_version(), "v3.12.0-host")
 
     async def test_uncaught_telegram_error_uses_the_same_sanitized_incident_in_frontend_and_machine_log(self):
         from app.utils.logger import Logger
@@ -306,6 +306,7 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
                 events.append("monitor.cancel")
 
         monitor_task = asyncio.create_task(monitor())
+        watchdog = asyncio.create_task(asyncio.Event().wait())
         await asyncio.sleep(0)
         manager = Mock()
         manager.drain_timeout = 13
@@ -318,6 +319,7 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
         application.bot_data = {
             "telepiplex_plugin_manager": manager,
             "telepiplex_plugin_update_task": monitor_task,
+            bot_module.SEARCH_WATCHDOG_KEY: watchdog,
             "telepiplex_message_cleanup_worker": cleanup,
         }
         application.initialize = AsyncMock()
@@ -356,10 +358,11 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
             "application.shutdown",
         ])
         feedback_drain.assert_awaited_once_with(application, timeout=13)
+        self.assertTrue(watchdog.cancelled())
 
     async def test_start_host_runtime_starts_persisted_message_cleanup_worker(self):
         bot_module = await asyncio.to_thread(load_bot_module)
-        coordinator = object()
+        coordinator = SimpleNamespace(active_records=Mock(return_value=[]))
         manager = SimpleNamespace(
             start=AsyncMock(), interaction_coordinator=coordinator, router=object(),
             available_updates=AsyncMock(return_value=[]), broker=None)
@@ -371,6 +374,11 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
               patch.object(bot_module.init, "bot_config", {})):
             await bot_module.start_host_runtime(application, manager)
             monitor = application.bot_data["telepiplex_plugin_update_task"]
+            watchdog = application.bot_data[bot_module.SEARCH_WATCHDOG_KEY]
+            await asyncio.sleep(0)
+            coordinator.active_records.assert_called_once()
+            watchdog.cancel()
+            await asyncio.gather(watchdog, return_exceptions=True)
             monitor.cancel()
             with self.assertRaises(asyncio.CancelledError):
                 await monitor

@@ -5,12 +5,12 @@ from pathlib import PurePosixPath
 import math
 import re
 
-from telepiplex_plugin_sdk.media_metadata_v2 import validate_media_metadata_v2
+from telepiplex_plugin_sdk.episode_markers import has_multiple_episode_markers
+from telepiplex_plugin_sdk.media_metadata_v2 import scope_contains_episode, validate_media_metadata_v2
 
 from .models import MediaQuery
 
 VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".wmv", ".webm"})
-_MULTI_EPISODE = re.compile(r"(?i)(?:s\d+[ ._-]*e|\d+x)\d+(?:[ ._-]*e\d+|[ _]*-[ _]*\d+)(?![a-z0-9])")
 _EXTRA_DIRECTORIES = frozenset({"sample", "samples", "extras", "trailers", "featurettes", "behind the scenes", "deleted scenes", "花絮", "预告片", "样片"})
 
 
@@ -24,7 +24,7 @@ def _is_extra(item: dict) -> bool:
 
 
 def episode_coordinates(value: str) -> tuple[int | None, int | None]:
-    if _MULTI_EPISODE.search(value):
+    if has_multiple_episode_markers(value):
         return None, None
     match = re.search(r"(?i)(?<![a-z0-9])s(\d{1,3})[ ._-]*e(\d{1,4})(?!\d)", value)
     if not match:
@@ -48,8 +48,10 @@ def metadata_query(metadata: dict) -> str:
     value = f"{title} {identity.get('year') or ''}".strip()
     if scope.get("season_number") is not None:
         value += f" S{int(scope['season_number']):02d}"
-        if scope.get("episode_number") is not None:
-            value += f"E{int(scope['episode_number']):02d}"
+        # An unfinished season cannot be resolved as a complete season.
+        episode = scope.get("episode_start") if scope.get("kind") == "episode_range" else scope.get("episode_number")
+        if episode is not None:
+            value += f"E{int(episode):02d}"
     return value
 
 
@@ -63,12 +65,14 @@ def make_query(metadata: dict, context: dict | None = None, item: dict | None = 
     if path and _is_extra(item):
         raise ValueError("non_feature_video")
     season, episode = episode_coordinates(name)
-    if identity["media_type"] == "series" and path and _MULTI_EPISODE.search(name):
+    if identity["media_type"] == "series" and path and season is None and has_multiple_episode_markers(name):
         raise ValueError("multi_episode_video_unsupported")
     if season is None:
         season, episode = item.get("season"), item.get("episode")
     if season is None and not path:
         season, episode = scope.get("season_number"), scope.get("episode_number")
+    if scope["kind"] == "episode_range" and not scope_contains_episode(scope, season, episode):
+        raise ValueError("episode_outside_scope")
     if identity["media_type"] == "series" and path and (season is None or episode is None):
         raise ValueError("episode_mapping_unresolved")
     if identity["media_type"] == "movie":

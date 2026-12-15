@@ -49,3 +49,10 @@ db.db
 
 # Syncthing folder marker
 .stfolder/
+
+# Local transfer metadata
+.telepiplex-publish.sha256*
+*.textClipping
+*.ffs_lock
+*.ffs_db
+*.ffs_tmp

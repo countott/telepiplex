@@ -144,8 +144,10 @@ async def select_rendered_scope(query, *, episode=None):
             operation = feature.operations[stored["operation_id"]]
             assert operation["stage"] == "series_scope"
             assert [button["text"] for button in buttons()] == [
-                "第二季 全季", "第一集", "第二集", "第三集", "返回",
+                "第二季 全季", "第一集", "第二集", "第三集",
+                *(["返回选季"] if query == "Fargo" else []), "退出",
             ]
+            assert buttons()[-1]["callback_data"] == f"search:cancel:{plan_id}"
             # Opening a scope menu must keep the complete frozen facts intact.
             assert stored["plan"]["media_metadata"]["identity"] == original_identity
             assert stored["plan"]["media_metadata"]["items"] == original_items

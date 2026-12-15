@@ -104,9 +104,13 @@ _WHOLE_SERIES = re.compile(
     r"all[ ._-]+seasons|complete[ ._-]+collection)\b|全集|全剧"
 )
 _EPISODE_RANGE = re.compile(
-    r"(?i)\bS(\d{1,2})E(\d{1,3})\s*(?:-|~|TO)\s*"
+    r"(?i)\bS(\d{1,2})E(\d{1,3})\s*(?:[-~–—]|TO)\s*"
     r"(?:S(\d{1,2}))?E?(\d{1,3})\b"
 )
+_ZH_EPISODE_RANGE = re.compile(
+    r"第\s*(\d{1,3})\s*[-~–—至到]\s*(\d{1,3})\s*集"
+)
+_UNSCOPED_EPISODE = re.compile(r"(?i)\bE\d{1,4}\b|第\s*\d{1,4}\s*集")
 _EPISODE_CHAIN = re.compile(r"(?i)\bS(\d{1,2})((?:E\d{1,3}){2,})\b")
 _EPISODE = re.compile(r"(?i)\bS(\d{1,2})E(\d{1,3})\b")
 _X_EPISODE = re.compile(r"(?i)\b(\d{1,2})x(\d{1,3})\b")
@@ -218,6 +222,19 @@ def _identity_match(
     return False, (0, 0), ""
 
 
+def _pack_identity_title(title: str, identity: dict) -> str:
+    """For bilingual packs require both the exact Chinese prefix and a verified alias."""
+    chinese = _text(identity.get("chinese_title"))
+    if not chinese or not _ZH_EPISODE_RANGE.search(title):
+        return title
+    prefix = re.match(
+        r"^(?:【[^】]+】|\[[^\]]+\])*\s*" + re.escape(chinese)
+        + r"\s*\[" + _ZH_EPISODE_RANGE.pattern + r"\](?:\[[^\]]*字幕[^\]]*\])*[ ._-]*",
+        title,
+    )
+    return title[prefix.end():] if prefix else title
+
+
 def _release_years(
     matches: tuple[re.Match[str], ...],
     release_tokens: tuple[str, ...],
@@ -293,7 +310,7 @@ def _classify_scope(
         end_episode = int(match.group(4))
         seasons.update((season, end_season))
         if season == end_season:
-            expanded = _expand_range(episode, end_episode, maximum=500)
+            expanded = _expand_range(episode, end_episode, maximum=999)
             episodes.update((season, item) for item in expanded)
         else:
             episodes.update(((season, episode), (end_season, end_episode)))
@@ -318,7 +335,33 @@ def _classify_scope(
             episodes.add((season, episode))
             evidence.append(match.group(0))
 
+    for match in _SEASON_RANGE.finditer(value):
+        start, end = int(match.group(1)), int(match.group(2))
+        seasons.update(_expand_range(start, end, maximum=100))
+        evidence.append(match.group(0))
+    for match in _SEASON.finditer(value):
+        seasons.add(int(match.group(1)))
+        evidence.append(match.group(0))
+    for match in _TEXT_SEASON.finditer(value):
+        seasons.add(int(match.group(1)))
+        evidence.append(match.group(0))
+
+    for match in _ZH_EPISODE_RANGE.finditer(value):
+        start, end = map(int, match.groups())
+        if len(seasons) != 1 or not 0 < start < end:
+            return "unknown", (), (), ()
+        season = next(iter(seasons))
+        coordinates = {(season, n) for n in range(start, end + 1)}
+        if episodes and episodes != coordinates:
+            return "unknown", (), (), ()
+        episodes = coordinates
+        multi_episode = True
+        evidence.append(match.group(0))
+
     if episodes:
+        if multi_episode and _UNSCOPED_EPISODE.search(_EPISODE_RANGE.sub(" ", value)):
+            # A trailing episode marker cannot be assigned to this range safely.
+            return "unknown", (), (), ()
         release_scope = (
             "multi_episode"
             if multi_episode or len(episodes) > 1
@@ -330,17 +373,6 @@ def _classify_scope(
             tuple(sorted(episodes)),
             tuple(dict.fromkeys(evidence)),
         )
-
-    for match in _SEASON_RANGE.finditer(value):
-        start, end = int(match.group(1)), int(match.group(2))
-        seasons.update(_expand_range(start, end, maximum=100))
-        evidence.append(match.group(0))
-    for match in _SEASON.finditer(value):
-        seasons.add(int(match.group(1)))
-        evidence.append(match.group(0))
-    for match in _TEXT_SEASON.finditer(value):
-        seasons.add(int(match.group(1)))
-        evidence.append(match.group(0))
 
     lexical = bool(_WHOLE_SERIES.search(value))
     if len(seasons) > 1:
@@ -447,7 +479,7 @@ def _year_rejection(
         return ""
 
     verified = {expected_year} if expected_year else set()
-    if target_scope == "season":
+    if target_scope in {"season", "episode_range"}:
         verified.update(
             _aired_years(contract, season_number=season_number)
         )
@@ -478,6 +510,7 @@ def _scope_matches(
     expected_seasons: tuple[int, ...],
     season_number: int | None,
     episode_number: int | None,
+    episode_range: tuple[int, int],
 ) -> bool:
     if target_scope == "movie":
         return release_scope == "movie"
@@ -497,6 +530,15 @@ def _scope_matches(
             release_scope == "single_season_pack"
             and season_number is not None
             and observed_seasons == (season_number,)
+        )
+    if target_scope == "episode_range":
+        start, end = episode_range
+        return (
+            release_scope == "multi_episode"
+            and observed_seasons == (season_number,)
+            and 1 < len(observed_episodes) == end - start + 1
+            and observed_episodes[0] == (season_number, start)
+            and observed_episodes[-1] == (season_number, end)
         )
     if target_scope == "episode":
         return (
@@ -527,6 +569,8 @@ def _scope_label(
         return "全剧（完整包）"
     if target_scope == "season" and seasons:
         return f"第 {seasons[0]} 季整季"
+    if target_scope == "episode_range" and episodes:
+        return f"S{seasons[0]:02d}E{episodes[0][1]:02d}-E{episodes[-1][1]:02d}"
     if target_scope == "episode" and episodes:
         season, episode = episodes[0]
         width = 2 if episode < 100 else 3
@@ -573,6 +617,8 @@ def gate_releases(items: list[dict], contract: dict) -> ReleaseGateResult:
     expected_year = str(identity.get("year") or "")[:4]
     expected_seasons = _expected_seasons(contract)
     season_number, episode_number = _target_numbers(contract)
+    decision = (contract.get("evidence") or {}).get("decision") or {}
+    episode_range = (decision.get("episode_start", 0), decision.get("episode_end", 0))
     rejections = Counter()
     eligible = []
     classifications = []
@@ -597,7 +643,8 @@ def gate_releases(items: list[dict], contract: dict) -> ReleaseGateResult:
         seen.add(key)
 
         title = _text(item.get("title"))
-        matches = _token_matches(title)
+        identity_title = _pack_identity_title(title, identity) if target_scope == "episode_range" else title
+        matches = _token_matches(identity_title)
         release_tokens = tuple(match.group().casefold() for match in matches)
         identity_match, alias_span, identity_evidence = _identity_match(
             release_tokens,
@@ -632,7 +679,7 @@ def gate_releases(items: list[dict], contract: dict) -> ReleaseGateResult:
             ))
             continue
         if _contains_special_content(
-            title,
+            identity_title,
             media_type=media_type,
             alias_span=alias_span,
         ):
@@ -661,6 +708,7 @@ def gate_releases(items: list[dict], contract: dict) -> ReleaseGateResult:
             expected_seasons=expected_seasons,
             season_number=season_number,
             episode_number=episode_number,
+            episode_range=episode_range,
         )
         evidence = tuple(
             item for item in (identity_evidence, *scope_evidence) if item

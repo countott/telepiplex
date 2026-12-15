@@ -222,6 +222,24 @@ class RawSearchTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("secret", report["status_text"])
         self.assertNotIn(self.plan_id, self.feature.plans)
 
+    async def test_global_deadline_stops_waiting_even_if_adapter_does_not_time_out(self):
+        finish = threading.Event()
+        def slow(*args, **kwargs):
+            finish.wait(2)
+            return Mock(json=lambda: self.responses)
+
+        try:
+            with patch.object(self.feature, "_global_prowlarr_timeout", return_value=0.04), \
+                    patch.object(prowlarr.requests, "get", side_effect=slow):
+                report = await asyncio.wait_for(self.start(), timeout=0.6)
+        finally:
+            finish.set()
+        self.assertEqual(report["state"], "failed")
+        self.assertIn("超时", report["status_text"])
+        self.assertNotIn(self.plan_id, self.feature.plans)
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual((await self.start("fresh"))["state"], "awaiting_input")
+
     async def test_cancel_during_request_never_delivers_late_results(self):
         started, finish = threading.Event(), threading.Event()
 

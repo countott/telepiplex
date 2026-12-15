@@ -14,6 +14,7 @@ except ModuleNotFoundError:  # pragma: no cover - package-imported test/runtime 
 
 from app.runtime.plugin_manager import PluginOperationError
 from app.runtime.interaction_coordinator import TERMINAL_STATES
+from app.runtime.search_timeouts import interrupt_search
 from app.runtime.command_catalog import sync_bot_commands
 from app.runtime.poster_grid import build_poster_grid
 from app.runtime.telegram_text import bounded_photo_caption
@@ -605,6 +606,7 @@ async def dynamic_callback_gateway(update, context):
     release_task = None
     release_completed = False
     released_segment = None
+    exit_record = None
 
     async def release_claim():
         nonlocal release_task, release_completed, released_segment
@@ -663,9 +665,14 @@ async def dynamic_callback_gateway(update, context):
         namespace, separator, payload = data.partition(":")
         if not separator:
             return
+        if data != encoded_data and (data == "search:exit" or data.startswith("search:cancel:")):
+            # Only an authenticated, currently claimed button can end a search.
+            exit_record = coordinator.active(update.effective_chat.id, update.effective_user.id)
         router = context.application.bot_data.get(ROUTER_KEY)
         route = router.callback_route(namespace) if router is not None else None
         if route is None:
+            if exit_record is not None and await interrupt_search(context.application, exit_record):
+                return
             if _native_callback_source(update, context):
                 await release_claim()
                 await repair_rejected_callback(update, context)
@@ -686,20 +693,27 @@ async def dynamic_callback_gateway(update, context):
                 pass
         try:
             epoch = settings_epoch(context, update)
-            result = await route.client.request(
-                "callback.dispatch",
-                {
-                    "namespace": namespace,
-                    "payload": payload,
-                    "user_id": update.effective_user.id,
-                    "chat_id": update.effective_chat.id,
-                    "update_id": getattr(update, "update_id", None),
-                },
-                deadline=30,
-                idempotency_key=f"telegram:{getattr(update, 'update_id', '')}",
-            )
+            async with asyncio.timeout(30):
+                result = await route.client.request(
+                    "callback.dispatch",
+                    {
+                        "namespace": namespace,
+                        "payload": payload,
+                        "user_id": update.effective_user.id,
+                        "chat_id": update.effective_chat.id,
+                        "update_id": getattr(update, "update_id", None),
+                    },
+                    deadline=30,
+                    idempotency_key=f"telegram:{getattr(update, 'update_id', '')}",
+                )
             await deliver_feature_result(update, context, route, result, epoch)
+            if exit_record is not None:
+                # An expired-plan response can carry only a session hint, or
+                # a legacy Feature may return an incompatible segment.
+                await interrupt_search(context.application, exit_record)
         except Exception as exc:
+            if exit_record is not None and await interrupt_search(context.application, exit_record):
+                return
             await release_claim()
             code = getattr(exc, "code", "feature_callback_failed")
             if data != encoded_data:

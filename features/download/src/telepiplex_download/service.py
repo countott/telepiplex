@@ -1427,6 +1427,8 @@ class DownloadFeature:
                 "release": payload.get("release"),
                 "operation_id": operation_id,
             }
+            if isinstance(payload.get("subtitle_context"), dict):
+                event_payload["subtitle_context"] = deepcopy(payload["subtitle_context"])
             uses_reference = snapshot_enabled and len(file_tree) > 1000
             snapshot_store = None
             if uses_reference:

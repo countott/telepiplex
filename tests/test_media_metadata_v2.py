@@ -46,7 +46,23 @@ class MediaMetadataV2Test(unittest.TestCase):
         value["metadata_id"] = build_media_metadata_v2_id(value)
         return value
 
-    def test_accepts_all_four_scopes_and_returns_a_deep_copy(self):
+    def test_episode_range_freezes_both_inclusive_endpoints(self):
+        value = self._value("season")
+        value["scope"] = {"kind": "episode_range", "season_number": 1,
+                          "episode_start": 1, "episode_end": 8}
+        value["metadata_id"] = build_media_metadata_v2_id(value)
+        self.assertEqual(validate_media_metadata_v2(value), value)
+        changed = copy.deepcopy(value)
+        changed["scope"]["episode_end"] = 9
+        self.assertIsNone(validate_media_metadata_v2(changed))
+        for invalid in ({"episode_end": 1}, {"episode_start": 9}, {"episode_end": "8"},
+                        {"season_number": 0}, {"episode_start": True}, {"episode_number": 2}):
+            with self.subTest(invalid=invalid):
+                changed["scope"] = value["scope"] | invalid
+                changed["metadata_id"] = build_media_metadata_v2_id(changed)
+                self.assertIsNone(validate_media_metadata_v2(changed))
+
+    def test_accepts_original_four_scopes_and_returns_a_deep_copy(self):
         for kind in ("movie", "whole_series", "season", "episode"):
             with self.subTest(kind=kind):
                 value = self._value(kind)

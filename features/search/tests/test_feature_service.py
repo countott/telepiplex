@@ -1099,6 +1099,28 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("event=search.completed ", logger.method_calls[-1].args[0])
                 self.assertNotIn(plan_id, self.feature.plans)
 
+    async def test_exit_during_final_release_delivery_releases_plan_immediately(self):
+        plan_id = await self._prepare_search()
+        stored = self.feature.plans[plan_id]
+        operation_id = stored["operation_id"]
+        reporting = asyncio.Event()
+        original_report = self.host.report_operation
+
+        async def delay_final_delivery(view):
+            if view["state"] == "awaiting_input" and view["stage"] == "release_selection":
+                reporting.set()
+                await asyncio.Event().wait()
+            return await original_report(view)
+
+        with patch.object(self.host, "report_operation", side_effect=delay_final_delivery):
+            task = asyncio.create_task(self.feature._release_search_task(plan_id, stored, operation_id))
+            self.feature.operations[operation_id].update(task=task, task_id=f"search-releases-{operation_id}")
+            await asyncio.wait_for(reporting.wait(), timeout=2)
+            response = await self.feature.operation_control({"operation_id": operation_id, "action": "exit"})
+            await asyncio.wait_for(task, timeout=2)
+        self.assertEqual(response["operation"]["state"], "cancelled")
+        self.assertNotIn(plan_id, self.feature.plans)
+
     async def test_unstarted_release_retry_cancel_does_not_wait_for_old_phase(self):
         from telepiplex_search.context import runtime_context
         from telepiplex_plugin_sdk.runtime import FeatureRuntime
@@ -1163,6 +1185,32 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.host.report_operation.assert_awaited_once()
         self.assertEqual(self.search_queries, [])
         self.assertNotIn(plan_id, self.feature.plans)
+
+    async def test_stalled_indexer_discovery_or_aggregate_query_offers_retry_and_exit(self):
+        for stage in ("indexer_loader", "release_search"):
+            with self.subTest(stage=stage):
+                finish = threading.Event()
+                def blocked(*args):
+                    finish.wait(2)
+                    return []
+
+                plan_id = await self._prepare_search()
+                await self.feature.callback({"payload": f"confirm:{plan_id}", "user_id": 1, "chat_id": 10})
+                try:
+                    with patch.object(self.feature, stage, side_effect=blocked), \
+                            patch.object(self.feature, "_global_prowlarr_timeout", return_value=0.06):
+                        await asyncio.wait_for(self.runtime.run("search-releases-"), timeout=0.8)
+                finally:
+                    finish.set()
+                timed_out = self.host.reports[-1]
+                self.assertEqual(timed_out["stage"], "prowlarr_recovery")
+                self.assertIn("超时", timed_out["status_text"])
+                actions = [b["text"] for row in timed_out["details"]["keyboard"] for b in row]
+                self.assertEqual(actions, ["重试搜索", "退出"])
+                exited = await self.feature.callback({"payload": f"cancel:{plan_id}", "user_id": 1, "chat_id": 10})
+                self.assertEqual(exited["operation"]["state"], "cancelled")
+                self.assertNotIn(plan_id, self.feature.plans)
+                self.assertFalse(self.host.calls)
 
     async def test_prowlarr_failure_keeps_plan_and_offers_retry_exit(self):
         from telepiplex_search.adapters.prowlarr import ProwlarrRequestError
@@ -3263,6 +3311,24 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             }]],
         )
 
+    async def test_expired_queued_submission_cannot_resolve_or_submit_a_download(self):
+        plan_id = await self._prepare_search()
+        owner = {"user_id": 1, "chat_id": 10}
+        await self.feature.callback(dict(owner, payload=f"confirm:{plan_id}"))
+        await self.runtime.run("search-releases-")
+        release = self.host.reports[-1]["details"]["keyboard"][0][0]["callback_data"].removeprefix("search:")
+        await self.feature.callback(dict(owner, payload=release))
+        submitted = await self.feature.callback(dict(owner, payload=release.replace("release:", "release_confirm:", 1)))
+        await self.feature.operation_control({
+            "operation_id": submitted["operation"]["operation_id"],
+            "action": "cancel", "timeout_reason": "search_stalled",
+        })
+        with patch.object(self.feature, "release_resolver", wraps=self.feature.release_resolver) as resolve:
+            await self.runtime.run("search-submit-")
+        self.assertEqual(self.host.calls, [])
+        resolve.assert_not_called()
+        self.assertNotIn(plan_id, self.feature.plans)
+
     async def test_rejected_handoff_never_calls_download_provider(self):
         original_report = self.host.report_operation
 
@@ -3580,6 +3646,63 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(plan_id, self.feature.plans)
         self.assertIn("没有继续查询其他来源", result["actions"][0]["text"])
 
+    async def test_cancelling_queued_planning_and_refresh_workers_is_terminal(self):
+        self.runtime.spawn = lambda worker, **kwargs: asyncio.create_task(worker)
+        owner = {"command": "s", "user_id": 1, "chat_id": 10}
+        for refresh in (False, True):
+            with self.subTest(refresh=refresh):
+                if refresh:
+                    candidate = series_ranked_search_plan()["candidates"][0]
+                    candidate["intended_scope"] = "episode"
+                    self.feature._remember_series(
+                        {"owner": (10, 1), "operation_id": "original", "plan": {}}, candidate,
+                    )
+                    result = await self.feature.command(dict(owner, resume_operation_id="original"))
+                else:
+                    result = await self.feature.command(dict(owner, args=["剧集"]))
+                operation_id = result["operation"]["operation_id"]
+                task = self.feature.operations[operation_id]["task"]
+                cancelled = await self.feature.operation_control({"operation_id": operation_id, "action": "cancel"})
+                await asyncio.gather(task, return_exceptions=True)
+                self.assertEqual(cancelled["operation"]["state"], "cancelled")
+                self.assertEqual((await self.feature.operation_snapshot({}))["operations"], [])
+
+    async def test_late_refresh_result_cannot_reopen_a_cancelled_series(self):
+        self.runtime.spawn = lambda worker, **kwargs: asyncio.create_task(worker)
+        candidate = series_ranked_search_plan()["candidates"][0]
+        candidate["intended_scope"] = "episode"
+        self.feature._remember_series({"owner": (10, 1), "operation_id": "original", "plan": {}}, candidate)
+        started = asyncio.Event()
+
+        async def delayed(*args, **kwargs):
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return deepcopy(candidate)
+
+        self.feature._hydrate_selected_candidate = delayed
+        result = await self.feature.command({
+            "command": "s", "user_id": 1, "chat_id": 10, "resume_operation_id": "original",
+        })
+        await asyncio.wait_for(started.wait(), 1)
+        operation_id = result["operation"]["operation_id"]
+        cancelled = await self.feature.operation_control({"operation_id": operation_id, "action": "cancel"})
+        await self.feature.operations[operation_id]["task"]
+        self.assertEqual(cancelled["operation"]["state"], "cancelled")
+        self.assertFalse(self.host.reports)
+        self.assertFalse(self.feature.plans)
+
+    async def test_missing_route_after_scope_selection_closes_the_identity_card(self):
+        plan_id = await self._prepare_search()
+        stored = self.feature.plans[plan_id]
+        self.feature.config["category_folder"] = []
+        result = self.feature._start_selected_release(plan_id, stored)
+        self.assertEqual(result["operation"]["state"], "failed")
+        self.assertEqual(result["operation"]["segment"]["role"], "identity")
+        self.assertFalse(result["operation"]["details"].get("keyboard"))
+        self.assertNotIn(plan_id, self.feature.plans)
+
     async def test_running_planner_can_be_cancelled_and_releases_plan(self):
         entered = asyncio.Event()
 
@@ -3610,6 +3733,44 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelling["operation"]["state"], "cancelling")
         self.assertEqual(self.feature.operations[operation_id]["state"], "cancelled")
         self.assertEqual(self.feature.plans, {})
+        self.assertEqual(self.host.calls, [])
+
+    async def test_host_timeout_stops_planner_that_swallows_cancellation_and_preserves_next_session(self):
+        entered = asyncio.Event()
+        finish = asyncio.Event()
+        async def planner(_query, plan_id):
+            entered.set()
+            try:
+                await finish.wait()
+            except asyncio.CancelledError:
+                await finish.wait()
+            return dict(search_plan(), plan_id=plan_id)
+
+        class TaskRuntime:
+            def spawn(self, awaitable, *, task_id):
+                return asyncio.create_task(awaitable, name=task_id)
+
+        self.feature.plan_builder = planner
+        self.feature.bind_runtime(TaskRuntime())
+        owner = {"user_id": 1, "chat_id": 10, "command": "s"}
+        first = (await self.feature.command(dict(owner, args=["old"])))["operation"]
+        operation = self.feature.operations[first["operation_id"]]
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        next_task = (await self.feature.command(dict(owner, args=[])))["operation"]
+        try:
+            stopped = await self.feature.operation_control({
+                "operation_id": first["operation_id"], "action": "cancel",
+                "revision": first["revision"], "timeout_reason": "search_stalled",
+            })
+        finally:
+            finish.set()
+            await asyncio.wait_for(operation["task"], timeout=1)
+        self.assertEqual(stopped["operation"]["state"], "interrupted")
+        self.assertEqual(operation["state"], "interrupted")
+        self.assertNotIn(operation["plan_id"], self.feature.plans)
+        self.assertIn((10, 1), self.feature.awaiting_queries)
+        self.assertEqual((await self.feature.operation_snapshot({}))["operations"], [next_task])
+        self.assertEqual(self.host.reports, [])
         self.assertEqual(self.host.calls, [])
 
     async def test_operation_snapshot_only_returns_active_operations(self):
@@ -4540,13 +4701,13 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         result = await self.feature._select_candidate(plan_id, stored, "0")
 
         self.assertEqual(result["operation"]["stage"], "series_scope")
-        self.assertIn("尚未确认完整集数", result["actions"][0]["text"])
+        self.assertIn("暂无可搜索的已播集", result["actions"][0]["text"])
         labels = [
             button["text"]
             for row in result["actions"][0]["data"]["keyboard"]
             for button in row
         ]
-        self.assertEqual(labels, ["返回"])
+        self.assertEqual(labels, ["退出"])
 
     async def test_unique_hard_match_announces_identity_before_auto_confirmation(self):
         async def planner(_raw_query, plan_id):
@@ -6046,10 +6207,17 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             kind="search",
         )
 
-        action = self.feature._series_scope_action("season-eleven", {
+        stored = {
             "plan": {"plan_id": "season-eleven", "media_metadata": contract},
             "operation_id": operation["operation_id"],
-        })["actions"][0]
+        }
+        first = self.feature._series_scope_action("season-eleven", stored)["actions"][0]
+        self.assertLessEqual(len(first["data"]["keyboard"]), 10)
+        next_page = next(button["callback_data"] for row in first["data"]["keyboard"]
+                         for button in row if button["text"] == "下一页")
+        action = self.feature._scope_callback(
+            "season-eleven", stored, next_page.split(":")[3], {}, *next_page.split(":")[4:]
+        )["actions"][0]
         labels = [row[0]["text"] for row in action["data"]["keyboard"]]
 
         self.assertIn("第十一季（已播 0 集）", labels)
@@ -6147,10 +6315,63 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             row[0]["text"] for row in submenu["data"]["keyboard"]
         ]
         self.assertEqual(
-            episode_labels[:7],
+            episode_labels[1:8],
             [f"第{number}集" for number in "一二三四五六七"],
         )
         self.assertNotIn("第八集", episode_labels)
+        self.assertIn("已播", episode_labels[0])
+        back = next(b for row in submenu["data"]["keyboard"] for b in row if "返回" in b["text"])
+        _, _, _, choice, *args = back["callback_data"].split(":")
+        seasons = self.feature._scope_callback("ongoing", stored, choice, {}, *args)
+        self.assertEqual(seasons["operation"]["details"]["keyboard"], action["data"]["keyboard"])
+
+    async def test_ongoing_episode_pages_keep_late_episodes_and_exit_reachable(self):
+        plan_id = await self._prepare_search()
+        stored = self.feature.plans[plan_id]
+        contract = series_ranked_search_plan()["media_metadata"]
+        contract["items"] = [
+            {"season_number": 1, "episode_number": number,
+             "aired": "2000-01-01" if number <= 19 else "2999-01-01"}
+            for number in range(1, 23)
+        ]
+        contract["evidence"]["series_inventory"]["season_totals"] = {1: 22}
+        stored["plan"]["media_metadata"] = contract
+        result = self.feature._series_episode_scope_action(plan_id, stored, 1)
+        seen = []
+        for _ in range(5):
+            rows = result["operation"]["details"]["keyboard"]
+            self.assertLessEqual(len(rows), 10)
+            buttons = [b for row in rows for b in row]
+            self.assertIn(f"search:cancel:{plan_id}", [b["callback_data"] for b in buttons])
+            seen.extend(int(b["callback_data"].split(":")[-1]) for b in buttons
+                        if ":episode:1:" in b["callback_data"])
+            page = next((b for b in buttons if b["text"] == "下一页"), None)
+            if not page:
+                break
+            result = await self.feature.callback({"user_id": 1, "chat_id": 10,
+                "payload": page["callback_data"].removeprefix("search:")})
+        self.assertEqual(seen, list(range(1, 20)))
+
+    async def test_aired_pack_needs_a_new_choice_when_an_episode_has_aired_since_render(self):
+        plan_id = await self._prepare_search()
+        stored = self.feature.plans[plan_id]
+        contract = series_ranked_search_plan()["media_metadata"]
+        contract["items"] = [
+            {"season_number": 1, "episode_number": n,
+             "aired": "2000-01-01" if n <= 8 else "2999-01-01"}
+            for n in range(1, 23)
+        ]
+        contract["evidence"]["series_inventory"]["season_totals"] = {1: 22}
+        stored["plan"]["media_metadata"] = contract
+        menu = self.feature._series_episode_scope_action(plan_id, stored, 1)
+        old_choice = menu["operation"]["details"]["keyboard"][0][0]["callback_data"]
+        self.assertTrue(old_choice.endswith(":aired:1:8"))
+        contract["items"][8]["aired"] = "2000-01-01"
+        result = await self.feature.callback({"user_id": 1, "chat_id": 10,
+                                              "payload": old_choice.removeprefix("search:")})
+        self.assertEqual(result["operation"]["stage"], "series_scope")
+        updated = result["operation"]["details"]["keyboard"][0][0]
+        self.assertTrue(updated["callback_data"].endswith(":aired:1:9"))
 
     def test_one_season_ongoing_series_does_not_offer_whole_series(self):
         plan = series_ranked_search_plan()
@@ -6894,12 +7115,12 @@ class FeatureSourceContractTest(unittest.TestCase):
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(manifest["version"], "2.12.1")
+        self.assertEqual(manifest["version"], "2.13.0")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
-        self.assertEqual(project["project"]["version"], "2.12.1")
+        self.assertEqual(project["project"]["version"], "2.13.0")
         self.assertEqual(
             project["project"]["dependencies"][0],
-            "telepiplex-plugin-sdk==2.4.0",
+            "telepiplex-plugin-sdk==2.5.0",
         )
 
     def test_default_config_enables_free_and_configured_sources(self):
@@ -6930,14 +7151,14 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/search-2.12.1.tpx", source)
+        self.assertIn("/tmp/search-2.13.0.tpx", source)
         self.assertIn("豆瓣", source)
         self.assertIn("用户确认", source)
         self.assertIn("不调用 AI", source)
         self.assertIn("Wikipedia", source)
         self.assertIn("TVDB", source)
         self.assertIn("Rename", source)
-        self.assertNotIn("dist/search-2.12.1.tpx", source)
+        self.assertNotIn("dist/search-2.13.0.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

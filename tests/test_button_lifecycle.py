@@ -47,6 +47,194 @@ class ButtonLifecycleTest(unittest.IsolatedAsyncioTestCase):
             )
         return record, segment
 
+    async def test_search_exit_feedback_does_not_claim_to_process_a_release(self):
+        import sys
+        from pathlib import Path
+        from app.handlers.interaction_handler import drain_callback_feedback, operation_gate, operation_markup
+        from app.handlers.plugin_handler import dynamic_callback_gateway
+        from telegram.ext import ApplicationHandlerStop
+
+        root = Path(__file__).resolve().parents[1]
+        with patch.object(sys, "path", [str(root / "features" / name / "src")
+                                        for name in ("search", "download")] + sys.path):
+            from telepiplex_search.service import SearchFeature
+            from telepiplex_download.service import DownloadFeature
+
+        feature = SearchFeature(config={}, host=None)
+        owner = {"chat_id": 10, "user_id": 1}
+        initial = feature._new_operation(
+            owner, state="awaiting_input", stage="release_confirmation",
+            status_text="请核对原始片源", control="exit", kind="search",
+        )
+        op_id = initial["operation_id"]
+        feature.operations[op_id]["plan_id"] = "p1"
+        feature.plans["p1"] = {"owner": (10, 1), "operation_id": op_id}
+        async def dispatch(method, request, **kwargs):
+            self.assertEqual(method, "callback.dispatch")
+            return await feature.callback(request)
+        self.route.client.request.side_effect = dispatch
+        record, segment = self.native(
+            operation_id=op_id, stage="release_confirmation", control="exit",
+            segment=initial["segment"],
+            details={"keyboard": [[{"text": "退出", "callback_data": "search:cancel:p1"}]]},
+        )
+        callback = operation_markup(record, self.router, segment=segment).inline_keyboard[0][0].callback_data
+        update = self.fixture.callback_update(callback, message_id=92)
+        await operation_gate(update, self.context)
+        claimed = self.coordinator.get_segment(segment.segment_id)
+        self.assertIn("退出", claimed.callback_busy_text)
+        with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+            await dynamic_callback_gateway(update, self.context)
+        await drain_callback_feedback(self.context.application, timeout=1)
+        self.assertIsNone(self.coordinator.active(10, 1))
+        self.assertEqual(self.coordinator.get_segment(segment.segment_id).callback_state, "idle")
+        last = self.context.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(last["message_id"], 92)
+        self.assertIn("已退出", last["text"])
+        self.assertFalse((last["reply_markup"] or {}).get("inline_keyboard"))
+        with self.assertRaises(ApplicationHandlerStop):
+            await operation_gate(self.fixture.callback_update(callback, message_id=92), self.context)
+        link = "magnet:?xt=urn:btih:" + "a" * 40 + "&dn=梦响年代[第01-08集].Tantara.S01"
+        await operation_gate(self.fixture.message_update("/m " + link), self.context)
+        download = DownloadFeature(config={"save_directories": [{"name": "剧集", "path": "/Series"}]},
+                                   host=None, client=None)
+        result = await download.command(dict(owner, command="m", args=[link]))
+        next_record, _ = self.coordinator.accept_segment_report("download", result["operation"])
+        self.assertEqual(next_record.stage, "destination_selection")
+
+    async def test_exit_with_lost_response_or_expired_plan_never_restores_old_keyboard(self):
+        from app.handlers.interaction_handler import operation_gate, operation_markup, drain_callback_feedback
+        from app.handlers.plugin_handler import dynamic_callback_gateway
+
+        for index, failure in enumerate(("lost", "expired", "conflict", "offline")):
+            with self.subTest(failure=failure):
+                op_id = f"search-{failure}"
+                msg_id = 300 + index
+                report = self.fixture.report(
+                    operation_id=op_id, state="awaiting_input", stage="release_confirmation", control="exit",
+                    segment={"role": "search", "presentation_kind": "text"},
+                    details={"keyboard": [[{"text": "退出", "callback_data": "search:cancel:p1"}]]},
+                )
+                record, segment = self.coordinator.accept_segment_report("search", report)
+                segment = self.coordinator.bind_segment_message(
+                    segment.segment_id, owner_plugin_id="search", generation=segment.generation,
+                    chat_id=10, message_id=msg_id, message_kind="text",
+                )
+                data = operation_markup(record, self.router, segment=segment).inline_keyboard[0][0].callback_data
+                update = self.fixture.callback_update(data, message_id=msg_id)
+
+                async def dispatch(method, request, **kwargs):
+                    if method == "operation.control":
+                        return {}
+                    if failure == "lost":
+                        raise TimeoutError()
+                    if failure == "conflict":
+                        return {"actions": [], "operation": dict(report, state="cancelled", revision=2,
+                            segment={"role": "identity", "presentation_kind": "photo"})}
+                    return {"session": {"state": "close"}, "actions": [
+                        {"kind": "send_message", "text": "搜索任务已过期"}]}
+
+                self.route.client.request.side_effect = dispatch
+                with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+                    await operation_gate(update, self.context)
+                    with patch.object(self.router, "callback_route", return_value=None if failure == "offline" else self.route):
+                        await dynamic_callback_gateway(update, self.context)
+                await drain_callback_feedback(self.context.application, timeout=1)
+                self.assertIsNone(self.coordinator.active(10, 1))
+                self.assertEqual(self.coordinator.get_segment(segment.segment_id).callback_state, "idle")
+                last = self.context.bot.edit_message_text.await_args.kwargs
+                self.assertEqual(last["message_id"], msg_id)
+                self.assertFalse((last["reply_markup"] or {}).get("inline_keyboard"))
+                await operation_gate(self.fixture.message_update("/m next"), self.context)
+
+    async def test_expired_telegram_ack_does_not_abort_search_cancel_or_lose_native_segment(self):
+        from app.handlers.interaction_handler import operation_control_callback, operation_markup
+
+        record, segment = self.native(state="running", stage="planning", details={})
+        data = operation_markup(record, self.router, segment=segment).inline_keyboard[-1][0].callback_data
+        update = self.fixture.callback_update(data, message_id=92)
+        update.callback_query.answer.side_effect = TimeoutError()
+        self.route.client.request.return_value = {"operation": self.fixture.report(
+            state="cancelled", stage="planning", status_text="搜索已取消。", control="", revision=2,
+            segment={"role": "identity", "presentation_kind": "text"},
+        ), "actions": []}
+        await operation_control_callback(update, self.context)
+        self.assertIsNone(self.coordinator.active(10, 1))
+        self.assertEqual(self.coordinator.get_segment(segment.segment_id).business_revision, 2)
+        self.assertIn("已取消", self.context.bot.edit_message_text.await_args.kwargs["text"])
+
+    async def test_control_timeout_recovers_even_if_cleanup_rpc_never_returns(self):
+        from app.handlers.interaction_handler import operation_control_callback, operation_markup
+
+        record, segment = self.native(state="running", stage="planning", details={})
+        data = operation_markup(record, self.router, segment=segment).inline_keyboard[-1][0].callback_data
+        async def dispatch(method, request, **kwargs):
+            if request.get("timeout_reason"):
+                await asyncio.Event().wait()
+            raise TimeoutError()
+        self.route.client.request.side_effect = dispatch
+        with patch("app.runtime.search_timeouts.CLEANUP_TIMEOUT", 0.03):
+            await asyncio.wait_for(operation_control_callback(
+                self.fixture.callback_update(data, message_id=92), self.context), timeout=1)
+        self.assertIsNone(self.coordinator.active(10, 1))
+        self.assertEqual(self.coordinator.get("op-1").state, "interrupted")
+
+    async def test_empty_search_control_response_does_not_keep_the_gate_active(self):
+        from app.handlers.interaction_handler import operation_control_callback, operation_markup
+
+        record, segment = self.native(state="running", stage="planning", details={})
+        data = operation_markup(record, self.router, segment=segment).inline_keyboard[-1][0].callback_data
+        await operation_control_callback(self.fixture.callback_update(data, message_id=92), self.context)
+        self.assertIsNone(self.coordinator.active(10, 1))
+
+    async def test_hung_busy_edit_cannot_hold_the_cancel_result_behind_a_render_lock(self):
+        from app.handlers.interaction_handler import operation_control_callback, operation_markup, drain_callback_feedback
+
+        record, segment = self.native(state="running", stage="planning", details={})
+        data = operation_markup(record, self.router, segment=segment).inline_keyboard[-1][0].callback_data
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def edit(**kwargs):
+            if "正在处理任务控制" in kwargs.get("text", ""):
+                started.set()
+                await release.wait()
+
+        async def dispatch(*args, **kwargs):
+            await started.wait()
+            return {"actions": [], "operation": self.fixture.report(
+                state="cancelled", status_text="已取消。", control="", revision=2,
+                segment={"role": "identity", "presentation_kind": "text"},
+            )}
+
+        self.context.bot.edit_message_text.side_effect = edit
+        self.route.client.request.side_effect = dispatch
+        with patch("app.handlers.interaction_handler.SEGMENT_EDIT_TIMEOUT", 0.04, create=True):
+            task = asyncio.create_task(operation_control_callback(
+                self.fixture.callback_update(data, message_id=92), self.context))
+            try:
+                await asyncio.wait_for(started.wait(), 1)
+                await asyncio.wait_for(asyncio.shield(task), 0.5)
+            finally:
+                release.set()
+                await task
+                await drain_callback_feedback(self.context.application, timeout=1)
+        self.assertIsNone(self.coordinator.active(10, 1))
+        self.assertEqual(self.context.bot.edit_message_text.await_args.kwargs["text"], "已取消。")
+
+    async def test_finish_clears_busy_claim_even_if_callback_handler_never_returns(self):
+        record, segment = self.native()
+        self.coordinator.claim_segment_callback(
+            "search", record.operation_id, message_id=92, segment_generation=segment.generation,
+            callback_generation=1, callback_token="search:select:p1:0",
+        )
+        _, closed = self.coordinator.accept_segment_report("search", self.fixture.report(
+            state="cancelled", control="", revision=2,
+            segment={"role": "identity", "presentation_kind": "text"},
+        ))
+        self.assertEqual(closed.callback_state, "idle")
+        self.assertEqual(closed.callback_token, "")
+        self.assertEqual(self.coordinator.get_segment(segment.segment_id), closed)
+
     async def test_historical_message_host_control_cannot_dispatch(self):
         from app.handlers.interaction_handler import operation_control_callback, operation_markup
 
@@ -65,9 +253,12 @@ class ButtonLifecycleTest(unittest.IsolatedAsyncioTestCase):
         callback = operation_markup(record, self.router, segment=segment).inline_keyboard[-1][0].callback_data
         self.assertNotEqual(callback, "host-operation:cancel:op-1")
         update = self.fixture.callback_update(callback, message_id=92)
-        with patch("app.handlers.plugin_handler.handle_feature_result", new=AsyncMock()):
-            await operation_control_callback(update, self.context)
-            await operation_control_callback(update, self.context)
+        self.route.client.request.return_value = {"operation": self.fixture.report(
+            state="cancelling", revision=2, status_text="正在取消。",
+            segment={"role": "identity", "presentation_kind": "text"},
+        ), "actions": []}
+        await operation_control_callback(update, self.context)
+        await operation_control_callback(update, self.context)
         self.route.client.request.assert_awaited_once()
 
     async def test_busy_writer_serializes_with_latest_projection(self):

@@ -578,6 +578,114 @@ class OperationPipelineEndToEndTest(unittest.IsolatedAsyncioTestCase):
             ("search", "running", 1),
         )
 
+    async def test_search_cancel_that_never_finishes_is_fenced_across_real_rpc(self):
+        from app.handlers.interaction_handler import COORDINATOR_KEY, ROUTER_KEY
+        from app.runtime.search_timeouts import expire_search
+        from telepiplex_plugin_sdk.host_client import HostClient
+        with patch.object(sys, "path", [str(ROOT / "features/search/src"), *sys.path]):
+            from telepiplex_search.service import SearchFeature
+
+        started = asyncio.Event()
+        cancelled = asyncio.Event()
+        release = asyncio.Event()
+
+        async def blocked_planner(_query, _plan_id):
+            started.set()
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                # Simulate a provider still unwinding after operation.control.
+                cancelled.set()
+                await release.wait()
+            return {}
+
+        feature = SearchFeature(config={}, host=HostClient(self.broker.socket_path, "token"),
+                                plan_builder=blocked_planner)
+        client = await self._start_runtime(
+            self._manifest("search", commands=("s",)), "token",
+            commands={"s": feature.command}, operation_control=feature.operation_control,
+            operation_snapshot=feature.operation_snapshot,
+        )
+        feature.bind_runtime(self.runtimes[-1])
+        app = SimpleNamespace(
+            bot_data={COORDINATOR_KEY: self.coordinator, ROUTER_KEY: self.router},
+            bot=SimpleNamespace(edit_message_text=AsyncMock(), edit_message_caption=AsyncMock()),
+        )
+        request = {"command": "s", "args": ["Tantara"], "chat_id": 10, "user_id": 1}
+        result = await client.request("command.dispatch", request, deadline=2)
+        initial = result["operation"]
+        op_id = initial["operation_id"]
+        worker = feature.operations[op_id]["task"]
+        try:
+            await asyncio.wait_for(started.wait(), 1)
+            _, segment = self.coordinator.accept_segment_report("search", initial)
+            self.coordinator.bind_segment_message(
+                segment.segment_id, owner_plugin_id="search", generation=segment.generation,
+                chat_id=10, message_id=748, message_kind="text",
+            )
+            response = await client.request("operation.control", {
+                "operation_id": op_id, "action": "cancel", "revision": initial["revision"],
+            }, deadline=2)
+            await asyncio.wait_for(cancelled.wait(), 1)
+            pending, _ = self.coordinator.accept_segment_report("search", response["operation"])
+            self.assertEqual(pending.state, "cancelling")
+            await asyncio.wait_for(expire_search(app, pending, now=pending.updated_at + 61), timeout=2)
+            self.assertIsNone(self.coordinator.active(10, 1))
+            self.assertEqual(feature.operations[op_id]["state"], "interrupted")
+            self.assertEqual(app.bot.edit_message_text.await_args.kwargs["message_id"], 748)
+            fresh = await client.request("command.dispatch", dict(request, args=[]), deadline=2)
+            new_record, _ = self.coordinator.accept_segment_report("search", fresh["operation"])
+            self.assertNotEqual(new_record.operation_id, op_id)
+            release.set()
+            await asyncio.wait_for(worker, 1)
+            self.assertEqual(self.coordinator.active(10, 1), new_record)
+            self.assertEqual(self.coordinator.get(op_id).state, "interrupted")
+            self.assertFalse(feature.plans)
+        finally:
+            release.set()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    async def test_search_exit_closes_the_current_card_and_releases_the_owner(self):
+        source = str(ROOT / "features/search/src")
+        if source not in sys.path:
+            sys.path.insert(0, source)
+        from telepiplex_search.service import SearchFeature
+
+        owner = {"chat_id": 10, "user_id": 1}
+        feature = SearchFeature(config={}, host=None)
+        for stage in ("release_confirmation", "release_selection", "prowlarr_recovery",
+                      "prowlarr_search", "series_scope"):
+            with self.subTest(stage=stage):
+                running = stage == "prowlarr_search"
+                initial = feature._new_operation(
+                    owner, state="running" if running else "awaiting_input",
+                    stage=stage, status_text="搜索", control="cancel" if running else "exit",
+                    kind="search",
+                )
+                op_id = initial["operation_id"]
+                plan_id = op_id[:10]
+                feature.operations[op_id].update(plan_id=plan_id, revision=16)
+                feature.plans[plan_id] = {"operation_id": op_id, "owner": (10, 1)}
+                initial = feature._advance_operation(
+                    op_id, state=initial["state"], stage=stage, status_text="搜索",
+                    control=initial["control"], details={"allow_running_callbacks": running,
+                        "keyboard": [[{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}]]},
+                )
+                _, active = self.coordinator.accept_segment_report("search", initial)
+                response = await feature.callback({**owner, "payload": f"cancel:{plan_id}"})
+                terminal, segment = self.coordinator.accept_segment_report("search", response["operation"])
+                self.assertEqual(segment.segment_id, active.segment_id)
+                self.assertEqual(terminal.state, "cancelled")
+                self.assertFalse(terminal.details.get("keyboard"))
+                self.assertFalse(terminal.details.get("allow_running_callbacks"))
+                self.assertIsNone(self.coordinator.active(10, 1))
+                self.assertNotIn(plan_id, feature.plans)
+                # A lost callback response can be retried before the Host sees it.
+                retry = await feature.callback({**owner, "payload": f"cancel:{plan_id}"})
+                self.assertEqual(retry["operation"], response["operation"])
+                stale = await feature.callback({**owner, "payload": f"release_back:{plan_id}"})
+                self.assertNotIn("operation", stale)
+
     async def test_search_actual_failures_release_real_host_identity_ownership(self):
         from app.handlers.interaction_handler import OperationReportSink
         source = str(ROOT / "features/search/src")

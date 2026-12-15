@@ -53,7 +53,7 @@ def build_prowlarr_query(
     scope = str(scope or "")
     if scope in _BASE_SCOPES:
         return title
-    if scope == "season" and season_number is not None:
+    if scope in {"season", "episode_range"} and season_number is not None:
         season = int(season_number)
         if season <= 0:
             raise ValueError("bounded_scope_incomplete")
@@ -95,6 +95,8 @@ def build_prowlarr_query_chain(
         raise ValueError("media_metadata_incomplete")
 
     scope = str(retrieval.get("scope") or "work")
+    if scope == "episode_range":
+        scope = "season"
     media_type = str(retrieval.get("media_type") or "")
     if media_type == "movie":
         scope = "movie"

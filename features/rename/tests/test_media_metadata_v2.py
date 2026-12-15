@@ -38,6 +38,28 @@ def contract(kind="whole_series"):
 
 
 class RenameMediaMetadataV2Test(unittest.TestCase):
+    def test_episode_range_keeps_unrelated_files_and_bounds_inferred_targets(self):
+        from telepiplex_rename.processor import _deterministic_episode_plan
+
+        value = contract()
+        value["scope"] = {"kind": "episode_range", "season_number": 1,
+                          "episode_start": 1, "episode_end": 8}
+        value["metadata_id"] = build_media_metadata_v2_id(value)
+        tree = [{"relative_path": f"Show.{marker}.mkv", "is_dir": False}
+                for marker in ("S01E01", "S01E08", "S01E09", "S02E01", "S01E02-E04")]
+        mapped = _deterministic_episode_plan(value, tree)
+        self.assertEqual([entry["episode_number"] for entry in mapped["episode_map"]], [1, 8])
+        mapped["episode_map"].append({"source_file": "Show.S01E09.mkv",
+                                      "season_number": 1, "episode_number": 9})
+        result = build_confirmed_rename_plan(
+            final_path="/src", selected_path="/Series", metadata={}, media_metadata=value,
+            ai_plan=mapped, file_tree=tree,
+        )
+        self.assertEqual([op["rename_to"] for op in result["operations"]],
+                         ["English Series S01E01.mkv", "English Series S01E08.mkv"])
+        self.assertEqual(set(result["unmatched_sources"]),
+                         {"Show.S01E09.mkv", "Show.S02E01.mkv", "Show.S01E02-E04.mkv"})
+
     def test_all_seasons_share_premiere_year_only_in_root(self):
         value = contract()
         value["identity"]["year"] = 2014

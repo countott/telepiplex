@@ -44,6 +44,7 @@ IDENTITY_KEYS = frozenset({
 NAMING_KEYS = frozenset({"naming_title", "naming_title_kind"})
 PRIMARY_REF_KEYS = frozenset({"provider", "id"})
 SCOPE_KEYS = frozenset({"kind", "season_number", "episode_number"})
+RANGE_KEYS = frozenset({"kind", "season_number", "episode_start", "episode_end"})
 PLACEMENT_KEYS = frozenset({"category_kind"})
 
 
@@ -65,6 +66,20 @@ def _exact_keys(value: object, expected: frozenset[str]) -> bool:
 
 def _positive_integer(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def scope_contains_episode(scope: dict, season: int, episode: int) -> bool:
+    """Check an observed coordinate against an already validated v2 scope."""
+    if not (_positive_integer(season) and _positive_integer(episode)):
+        return False
+    kind = scope["kind"]
+    if kind == "whole_series":
+        return True
+    if season != scope["season_number"]:
+        return False
+    if kind == "episode_range":
+        return scope["episode_start"] <= episode <= scope["episode_end"]
+    return kind == "season" or (kind == "episode" and episode == scope["episode_number"])
 
 
 def _id_payload(value: dict) -> dict:
@@ -163,7 +178,8 @@ def _diagnose(
         return _issue("$.identity.year", "year_invalid", "year must be a positive integer or null")
 
     scope = value.get("scope")
-    if not _exact_keys(scope, SCOPE_KEYS):
+    is_range = isinstance(scope, dict) and scope.get("kind") == "episode_range"
+    if not _exact_keys(scope, RANGE_KEYS if is_range else SCOPE_KEYS):
         return _issue("$.scope", "keys_invalid", "scope keys must be exact")
     kind = scope.get("kind")
     season = scope.get("season_number")
@@ -180,6 +196,11 @@ def _diagnose(
     ) or (
         kind == "episode" and media_type == "series"
         and _positive_integer(season) and _positive_integer(episode)
+    ) or (
+        is_range and media_type == "series" and _positive_integer(season)
+        and _positive_integer(scope["episode_start"])
+        and _positive_integer(scope["episode_end"])
+        and scope["episode_start"] < scope["episode_end"]
     )
     if not valid_scope:
         return _issue("$.scope", "scope_invalid", "scope coordinates do not match media_type and kind")

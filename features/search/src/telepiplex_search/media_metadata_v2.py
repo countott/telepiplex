@@ -232,8 +232,14 @@ def project_confirmed_media_metadata_v2(
     scope = {
         "kind": _text((requested_scope or {}).get("kind")),
         "season_number": (requested_scope or {}).get("season_number"),
-        "episode_number": (requested_scope or {}).get("episode_number"),
     }
+    if scope["kind"] == "episode_range":
+        scope.update(
+            episode_start=requested_scope.get("episode_start"),
+            episode_end=requested_scope.get("episode_end"),
+        )
+    else:
+        scope["episode_number"] = (requested_scope or {}).get("episode_number")
     result = {
         "schema_version": 2,
         "confirmed": True,

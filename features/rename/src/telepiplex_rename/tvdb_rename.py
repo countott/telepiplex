@@ -8,6 +8,7 @@ from telepiplex_plugin_sdk.media_metadata import (
     merge_resolved_items,
     series_titles,
 )
+from telepiplex_plugin_sdk.media_metadata_v2 import scope_contains_episode
 from .media_naming import naming_year, sanitize_path_name, sanitize_target_name
 from .subtitles import build_series_subtitle_plan
 
@@ -260,13 +261,13 @@ def build_confirmed_rename_plan(
                 int(scope["episode_number"]),
             ))
         else:
-            allowed_targets.update(
-                (int(item["season_number"]), int(item["episode_number"]))
-                for item in ai_plan.get("episode_map") or []
-                if isinstance(item, dict)
-                and item.get("season_number") is not None
-                and item.get("episode_number") is not None
-            )
+            for item in ai_plan.get("episode_map") or []:
+                if not isinstance(item, dict):
+                    continue
+                season = _safe_season_int(item.get("season_number"))
+                episode = _safe_episode_int(item.get("episode_number"))
+                if scope_contains_episode(scope, season, episode):
+                    allowed_targets.add((season, episode))
     else:
         for item in media_metadata.get("items") or []:
             if not isinstance(item, dict):

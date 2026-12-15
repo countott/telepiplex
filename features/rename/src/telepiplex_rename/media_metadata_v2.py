@@ -6,7 +6,8 @@ import re
 from copy import deepcopy
 from pathlib import PurePosixPath
 
-from telepiplex_plugin_sdk.media_metadata_v2 import validate_media_metadata_v2
+from telepiplex_plugin_sdk.episode_markers import has_multiple_episode_markers
+from telepiplex_plugin_sdk.media_metadata_v2 import scope_contains_episode, validate_media_metadata_v2
 
 
 _EPISODE = re.compile(
@@ -45,23 +46,14 @@ def scope_allows_coordinate(
         episode = int(episode)
     except (TypeError, ValueError):
         return False
-    if season < 1 or episode < 1:
-        return False
-    scope = value["scope"]
-    if scope["kind"] == "whole_series":
-        return True
-    if scope["kind"] == "season":
-        return season == scope["season_number"]
-    return bool(
-        scope["kind"] == "episode"
-        and season == scope["season_number"]
-        and episode == scope["episode_number"]
-    )
+    return scope_contains_episode(value["scope"], season, episode)
 
 
 def observed_episode_plan(contract: dict, file_tree: list[dict]) -> dict:
-    if validate_media_metadata_v2(contract) is None:
+    validated = validate_media_metadata_v2(contract)
+    if validated is None:
         raise ValueError("invalid media_metadata v2")
+    scope = validated["scope"]
     coordinates: dict[tuple[int, int], list[dict]] = {}
     unresolved = []
     for raw in file_tree or ():
@@ -70,8 +62,9 @@ def observed_episode_plan(contract: dict, file_tree: list[dict]) -> dict:
         path = str(raw.get("relative_path") or raw.get("path") or raw.get("name") or "")
         if PurePosixPath(path).suffix.casefold() not in _VIDEO_SUFFIXES:
             continue
-        match = _EPISODE.search(PurePosixPath(path).name)
-        if match is None:
+        name = PurePosixPath(path).name
+        match = _EPISODE.search(name)
+        if match is None or has_multiple_episode_markers(name):
             unresolved.append({
                 "relative_path": path,
                 "reason_code": "coordinate_unparseable",
@@ -79,7 +72,7 @@ def observed_episode_plan(contract: dict, file_tree: list[dict]) -> dict:
             continue
         season = int(match.group("season"))
         episode = int(match.group("episode"))
-        if not scope_allows_coordinate(contract, season, episode):
+        if not scope_contains_episode(scope, season, episode):
             unresolved.append({
                 "relative_path": path,
                 "season_number": season,

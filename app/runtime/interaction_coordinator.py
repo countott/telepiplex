@@ -830,7 +830,15 @@ class InteractionCoordinator:
                 reopen=True, strict_owner=True)
             return self.get_message_cleanup(operation_id, message_id)
 
-    def _queue_operation_message_cleanups(self, operation_id, *, reason):
+    def _retire_operation_controls(self, operation_id, *, reason):
+        # A terminal report may outlive the RPC that claimed a button. Retire
+        # the claim in the same transaction, without depending on its finally.
+        self._connection.execute(
+            "UPDATE operation_message_segments SET callback_state='idle', "
+            "callback_token='', callback_busy_text='', callback_host_instance='' "
+            "WHERE operation_id=? AND callback_state='busy'",
+            (str(operation_id),),
+        )
         rows = self._connection.execute(
             "SELECT message_id, segment_id, generation FROM operation_message_segments "
             "WHERE operation_id=? AND message_id IS NOT NULL",
@@ -1017,7 +1025,7 @@ class InteractionCoordinator:
                     )
                 self._apply_receipt_transitions(previous, values)
                 if values["state"] in TERMINAL_STATES:
-                    self._queue_operation_message_cleanups(values["operation_id"], reason="terminal")
+                    self._retire_operation_controls(values["operation_id"], reason="terminal")
                 stored = self._connection.execute(
                     "SELECT * FROM operations WHERE operation_id = ?",
                     (values["operation_id"],),
@@ -1297,12 +1305,12 @@ class InteractionCoordinator:
                     "SELECT * FROM operations WHERE operation_id = ?",
                     (values["operation_id"],),
                 ).fetchone()
+                if values["state"] in TERMINAL_STATES:
+                    self._retire_operation_controls(values["operation_id"], reason="terminal")
                 segment_row = self._connection.execute(
                     "SELECT * FROM operation_message_segments WHERE segment_id = ?",
                     (segment_id,),
                 ).fetchone()
-                if values["state"] in TERMINAL_STATES:
-                    self._queue_operation_message_cleanups(values["operation_id"], reason="terminal")
                 self._connection.execute("COMMIT")
             except InteractionError:
                 self._connection.execute("ROLLBACK")
@@ -3304,7 +3312,7 @@ class InteractionCoordinator:
                         "SELECT * FROM operations WHERE operation_id = ?",
                         (current.operation_id,),
                     ).fetchone()
-                    self._queue_operation_message_cleanups(current.operation_id, reason="interrupted")
+                    self._retire_operation_controls(current.operation_id, reason="interrupted")
                     interrupted.append(self._from_row(stored))
                 self._connection.execute("COMMIT")
             except Exception:

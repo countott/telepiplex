@@ -75,6 +75,7 @@ from app.handlers.interaction_handler import (
     render_operation,
 )
 from app.handlers.config_handler import register_feature_config_handlers
+from app.runtime.search_timeouts import SEARCH_WATCHDOG_KEY, watch_search_timeouts
 from app.utils.logger import host_log_path
 try:
     from app.utils.message_queue import add_task_to_queue, queue_worker
@@ -103,7 +104,7 @@ DEFAULT_PLUGIN_CATALOG_URL = PLUGIN_DEFAULTS["catalog"]
 
 
 def get_version(md_format=False):
-    version = "v3.11.0-host"
+    version = "v3.12.0-host"
     if md_format:
         return escape_markdown(version, version=2)
     return version
@@ -691,6 +692,7 @@ async def run_application_polling(application, after_start=None, stop_event=None
             [
                 bot_data.pop(PLUGIN_UPDATE_TASK_KEY, None),
                 bot_data.pop(OPERATION_RECOVERY_TASK_KEY, None),
+                bot_data.pop(SEARCH_WATCHDOG_KEY, None),
             ]
             if isinstance(bot_data, dict)
             else []
@@ -836,6 +838,11 @@ async def start_host_runtime(application, manager):
             coordinator,
             recovery,
         )
+        watchdog = application.bot_data.get(SEARCH_WATCHDOG_KEY)
+        if watchdog is None or watchdog.done():
+            application.bot_data[SEARCH_WATCHDOG_KEY] = asyncio.create_task(
+                watch_search_timeouts(application), name="telepiplex-search-timeouts",
+            )
     await set_bot_menu(application)
     queue_host_startup_notice()
     plugin_config = (init.bot_config or {}).get("plugins") or {}

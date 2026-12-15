@@ -12,6 +12,7 @@ import unicodedata
 import uuid
 from copy import deepcopy
 from dataclasses import replace
+from datetime import date
 from types import MappingProxyType
 
 from telepiplex_plugin_sdk import FeatureError
@@ -132,13 +133,29 @@ from .series_scope import (
     apply_series_scope,
     series_inventory,
     series_seasons,
-    series_scope_options,
 )
 from .work_discovery import build_root_work_search_plan
 
 
 def _text(value) -> str:
     return " ".join(str(value or "").replace("\xa0", " ").split())
+
+
+def _scope_page(rows, page, callback, controls):
+    # Host accepts at most ten rows. Reserve navigation and terminal controls.
+    if len(rows) <= 9:
+        return [*rows, controls]
+    page_size = 8
+    last = (len(rows) - 1) // page_size
+    if not 0 <= page <= last:
+        raise FeatureError("invalid_callback", "scope page is out of bounds")
+    navigation = [
+        {"text": label, "callback_data": f"{callback}:{target}"}
+        for label, target in (("上一页", page - 1), ("下一页", page + 1))
+        if 0 <= target <= last
+    ]
+    start = page * page_size
+    return [*rows[start:start + page_size], navigation, controls]
 
 
 def _v2_scope_from_private_contract(contract: dict) -> dict:
@@ -157,6 +174,13 @@ def _v2_scope_from_private_contract(contract: dict) -> dict:
         (contract.get("retrieval") or {}).get("scope")
         or decision.get("scope")
     )
+    if kind == "episode_range":
+        return {
+            "kind": kind,
+            "season_number": decision["season_number"],
+            "episode_start": decision["episode_start"],
+            "episode_end": decision["episode_end"],
+        }
     if kind not in {"whole_series", "season", "episode"}:
         raise ValueError("confirmed_scope_required")
     return {
@@ -1585,6 +1609,15 @@ class SearchFeature:
         action, plan_id = parts[:2]
         stored = self.plans.get(plan_id)
         if not stored or stored["owner"] != self._owner_key(request):
+            # The Host may retry after losing the terminal callback response.
+            operation = self._operation_for_owner(self._owner_key(request))
+            if (
+                action == "cancel" and not stored and operation
+                and operation.get("plan_id") == plan_id
+                and operation.get("state") == "cancelled"
+            ):
+                return {"actions": [], "session": {"state": "close"},
+                        "operation": self._operation_view(operation)}
             return self._closed("⚠️ 搜索任务已过期，请重新搜索。")
         if action in {"release_confirm", "release_back"}:
             operation = self.operations[stored["operation_id"]]
@@ -1648,17 +1681,19 @@ class SearchFeature:
                 stored,
                 terminal_status=terminal_status,
             )
+            stored["release_search_stopped"] = True
             self._cancel_release_tasks(stored)
-            self._release_plan(plan_id)
             result = self._closed("已退出本次搜索。")
             if operation_id:
+                # The stage determines which existing Host segment owns this edit.
                 result["operation"] = self._advance_operation(
                     operation_id,
                     state="cancelled",
-                    stage="cancelled",
+                    stage=self.operations[operation_id]["stage"],
                     status_text="已退出搜索。",
                     control="",
                 )
+            self._release_plan(plan_id)
             return result
         if action == "reject":
             operation_id = stored.get("operation_id")
@@ -1805,6 +1840,7 @@ class SearchFeature:
                 url_count=len(parsed.urls),
             )
         task_id = f"search-plan-{operation['operation_id']}"
+        operation["planning_started"] = False
         task = self.runtime.spawn(
             self._prepare_plan_task(
                 raw_query,
@@ -1833,6 +1869,10 @@ class SearchFeature:
         operation_id,
         locked_identity=None,
     ):
+        operation = self.operations[operation_id]
+        operation["planning_started"] = True
+        if operation.get("state") in {"interrupted", "cancelled"}:
+            return
         try:
             result = await self._prepare_plan(
                 raw_query,
@@ -1841,6 +1881,8 @@ class SearchFeature:
                 operation_id=operation_id,
                 locked_identity=locked_identity,
             )
+            if operation.get("state") in {"cancelling", "cancelled", "interrupted"}:
+                raise asyncio.CancelledError
             action = (result.get("actions") or [{}])[0]
             returned_operation = (
                 result.get("operation")
@@ -1915,6 +1957,8 @@ class SearchFeature:
                 )
         except asyncio.CancelledError:
             self._release_plan(plan_id)
+            if operation.get("state") in {"interrupted", "cancelled"}:
+                return
             await self._report_operation(
                 operation_id,
                 state="cancelled",
@@ -2212,6 +2256,8 @@ class SearchFeature:
                 task.cancel()
 
     async def _submission_task(self, plan_id, stored, raw_index, operation_id):
+        if self.operations[operation_id].get("state") in {"cancelled", "interrupted"}:
+            return
         stored["submission_task_started"] = True
         try:
             result = await self._submit_release(
@@ -3315,7 +3361,7 @@ class SearchFeature:
         # specials are intentionally excluded from this pipeline.
         return
 
-    def _series_scope_action(self, plan_id: str, stored: dict) -> dict:
+    def _series_scope_action(self, plan_id: str, stored: dict, page: int = 0) -> dict:
         contract = stored["plan"]["media_metadata"]
         inventory = series_inventory(contract)
         decision = ((contract.get("evidence") or {}).get("decision") or {})
@@ -3387,10 +3433,11 @@ class SearchFeature:
                     "text": label,
                     "callback_data": f"search:scope:{plan_id}:season:{season}",
                 }])
-        keyboard.append([{
-            "text": "返回",
-            "callback_data": f"search:cancel:{plan_id}",
-        }])
+        keyboard = _scope_page(
+            keyboard, page, f"search:scope:{plan_id}:seasons",
+            [{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}],
+        )
+        stored["season_page"] = page
         if all_completed:
             text = (
                 f"已确认剧集，共 {len(seasons)} 季。"
@@ -3452,6 +3499,7 @@ class SearchFeature:
         plan_id: str,
         stored: dict,
         season: int,
+        page: int = 0,
     ) -> dict:
         contract = stored["plan"]["media_metadata"]
         inventory = series_inventory(contract)
@@ -3472,6 +3520,7 @@ class SearchFeature:
             return f"第 {number} {unit}"
 
         keyboard = []
+        end = inventory.aired_range_end(season)
         if state == "completed":
             keyboard.append([{
                 "text": f"{ordinal(season, '季')} 全季",
@@ -3480,6 +3529,11 @@ class SearchFeature:
             episodes = inventory.all_by_season.get(season, ())
         else:
             episodes = inventory.aired_by_season.get(season, ())
+            if end is not None:
+                keyboard.append([{
+                    "text": f"已播合集（第 01–{end:02d} 集）",
+                    "callback_data": f"search:scope:{plan_id}:aired:{season}:{end}",
+                }])
         for episode in episodes:
             keyboard.append([{
                 "text": ordinal(episode, "集"),
@@ -3487,10 +3541,17 @@ class SearchFeature:
                     f"search:scope:{plan_id}:episode:{season}:{episode}"
                 ),
             }])
-        keyboard.append([{
-            "text": "返回",
-            "callback_data": f"search:cancel:{plan_id}",
-        }])
+        controls = []
+        decision = (contract.get("evidence") or {}).get("decision") or {}
+        if decision.get("scope") != "season":
+            controls.append({
+                "text": "返回选季",
+                "callback_data": f"search:scope:{plan_id}:seasons:{stored.get('season_page', 0)}",
+            })
+        controls.append({"text": "退出", "callback_data": f"search:cancel:{plan_id}"})
+        keyboard = _scope_page(
+            keyboard, page, f"search:scope:{plan_id}:episodes:{season}", controls,
+        )
         aired_count = len(inventory.aired_by_season.get(season, ()))
         total = inventory.season_totals.get(season)
         if state == "completed":
@@ -3498,16 +3559,17 @@ class SearchFeature:
                 f"已确认第 {season} 季：共 {total or len(episodes)} 集，"
                 "请选择下载范围。"
             )
-        elif total:
-            text = (
-                f"第 {season} 季尚未播完：已播 {aired_count}/{total}。"
-                "请选择已播单集。"
-            )
         else:
             text = (
-                f"第 {season} 季尚未确认完整集数：已播 {aired_count} 集。"
-                "请选择已播单集。"
+                f"第 {season} 季尚未播完，已播 {aired_count}/{total}。"
+                if total else f"第 {season} 季总集数待确认，已播 {aired_count} 集。"
             )
+            if end is not None:
+                text += "请选择已播合集或单集。"
+            elif episodes:
+                text += "请选择已播单集。"
+            else:
+                text += "暂无可搜索的已播集。"
         log_search_event(
             runtime_context.logger,
             "search.series_episode_menu",
@@ -3646,7 +3708,7 @@ class SearchFeature:
         return self._start_selected_release(plan_id, stored)
 
     def _apply_selected_series_scope(self, plan_id, contract, scope, **coordinates):
-        inventory = series_inventory(contract)
+        inventory = series_inventory(contract, today=coordinates.get("today"))
         items = [
             item for item in contract.get("items") or ()
             if isinstance(item, dict)
@@ -3681,6 +3743,22 @@ class SearchFeature:
     ) -> dict:
         contract = stored["plan"]["media_metadata"]
         decision = ((contract.get("evidence") or {}).get("decision") or {})
+        if choice == "seasons" and len(coordinates) == 1:
+            return self._series_scope_action(plan_id, stored, int(coordinates[0]))
+        if choice == "episodes" and len(coordinates) == 2:
+            return self._series_episode_scope_action(
+                plan_id, stored, int(coordinates[0]), int(coordinates[1]),
+            )
+        if choice == "aired" and len(coordinates) == 2:
+            season, end = map(int, coordinates)
+            today = date.today()
+            if series_inventory(contract, today=today).aired_range_end(season) != end:
+                # Re-display on air-date rollover instead of silently widening the selection.
+                return self._series_episode_scope_action(plan_id, stored, season)
+            stored["plan"]["media_metadata"] = self._apply_selected_series_scope(
+                plan_id, contract, "episode_range", season_number=season, today=today,
+            )
+            return self._start_selected_release(plan_id, stored)
         if choice == "whole_series":
             stored["plan"]["media_metadata"] = self._apply_selected_series_scope(
                 plan_id, contract, "whole_series"
@@ -3856,8 +3934,14 @@ class SearchFeature:
             (contract.get("placement") or {}).get("category_kind"),
         )
         if not route:
+            message = "❌ 媒体分类没有对应保存目录。"
+            result = self._closed(message)
+            result["operation"] = self._advance_operation(
+                stored["operation_id"], state="failed", stage="identity_confirmation",
+                status_text=message, control="", details={},
+            )
             self._release_plan(plan_id)
-            return self._closed("❌ 媒体分类没有对应保存目录。")
+            return result
         stored["selected_path"] = route["path"]
         stored["identity_presentation"] = build_identity_presentation(
             contract
@@ -4000,8 +4084,13 @@ class SearchFeature:
         stored["confirmed_contract"] = public_contract
         stored["active_prowlarr_queries"] = list(queries)
         stored["release_search_phase"] = "prowlarr_request"
+        # Discovery, fallback and per-indexer queries share one wall-clock budget.
+        deadline = asyncio.get_running_loop().time() + self._global_prowlarr_timeout()
         try:
-            indexers = await asyncio.to_thread(self.indexer_loader)
+            async with asyncio.timeout_at(deadline):
+                indexers = await asyncio.to_thread(self.indexer_loader)
+        except TimeoutError:
+            return self._query_recovery(plan_id, queries, "获取索引器列表超时。")
         except Exception as exc:
             indexers = []
             indexer_list_error = f"{type(exc).__name__}: {exc}"
@@ -4015,6 +4104,7 @@ class SearchFeature:
                 media_type,
                 contract,
                 indexers,
+                deadline=deadline,
             )
         return await self._confirm_and_search_aggregate(
             plan_id,
@@ -4023,7 +4113,25 @@ class SearchFeature:
             media_type,
             contract,
             indexer_list_error=indexer_list_error,
+            deadline=deadline,
         )
+
+    @staticmethod
+    def _query_recovery(plan_id, queries, message):
+        return {
+            "actions": [{
+                "kind": "edit_message",
+                "text": "❌ 资源搜索失败\n搜索词：" + " / ".join(queries) + "\n" + message.replace("Prowlarr ", ""),
+                "data": {"keyboard": [[{
+                    "text": "重试搜索",
+                    "callback_data": f"search:confirm:{plan_id}",
+                }], [{
+                    "text": "退出",
+                    "callback_data": f"search:cancel:{plan_id}",
+                }]]},
+            }],
+            "session": {"state": "close"},
+        }
 
     async def _confirm_and_search_aggregate(
         self,
@@ -4033,6 +4141,7 @@ class SearchFeature:
         media_type: str,
         contract: dict,
         *,
+        deadline: float,
         indexer_list_error: str = "",
     ) -> dict:
         tasks = [
@@ -4047,13 +4156,22 @@ class SearchFeature:
         ]
         stored["indexer_tasks"] = list(tasks)
         try:
+            remaining = max(0, deadline - asyncio.get_running_loop().time())
+            _, pending = await asyncio.wait(tasks, timeout=remaining)
+            for task in pending:
+                task.cancel()
             outcomes = await asyncio.gather(*tasks, return_exceptions=True)
         finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
             stored["indexer_tasks"] = []
         raw_items = []
         errors = {}
         successful_queries = 0
-        for query, outcome in zip(queries, outcomes):
+        for query, task, outcome in zip(queries, tasks, outcomes):
+            if task in pending:
+                outcome = ProwlarrRequestError("查询超时，请稍后重试。", kind="timeout", retryable=True)
             if isinstance(outcome, BaseException):
                 error = self._prowlarr_error(outcome)
                 errors[query] = error
@@ -4077,31 +4195,10 @@ class SearchFeature:
                 )
         if not successful_queries:
             error = self._all_query_variants_error(queries, errors)
-            return {
-                "actions": [{
-                    "kind": "edit_message",
-                    "text": (
-                        "❌ 资源搜索失败\n"
-                        "搜索词："
-                        + " / ".join(queries)
-                        + "\n"
-                        f"{str(error['message']).replace('Prowlarr ', '')}"
-                    ),
-                    "data": {"keyboard": [[{
-                        "text": "重试搜索",
-                        "callback_data": f"search:confirm:{plan_id}",
-                    }], [{
-                        "text": "退出",
-                        "callback_data": f"search:cancel:{plan_id}",
-                    }]]},
-                }],
-                "session": {"state": "close"},
-            }
+            return self._query_recovery(plan_id, queries, str(error["message"]))
         try:
-            indexer_summary = await asyncio.to_thread(
-                self.indexer_summary,
-                raw_items,
-            )
+            async with asyncio.timeout_at(deadline):
+                indexer_summary = await asyncio.to_thread(self.indexer_summary, raw_items)
         except Exception as exc:
             indexer_summary = {
                 "enabled_indexers": [],
@@ -4311,6 +4408,8 @@ class SearchFeature:
         media_type: str,
         contract: dict,
         indexers,
+        *,
+        deadline: float,
     ) -> dict:
         first_wave, remaining_wave = plan_prowlarr_waves(
             indexers,
@@ -4325,6 +4424,7 @@ class SearchFeature:
                 queries,
                 media_type,
                 contract,
+                deadline=deadline,
                 indexer_list_error=(
                     "Prowlarr enabled indexer list contained no valid IDs"
                 ),
@@ -4344,7 +4444,7 @@ class SearchFeature:
         down_indexers = []
         completed = 0
         started = time.monotonic()
-        timeout = self._global_prowlarr_timeout()
+        timeout = max(0, deadline - asyncio.get_running_loop().time())
         task_count = len(normalized_indexers) * len(queries)
         semaphore = asyncio.Semaphore(min(12, max(1, task_count)))
 
@@ -4538,7 +4638,7 @@ class SearchFeature:
                     timeout_error = {
                         "message": (
                             "超过 Prowlarr 全局搜索超时"
-                            f"（{int(timeout)} 秒）"
+                            f"（{int(self._global_prowlarr_timeout())} 秒）"
                         ),
                         "kind": "timeout",
                         "http_status": 0,
@@ -4840,6 +4940,8 @@ class SearchFeature:
             else deepcopy(stored["confirmed_contract"])
         )
         operation = self.operations[operation_id]
+        if operation.get("state") in {"cancelling", "cancelled", "interrupted"}:
+            raise asyncio.CancelledError
         if not operation.get("search_segment_sealed"):
             await self._report_operation(
                 operation_id,
@@ -4851,6 +4953,8 @@ class SearchFeature:
             )
             await self._seal_operation_segment(operation_id, "search")
             operation["search_segment_sealed"] = True
+        if operation.get("state") in {"cancelling", "cancelled", "interrupted"}:
+            raise asyncio.CancelledError
         handoff = operation.get("handoff_operation")
         if not isinstance(handoff, dict):
             handoff = self._advance_operation(
@@ -4898,7 +5002,16 @@ class SearchFeature:
                 "Host rejected search handoff ownership",
             )
         operation["handoff_pending"] = False
+        if operation.get("state") != "handed_off":
+            raise asyncio.CancelledError
         try:
+            metadata = {"media_metadata": contract} if contract is not None else {}
+            if ((contract or {}).get("scope") or {}).get("kind") == "episode_range":
+                # Preserve per-episode evidence without asking Search to resolve an unfinished season.
+                metadata["subtitle_context"] = build_subtitle_context(
+                    stored.get("private_confirmed_contract") or {},
+                    stored.get("selected_candidate") or {},
+                )
             result = await self.host.call_capability(
                 "download.provider",
                 "submit",
@@ -4909,7 +5022,7 @@ class SearchFeature:
                     "user_id": stored["owner"][1],
                     "operation_id": operation_id,
                     "operation_revision": handoff["revision"],
-                    **({"media_metadata": contract} if contract is not None else {}),
+                    **metadata,
                     "release": {
                         "title": item.get("title") or "",
                         "indexer": item.get("indexer") or "",
@@ -7144,6 +7257,8 @@ class SearchFeature:
             )
         media_type = str(retrieval.get("media_type") or "")
         scope = str(retrieval.get("scope") or "work")
+        if scope == "episode_range":
+            scope = "season"
         if media_type == "movie":
             scope = "movie"
         decision = ((contract.get("evidence") or {}).get("decision") or {})
@@ -7277,6 +7392,8 @@ class SearchFeature:
             # Refresh the confirmed provider anchors; never rediscover by a title.
             candidate = await self._hydrate_selected_candidate(
                 candidate, metadata_id=plan_id, raw_query=snapshot["raw_query"], require_anchor=True)
+            if self.operations[operation_id]["state"] != "running":
+                return
             snapshot["candidate"] = candidate
             snapshot["inventory_expires"] = self._inventory_cache_expiry(candidate)
             snapshot["config_key"] = cache_key(self.config)
@@ -7289,6 +7406,8 @@ class SearchFeature:
         except asyncio.CancelledError:
             raise
         except Exception:
+            if self.operations[operation_id]["state"] == "cancelled":
+                return
             self._release_plan(plan_id)
             await self._report_operation(operation_id, state="failed", stage="planning",
                                          status_text="季集目录更新失败，请使用 /s 重试。", control="")
@@ -7346,7 +7465,10 @@ class SearchFeature:
         operation = self.operations.get(operation_id)
         if operation is None:
             raise FeatureError("not_found", "search operation was not found")
-        if operation.get("state") in {"completed", "cancelled", "failed"}:
+        if operation.get("state") in {"completed", "cancelled", "failed", "interrupted"}:
+            return {"actions": [], "operation": self._operation_view(operation)}
+        timeout_reason = request.get("timeout_reason")
+        if timeout_reason and operation.get("state") == "handed_off":
             return {"actions": [], "operation": self._operation_view(operation)}
         try:
             operation["revision"] = max(
@@ -7359,14 +7481,31 @@ class SearchFeature:
         if action not in {"exit", "cancel"}:
             raise FeatureError("invalid_control", "search control is invalid")
         owner = (operation["chat_id"], operation["user_id"])
-        self.awaiting_queries.discard(owner)
-        self.raw_search.awaiting_queries.discard(owner)
-        self.config_wizard.clear({"chat_id": owner[0], "user_id": owner[1]})
+        if self.owner_operations.get(owner) == operation_id:
+            self.awaiting_queries.discard(owner)
+            self.raw_search.awaiting_queries.discard(owner)
+            self.config_wizard.clear({"chat_id": owner[0], "user_id": owner[1]})
         plan_id = str(operation.get("plan_id") or "")
         task = operation.get("task")
         stored = self.plans.get(plan_id) or {}
+        if timeout_reason:
+            # Host has fenced this operation already. Do not wait for the
+            # worker to acknowledge cancellation or publish a second terminal.
+            stored["release_search_stopped"] = True
+            self._cancel_release_tasks(stored or {"operation_id": operation_id})
+            if plan_id:
+                self._log_completed_once(plan_id, self.plans.get(plan_id), terminal_status="interrupted")
+                self._release_plan(plan_id)
+            terminal = self._advance_operation(
+                operation_id, state="interrupted", stage=operation["stage"],
+                status_text="本次搜索已中断。", control="", details={"interruption_reason": timeout_reason},
+            )
+            operation["host_interrupted"] = True
+            return {"actions": [], "operation": terminal}
+        task_id = str(operation.get("task_id") or "")
+        planning_unstarted = task_id.startswith("search-plan-") and not operation.get("planning_started")
         release_task_unstarted = (
-            str(operation.get("task_id") or "").startswith("search-releases-")
+            task_id.startswith("search-releases-")
             and not stored.get("release_search_phase")
         )
         raw_task_unstarted = (
@@ -7374,11 +7513,12 @@ class SearchFeature:
             and not stored.get("raw_worker_started")
         )
         submission_task_unstarted = (
-            str(operation.get("task_id") or "").startswith("search-submit-")
+            task_id.startswith("search-submit-")
             and not stored.get("submission_task_started")
         )
         release_task_finalizes = (
-            str(operation.get("task_id") or "").startswith("search-releases-")
+            task_id.startswith("search-releases-")
+            and operation.get("state") != "awaiting_input"
             and bool(stored.get("release_search_phase"))
             and task is not None and not task.done()
             and not stored.get("selection_frozen")
@@ -7395,11 +7535,14 @@ class SearchFeature:
         if (
             operation.get("state") == "awaiting_input"
             or task is None
+            or task.done()
+            or planning_unstarted
             or release_task_unstarted
             or raw_task_unstarted
             or submission_task_unstarted
-            or str(operation.get("task_id") or "").startswith("search-select-")
+            or task_id.startswith(("search-select-", "search-resume-"))
         ):
+            stored["release_search_stopped"] = True
             terminal = self._advance_operation(
                 operation_id,
                 state="cancelled",
@@ -7419,7 +7562,7 @@ class SearchFeature:
 
     async def operation_snapshot(self, request: dict) -> dict:
         requested = str(request.get("operation_id") or "")
-        terminal = {"completed", "cancelled", "failed", "handed_off"}
+        terminal = {"completed", "cancelled", "failed", "handed_off", "interrupted"}
         return {"operations": [
             self._operation_view(operation)
             for operation_id, operation in self.operations.items()
@@ -7470,8 +7613,10 @@ class SearchFeature:
         self.raw_search.awaiting_queries.discard(owner)
         plan_id = str(operation.get("plan_id") or "")
         if plan_id:
-            if str(operation.get("task_id") or "").startswith("search-select-"):
-                self._cancel_release_tasks(self.plans.get(plan_id) or {})
+            stored = self.plans.get(plan_id)
+            if stored is not None:
+                stored["release_search_stopped"] = True
+                self._cancel_release_tasks(stored)
             self._log_completed_once(
                 plan_id,
                 self.plans.get(plan_id),
@@ -7527,6 +7672,8 @@ class SearchFeature:
         next_plugin_id="",
     ):
         operation = self.operations[operation_id]
+        if operation.get("host_interrupted"):
+            return self._operation_view(operation)
         operation.update({
             "state": state,
             "stage": stage,
@@ -7537,9 +7684,14 @@ class SearchFeature:
         })
         if details is not None:
             operation["details"] = deepcopy(details)
+        if state in {"cancelled", "cancelling"}:
+            for key in ("keyboard", "allow_running_callbacks", "telegram_visibility"):
+                operation["details"].pop(key, None)
         return self._operation_view(operation)
 
     async def _report_operation(self, operation_id, **changes):
+        if self.operations[operation_id].get("host_interrupted"):
+            return
         view = self._advance_operation(operation_id, **changes)
         if view["chat_id"] and view["user_id"]:
             operation = self.operations[operation_id]

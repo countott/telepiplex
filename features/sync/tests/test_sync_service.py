@@ -741,6 +741,25 @@ class LibrarySyncServiceTest(unittest.TestCase):
             "category_kind": "animated_series",
         }])
 
+    def test_episode_range_filters_organized_files_before_sync(self):
+        from telepiplex_plugin_sdk.media_metadata_v2 import build_media_metadata_v2_id
+
+        contract = make_media_metadata_v2(media_type="series", category_kind="animated_series")
+        contract["scope"] = {"kind": "episode_range", "season_number": 1,
+                             "episode_start": 1, "episode_end": 8}
+        contract["metadata_id"] = build_media_metadata_v2_id(contract)
+        job = self.make_service().enqueue_organized_event({
+            "resource_name": "No Game, No Life", "selected_path": "/动画剧集",
+            "final_path": "/动画剧集/游戏人生", "media_metadata": contract,
+            "organization_result": {"status": "completed", "files": [
+                {"source_id": marker, "state": "organized",
+                 "target_path": f"/动画剧集/游戏人生/No Game, No Life {marker}.mkv"}
+                for marker in ("S01E01", "S01E08", "S01E09", "S02E01", "S01E02-E09", "S01E03-S02E01")
+            ]},
+        })
+        self.assertEqual([target["target_id"] for target in job["payload"]["targets"]],
+                         ["S01E01", "S01E08"])
+
     def test_organized_event_rejects_v1_metadata(self):
         service = self.make_service()
 

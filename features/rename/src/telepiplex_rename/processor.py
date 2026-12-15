@@ -674,7 +674,7 @@ def _confirmed_series_metadata(event: DownloadCompletedEvent):
 def _deterministic_episode_plan(media_metadata: dict, file_tree: list[dict]):
     if media_metadata.get("schema_version") == 2:
         observed = observed_episode_plan(media_metadata, file_tree)
-        if observed["unresolved"]:
+        if observed["unresolved"] and media_metadata["scope"]["kind"] != "episode_range":
             return None
         mapped = {
             (item["season_number"], item["episode_number"]): item["source"]
@@ -903,9 +903,10 @@ def _attempt_confirmed_series_rename(
     ai_plan = deterministic_plan
     ai_was_used = False
     if (
-        ai_plan is None
-        or ai_plan.get("subtitle_mapping_incomplete") is True
-    ) and _has_ai_episode_inference_config():
+        (ai_plan is None or ai_plan.get("subtitle_mapping_incomplete") is True)
+        and (media_metadata.get("scope") or {}).get("kind") != "episode_range"
+        and _has_ai_episode_inference_config()
+    ):
         context = {
             "metadata": metadata,
             "confirmed_media_metadata": media_metadata,

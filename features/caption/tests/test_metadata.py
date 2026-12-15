@@ -54,6 +54,22 @@ def test_video_release_and_explicit_episode_override_broad_download_scope():
     assert query.duration_seconds == 1200 and query.fps == 23.976 and query.file_size == 1234
 
 
+def test_episode_range_requires_an_in_scope_video_for_caption_queries():
+    metadata = media_metadata(media_type="series")
+    metadata["scope"] = {"kind": "episode_range", "season_number": 1,
+                         "episode_start": 1, "episode_end": 8}
+    metadata["metadata_id"] = build_media_metadata_v2_id(metadata)
+    assert metadata_query(metadata) == "Example 2020 S01E01"
+    query = make_query(metadata, item={"path": "/电视/Example.S01E08.1920x1080.x265.mkv"})
+    assert (query.season, query.episode) == (1, 8)
+    for marker in ("S01E01-E09", "S01E01-S01E09", "S01E01.S02E01"):
+        with pytest.raises(ValueError, match="multi_episode_video_unsupported"):
+            make_query(metadata, item={"path": f"/电视/Example.{marker}.mkv"})
+    for item in ({}, {"path": "/电视/Example.S01E09.mkv"}, {"path": "/电视/Example.S02E01.mkv"}):
+        with pytest.raises(ValueError, match="episode_outside_scope"):
+            make_query(metadata, item=item)
+
+
 def test_unnumbered_video_under_broad_series_scope_requires_mapping():
     with pytest.raises(ValueError, match="episode_mapping_unresolved"):
         make_query(media_metadata(media_type="series"), {}, {"path": "/电视/unknown.mkv"})

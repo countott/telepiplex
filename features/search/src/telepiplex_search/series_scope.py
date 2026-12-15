@@ -23,6 +23,18 @@ class SeriesInventory:
     season_totals: dict[int, int]
     state_by_season: dict[int, str]
 
+    def aired_range_end(self, season: int) -> int | None:
+        """Offer an aired pack only when every coordinate from E01 is verified."""
+        aired = self.aired_by_season.get(season, ())
+        if self.state_by_season.get(season) == "completed" or len(aired) < 2:
+            return None
+        if aired[-1] != len(aired) or aired[-1] > 999:
+            return None
+        total = self.season_totals.get(season)
+        if total is not None and aired[-1] >= total:
+            return None
+        return aired[-1]
+
 
 def _integer(value):
     try:
@@ -92,7 +104,14 @@ def series_inventory(contract: dict, *, today: date | None = None) -> SeriesInve
         episode = _integer(item.get("episode_number"))
         if season is None or season < 1 or episode is None or episode < 1:
             continue
-        all_by_season.setdefault(season, set()).add(episode)
+        coordinates = all_by_season.setdefault(season, set())
+        if episode in coordinates:
+            # Never freeze an ambiguous coordinate into a download request.
+            aired_by_season.get(season, set()).discard(episode)
+            scheduled_by_season.get(season, set()).discard(episode)
+            unknown_by_season.setdefault(season, set()).add(episode)
+            continue
+        coordinates.add(episode)
         airing_state = _item_airing_state(item, today)
         if airing_state == "aired":
             aired_by_season.setdefault(season, set()).add(episode)
@@ -163,6 +182,8 @@ def series_scope_options(contract: dict) -> tuple[str, ...]:
         inventory = series_inventory(contract)
         if inventory.state_by_season.get(season) == "completed":
             return ("season_all", "season_episode")
+        if inventory.aired_range_end(season):
+            return ("episode_range", "season_episode")
         return ("season_episode",)
     if scope == "whole_series":
         return ()
@@ -179,6 +200,8 @@ def series_scope_options(contract: dict) -> tuple[str, ...]:
             return ("whole_series",)
         return ("whole_series", "season", "episode")
     if len(seasons) <= 1:
+        if seasons and inventory.aired_range_end(seasons[0]):
+            return ("episode_range", "episode")
         return ("episode",) if seasons else ()
     return ("season", "episode")
 
@@ -387,18 +410,22 @@ def apply_series_scope(
         scope = "whole_series"
         season_number = None
         episode_number = None
-    elif choice in {"season", "episode"}:
+    elif choice in {"season", "episode_range", "episode"}:
         season_number = _integer(season_number)
         known_seasons = series_seasons(result)
         if season_number not in known_seasons:
             raise SeriesScopeError("season_not_found")
-        if choice == "season":
-            if (
+        if choice in {"season", "episode_range"}:
+            if choice == "episode_range":
+                end = inventory.aired_range_end(season_number)
+                if end is None:
+                    raise SeriesScopeError("aired_range_unavailable")
+            elif (
                 not allow_incomplete_aggregate
                 and inventory.state_by_season.get(season_number) != "completed"
             ):
                 raise SeriesScopeError("season_incomplete")
-            aired = inventory.aired_by_season.get(season_number, ())
+            aired = set(inventory.aired_by_season.get(season_number, ()))
             if inventory.seasons and not aired:
                 raise SeriesScopeError("season_not_aired")
             query = build_prowlarr_query(
@@ -410,9 +437,9 @@ def apply_series_scope(
                 item
                 for item in result.get("items") or []
                 if _integer(item.get("season_number")) == season_number
-                and _item_airing_state(item, today) == "aired"
+                and _integer(item.get("episode_number")) in aired
             ]
-            scope = "season"
+            scope = choice
             episode_number = None
         else:
             episode_number = _integer(episode_number)
@@ -444,6 +471,8 @@ def apply_series_scope(
     }
     evidence = result.setdefault("evidence", {})
     decision = evidence.setdefault("decision", {})
+    if scope == "episode_range":
+        decision.update(episode_start=1, episode_end=end)
     decision.update({
         "scope": scope,
         "season_number": season_number,

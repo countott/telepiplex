@@ -24,7 +24,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 ## What it does
 
 - **Confirm the work before finding a release.** Wikipedia and Wikidata discover works; TVDB, TMDB, Douban, and AniList enrich confirmed records within their respective roles. You choose between ambiguous matches. Search does not require AI.
-- **Search for a movie, full series, season, or episode.** Query your Prowlarr indexers, validate identity, year, and episode scope, then deduplicate and rank up to 12 releases.
+- **Search for a movie, full series, season, pack of aired episodes, or single episode.** Query your Prowlarr indexers, validate identity, year, and episode scope, then deduplicate and rank up to 12 releases.
 - **Download to 115 and track progress.** Authorize through a QR code or Access/Refresh Tokens, choose a destination, and follow download status with automatic token refresh.
 - **Organize actual files.** Identify movies, episodes, and external subtitles individually, and generate consistent paths and filenames. Files without a reliable mapping stay in place; destination conflicts are reported separately.
 - **Manage modules in Telegram.** Install, configure, update, enable, disable, and roll back Features. Routine Feature updates do not require restarting the Host container.
@@ -40,7 +40,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.11.0 supports old and new Features together. The new packages require Host API 1.11 and bundle SDK 2.4.0.
+Host 3.12.0 supports old and new Features together. The new packages require Host API 1.11 and bundle SDK 2.5.0.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -134,7 +134,9 @@ Send an exact title, optionally with a year or explicit episode range:
 
 You can also send a work page link from Douban, Wikipedia, Wikidata, TVDB, TMDB, or AniList directly to the conversation. Do not prefix links with `/s`.
 
-Follow the prompts to confirm the work, select an available full-series, season, or episode scope, and choose a release and 115 destination. Download progress appears in Telegram. When the download completes, an enabled rename Feature handles organization. If rename is not installed or enabled, the download completes with an explicit notice that automatic organization was skipped.
+Follow the prompts to confirm the work, select a range, and choose a release and 115 destination. Download progress appears in Telegram. When the download completes, an enabled rename Feature handles organization. If rename is not installed or enabled, the download completes with an explicit notice that automatic organization was skipped.
+
+When at least two consecutive episodes have aired starting with episode 1, you can search for a pack or an individual episode. If 8 of 22 episodes have aired, the pack option accepts only releases that explicitly cover episodes 1–8 of that season. Search again for later episodes. Exiting the release preview ends the search without submitting a download.
 
 Search requires an accurate media title. Descriptive discovery, typo inference, and screenshot recognition are not supported. Season 0, specials, OVA, OAD, and other extras are excluded from search. Unaired episodes, unknown air dates, or missing reliable episode inventories restrict the available selections; missing scope information is not guessed.
 
@@ -181,6 +183,8 @@ Telepiplex does not mount 115 storage for Plex. Make media accessible to Plex th
 | `/sync` | Inspect Plex jobs |
 
 Menus reflect enabled modules whose dependencies are available. One interaction can be active per user at a time. Use the current message's cancellation controls while a task runs. **Exit** closes an interaction before execution. **Cancel task** stops subsequent work and reports remote changes already made. **Cancel and roll back** is offered only when the completed changes have verifiable inverse operations. Canceling a download does not delete downloaded files.
+
+The Host ends a search after 30 minutes waiting for input, 15 minutes without a status update while running, or 60 seconds without confirmation while canceling. You can then start a new task. Tasks already handed off to Download follow the download lifecycle.
 
 ## Configuration, logs, and updates
 
@@ -275,15 +279,17 @@ The v3 main YAML stores directory references, shared credentials and one automat
 
 | Component | Version |
 | --- | --- |
-| Host | `3.11.0` |
-| SDK | `2.4.0` |
-| `download` | `2.4.0` |
-| `search` | `2.12.1` |
-| `rename` | `2.5.1` |
-| `sync` | `2.1.4` |
-| `caption` | `1.4.0` |
+| Host | `3.12.0` |
+| SDK | `2.5.0` |
+| `download` | `2.5.0` |
+| `search` | `2.13.0` |
+| `rename` | `2.6.0` |
+| `sync` | `2.2.0` |
+| `caption` | `1.5.0` |
 
-Host 3.11.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry; compatible Features can still be managed and updated. Upgrade existing Features individually. Each new package requires API 1.11 and bundles SDK 2.4.0. Code rollback keeps the latest credentials and settings; exporting a configuration for an older Host fails if it would change behavior.
+Host 3.12.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.5.0. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
+
+Before using aired episode ranges, update Host first, then Download, Rename and any installed Caption and Sync Features. Update Search last. Earlier SDK versions cannot read the new `episode_range` field.
 
 `main` is the active source branch for Core/Host and all five Features. The Host uses `telepiplex-v<semver>` tags, with release commits verified as contained in remote `main`. The release workflow publishes `ghcr.io/<owner>/telepiplex:<semver>` and `latest`, then creates a GitHub Release titled `Telepiplex <semver>` for that tag explicitly marked **Latest**. An ordinary `main` push does not update official images or Latest entry points.
 
@@ -319,7 +325,7 @@ for module in download search rename sync caption; do
 done
 ```
 
-The maintainer workspace follows [AGENTS.md](AGENTS.md): development and local validation on the Mac, Syncthing transfer to Unraid, and user-operated Git and publication on Unraid. Local test results and actual deployment results are recorded separately; see the [business-flow verification record](docs/audits/2026-09-05-iteration-results.md).
+The maintainer workspace follows [AGENTS.md](AGENTS.md). Develop, test and generate the release inventory on the Mac. After manually syncing the files to Unraid, run [Telepiplex Publisher](scripts/unraid/README.md) there to publish from a temporary Git workspace. Local test results and actual deployment results are recorded separately in the [business-flow verification record](docs/audits/2026-09-05-iteration-results.md).
 
 </details>
 

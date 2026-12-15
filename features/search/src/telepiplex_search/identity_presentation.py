@@ -71,6 +71,9 @@ def _scope(contract: dict, media_type: str) -> str:
         return "电影"
     if scope == "episode" and season is not None and episode is not None:
         return f"S{season:02d}E{episode:02d}"
+    if scope == "episode_range" and season is not None:
+        decision = contract["evidence"]["decision"]
+        return f"S{season:02d}E{decision['episode_start']:02d}-E{decision['episode_end']:02d}（已播）"
     if scope == "season" and season is not None:
         return f"第 {season} 季"
     return "全剧"

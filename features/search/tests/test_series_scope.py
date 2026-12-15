@@ -360,7 +360,8 @@ class SeriesScopeTest(unittest.TestCase):
     def test_incomplete_inventory_hides_unsafe_aggregate_scopes(self):
         value = contract(seasons=(1,), ongoing=True)
 
-        self.assertEqual(series_scope_options(value), ("episode",))
+        value["items"][-1]["aired"] = "2999-01-01"
+        self.assertEqual(series_scope_options(value), ("episode_range", "episode"))
         with self.assertRaisesRegex(SeriesScopeError, "series_incomplete"):
             apply_series_scope(
                 value,
@@ -374,6 +375,27 @@ class SeriesScopeTest(unittest.TestCase):
                 season_number=1,
                 today=date(2026, 8, 14),
             )
+
+    def test_episode_range_uses_only_a_contiguous_confirmed_aired_run(self):
+        value = contract(ongoing=True)
+        today = date(2026, 8, 14)
+        selected = apply_series_scope(value, "episode_range", season_number=1, today=today)
+        self.assertEqual([i["episode_number"] for i in selected["items"]], [1, 2])
+        self.assertEqual(selected["retrieval"]["query"], "The Glory S01")
+        self.assertEqual(selected["evidence"]["decision"]["episode_end"], 2)
+        for change in ({"aired": ""}, {"aired": "2999-01-01"}, {"episode_number": 4},
+                       {"air_date_conflict": True, "air_date_candidates": ["2026-01-01", "2999-01-01"]}):
+            with self.subTest(change=change):
+                unsafe = deepcopy(value)
+                unsafe["items"][1].update(change)
+                with self.assertRaises(SeriesScopeError):
+                    apply_series_scope(unsafe, "episode_range", season_number=1, today=today)
+
+    def test_ambiguous_next_episode_is_not_included_in_the_aired_pack(self):
+        value = contract(ongoing=True)
+        value["items"].append(dict(value["items"][2], aired="2026-01-02"))
+        selected = apply_series_scope(value, "episode_range", season_number=1, today=date(2026, 8, 14))
+        self.assertEqual([item["episode_number"] for item in selected["items"]], [1, 2])
 
     def test_scope_application_does_not_mutate_original(self):
         original = contract(seasons=(1,))

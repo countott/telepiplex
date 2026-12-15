@@ -131,15 +131,18 @@ class RawSearch:
                 search_prowlarr, stored["plan"]["raw_query"], None,
             ))
             started = time.monotonic()
-            while not pending.done():
-                done, _ = await asyncio.wait({pending}, timeout=5)
-                if not done:
-                    await feature._report_operation(
-                        operation_id, state="running", stage="prowlarr_search",
-                        status_text=f"正在直接搜索片源… 已等待 {int(time.monotonic() - started)} 秒",
-                        control="cancel", details={},
-                    )
-            results = await pending
+            # Heartbeats are not progress. Bound the entire wait even when
+            # the synchronous adapter never reaches its own socket timeout.
+            async with asyncio.timeout(feature._global_prowlarr_timeout()):
+                while not pending.done():
+                    done, _ = await asyncio.wait({pending}, timeout=5)
+                    if not done:
+                        await feature._report_operation(
+                            operation_id, state="running", stage="prowlarr_search",
+                            status_text=f"正在直接搜索片源… 已等待 {int(time.monotonic() - started)} 秒",
+                            control="cancel", details={},
+                        )
+                results = await pending
             if plan_id not in feature.plans:
                 return
             stored["release_by_id"] = {raw_release_id(item): item for item in results}
@@ -181,7 +184,7 @@ class RawSearch:
                 reason = "请检查搜索服务后重试 /pr。"
                 if isinstance(exc, ProwlarrConfigError):
                     reason = "请先通过 /search_config 配置搜索服务。"
-                elif isinstance(exc, ProwlarrRequestError) and exc.kind == "timeout":
+                elif isinstance(exc, TimeoutError) or (isinstance(exc, ProwlarrRequestError) and exc.kind == "timeout"):
                     reason = "查询超时，请稍后重试 /pr。"
                 await feature._report_operation(
                     operation_id, state="failed", stage="prowlarr_search",

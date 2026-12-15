@@ -56,6 +56,35 @@ def series_contract(
 
 
 class ReleaseGateTest(unittest.TestCase):
+    def test_episode_range_requires_the_exact_pack_and_matching_identity(self):
+        contract = series_contract(scope="episode_range", expected_seasons=(1,), season=1)
+        contract["identity"] = {"english_title": "Tantara", "chinese_title": "梦响年代", "year": "2026"}
+        contract["items"] = [{"season_number": 1, "episode_number": i} for i in range(1, 9)]
+        contract["evidence"]["decision"].update(episode_start=1, episode_end=8)
+        good = [
+            "【www.5BT0.com】梦响年代[第01-08集][简繁英字幕].Tantara.S01.2160p.NF.WEB-DL",
+            "Tantara.S01E01-E08.1080p",
+            "Tantara.S01E01-08.1080p",
+            "Tantara.S01.[第01至08集].WEB-DL",
+            "Tantara.S01E01–E08.WEB-DL",
+        ]
+        bad = [
+            "Tantara.S01", "Tantara.S01.Complete", "Tantara.S01E01",
+            "Tantara.S01E01-E07", "Tantara.S01E02-E08", "Tantara.S01E01-E09",
+            "Tantara.S01E01E08", "Tantara.S02E01-E08", "Tantara.S01E01-E08.S02",
+            "Tantara.S01E01-E08.S01E09", "Tantara.S01E01-E08.Special",
+            "Tantara.S01E01-E08.E09", "Tantara.S01E01-E08.第09集",
+            "Tantara.2020.S01E01-E08", "Another.Tantara.S01E01-E08",
+            "其他作品[第01-08集].Tantara.S01", "梦响年代[第01-08集].Another.S01",
+            "梦响年代[第01-09集].Tantara.S01E01-E08",
+        ]
+        releases = [release(title, f"{i:02x}") for i, title in enumerate(good + bad)]
+        result = gate_releases(releases, contract)
+        self.assertEqual([item["title"] for item in result.eligible], good)
+        self.assertEqual({item["scope_label"] for item in result.eligible}, {"S01E01-E08"})
+        contract["retrieval"]["scope"] = "season"
+        self.assertFalse(gate_releases(releases[:len(good)], contract).eligible)
+
     def test_numeric_movie_title_is_not_a_release_year(self):
         contract = {
             "identity": {"english_title": "1917", "year": "2019"},

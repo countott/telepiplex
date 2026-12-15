@@ -10,6 +10,7 @@ import time
 from copy import deepcopy
 from pathlib import PurePosixPath
 
+from telepiplex_plugin_sdk.episode_markers import has_multiple_episode_markers
 from telepiplex_plugin_sdk.media_metadata import (
     MEDIA_METADATA_KEY,
     SERIES_EPISODE_MAPPINGS,
@@ -18,6 +19,7 @@ from telepiplex_plugin_sdk.media_metadata import (
 )
 from telepiplex_plugin_sdk.media_metadata_v2 import (
     extract_confirmed_media_metadata_v2,
+    scope_contains_episode,
 )
 
 from . import rules as plex_rules
@@ -281,14 +283,17 @@ class LibrarySyncService:
                 continue
             season = scope.get("season_number")
             episode = scope.get("episode_number")
+            name = PurePosixPath(final_path).name
+            if has_multiple_episode_markers(name):
+                continue
             if season is None or episode is None:
                 marker = re.search(
                     r"(?i)(?:^|[^A-Z0-9])S(\d{1,3})E(\d{1,4})(?:[^A-Z0-9]|$)",
-                    PurePosixPath(final_path).name,
+                    name,
                 )
                 if marker:
                     season, episode = int(marker.group(1)), int(marker.group(2))
-            if season is None or episode is None:
+            if not scope_contains_episode(scope, season, episode):
                 continue
             seen_paths.add(final_path)
             targets.append({

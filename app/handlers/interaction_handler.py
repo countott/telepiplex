@@ -19,6 +19,7 @@ except ModuleNotFoundError:  # pragma: no cover - package-imported test/runtime 
     from app import init
 from app.runtime.interaction_coordinator import TERMINAL_STATES, OperationRecord
 from app.runtime.poster_grid import build_identity_poster, build_poster_grid
+from app.runtime.search_timeouts import expire_search, interrupt_search
 from app.runtime.telegram_text import bounded_photo_caption
 from app.utils.log_sanitizer import sanitize_log_text
 
@@ -56,6 +57,7 @@ _TERMINAL_CONTROL_LABELS = frozenset({
 })
 _CONTROL_IN_PROGRESS_STATES = {"cancelling", "rolling_back"}
 _SEGMENT_EDIT_MAX_ATTEMPTS = 3
+SEGMENT_EDIT_TIMEOUT = 10
 OPERATION_PROJECTION_COALESCE_SECONDS = 0.1
 
 
@@ -1122,6 +1124,12 @@ async def operation_gate(update, context):
     if coordinator is None:
         return
     record = coordinator.active(int(chat.id), int(user.id))
+    if record is not None and await expire_search(context.application, record):
+        # Timed-out prompts must not consume the next command, or route a late
+        # text reply through an unrelated Feature session.
+        if query is None and not str(getattr(update.effective_message, "text", "") or "").lstrip().startswith("/"):
+            raise ApplicationHandlerStop
+        record = coordinator.active(int(chat.id), int(user.id))
     if record is None:
         query = getattr(update, "callback_query", None)
         if query is not None:
@@ -1160,7 +1168,7 @@ async def operation_gate(update, context):
             )
             claimed = None
             if segment is not None and raw_data in allowed:
-                busy_text = _segment_callback_busy_text(segment)
+                busy_text = _segment_callback_busy_text(segment, raw_data)
                 claimed = coordinator.claim_segment_callback(
                     record.plugin_id,
                     record.operation_id,
@@ -1359,7 +1367,12 @@ async def _dispatch_operation_control(update, context):
         await query.answer("正在回滚配置...")
         await render_operation(context.application, None, rolling)
         return
-    await query.answer("处理中...")
+    try:
+        async with asyncio.timeout(3):
+            await query.answer("处理中...")
+    except Exception:
+        # Telegram can expire the acknowledgement while the control is valid.
+        pass
     # Answering a Telegram callback yields control.  A Feature handoff may be
     # accepted while that happens, so route the request from a fresh ownership
     # snapshot instead of the record used to validate the button.
@@ -1376,6 +1389,7 @@ async def _dispatch_operation_control(update, context):
     router = context.application.bot_data.get(ROUTER_KEY)
     route = router.plugin_route(record.plugin_id) if router is not None else None
     if route is None:
+        await interrupt_search(context.application, record)
         return
 
     try:
@@ -1392,18 +1406,19 @@ async def _dispatch_operation_control(update, context):
             if remaining <= 0:
                 raise TimeoutError("operation control deadline exceeded")
             try:
-                result = await route.client.request(
-                    "operation.control",
-                    {
-                        "operation_id": dispatched.operation_id,
-                        "action": action,
-                        "revision": dispatched.revision,
-                    },
-                    deadline=remaining,
-                    idempotency_key=(
-                        f"operation-control:{dispatched.operation_id}:{action}"
-                    ),
-                )
+                async with asyncio.timeout_at(deadline_at):
+                    result = await route.client.request(
+                        "operation.control",
+                        {
+                            "operation_id": dispatched.operation_id,
+                            "action": action,
+                            "revision": dispatched.revision,
+                        },
+                        deadline=remaining,
+                        idempotency_key=(
+                            f"operation-control:{dispatched.operation_id}:{action}"
+                        ),
+                    )
             except Exception:
                 latest = coordinator.get(dispatched.operation_id)
                 next_route = (
@@ -1461,12 +1476,18 @@ async def _dispatch_operation_control(update, context):
         from app.handlers.plugin_handler import handle_feature_result
 
         await handle_feature_result(update, context, route, normalized)
+        # A missing, rejected or no-op reply must not strand the old search.
+        # interrupt_search checks that ownership and revision are unchanged.
+        if record.plugin_id == "search":
+            await interrupt_search(context.application, record)
     except Exception as exc:
         _log(
             "error",
             "Feature 任务控制失败："
             f"operation_id={record.operation_id}, error={type(exc).__name__}",
         )
+        if await interrupt_search(context.application, record):
+            return
         try:
             await context.application.bot.send_message(
                 chat_id=record.chat_id,
@@ -1494,6 +1515,8 @@ def _normalize_control_result(record: OperationRecord, result: dict) -> dict:
     for key in base:
         if key in operation:
             base[key] = operation[key]
+    if isinstance(operation.get("segment"), dict):
+        base["segment"] = operation["segment"]
     normalized = dict(result) if "operation" in result else {"actions": []}
     normalized.setdefault("actions", [])
     normalized["operation"] = base
@@ -1711,16 +1734,17 @@ async def _render_claimed_segment_busy(application, record, segment) -> None:
             generation=live.generation, message_id=live.message_id,
         )
         try:
-            if live.message_kind == "photo":
-                await application.bot.edit_message_caption(
-                    chat_id=current.chat_id, message_id=live.message_id,
-                    caption=busy_text, reply_markup={"inline_keyboard": []},
-                )
-            else:
-                await application.bot.edit_message_text(
-                    chat_id=current.chat_id, message_id=live.message_id,
-                    text=busy_text, reply_markup={"inline_keyboard": []},
-                )
+            async with asyncio.timeout(SEGMENT_EDIT_TIMEOUT):
+                if live.message_kind == "photo":
+                    await application.bot.edit_message_caption(
+                        chat_id=current.chat_id, message_id=live.message_id,
+                        caption=busy_text, reply_markup={"inline_keyboard": []},
+                    )
+                else:
+                    await application.bot.edit_message_text(
+                        chat_id=current.chat_id, message_id=live.message_id,
+                        text=busy_text, reply_markup={"inline_keyboard": []},
+                    )
         except Exception as exc:
             if not _message_not_modified(exc):
                 _log(
@@ -1807,7 +1831,8 @@ async def _deliver_callback_feedback(update, application, record, segment, *, ac
         return
     if acknowledge:
         try:
-            await query.answer("处理中...")
+            async with asyncio.timeout(3):
+                await query.answer("处理中...")
         except Exception:
             pass
     try:
@@ -1823,7 +1848,11 @@ async def _deliver_callback_feedback(update, application, record, segment, *, ac
         )
 
 
-def _segment_callback_busy_text(segment) -> str:
+def _segment_callback_busy_text(segment, callback_data="") -> str:
+    if callback_data.startswith("search:cancel:") or callback_data == "search:exit":
+        return "正在退出搜索…"
+    if callback_data.startswith("search:release_back:"):
+        return "正在返回搜索结果…"
     if segment.role == "identity":
         return "正在确认媒体身份…"
     if segment.role == "search":
@@ -2105,10 +2134,11 @@ async def _render_operation_segment_locked(
         markup = operation_markup(record, router, segment=segment)
         edit_included_controls = markup is not None
         try:
-            await _edit_segment_message(
-                application, record, segment,
-                markup=markup if edit_included_controls else {"inline_keyboard": []},
-            )
+            async with asyncio.timeout(SEGMENT_EDIT_TIMEOUT):
+                await _edit_segment_message(
+                    application, record, segment,
+                    markup=markup if edit_included_controls else {"inline_keyboard": []},
+                )
         except Exception as exc:
             edit_attempts += 1
             _log(

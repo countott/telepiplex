@@ -1,4 +1,4 @@
-"""Actual Search, download and rename services composed through local Host RPC."""
+"""Local Host RPC for Search, Download, Caption and Rename, plus Sync job creation."""
 import asyncio
 from copy import deepcopy
 from io import BytesIO
@@ -15,9 +15,21 @@ from tests.business_flow_storage import Memory115
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.parametrize("lose_submission_response,large_tree", [(False, False), (True, False), (False, True)])
-def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch, lose_submission_response, large_tree):
-    for name in ("search", "download", "rename"):
+class EpisodePack115(Memory115):
+    def add_offline_task(self, link, selected_path):
+        super().add_offline_task(link, selected_path)
+        for episode in range(2, 9):
+            self._put(f"{selected_path}/Release/Tantara.S01E{episode:02d}.mkv", directory=False)
+        return True
+
+
+@pytest.mark.parametrize("lose_submission_response,large_tree,ongoing", [
+    (False, False, False), (True, False, False), (False, True, False),
+    pytest.param(False, False, True, id="ongoing-8-of-22"),
+])
+def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch, lose_submission_response, large_tree, ongoing):
+    runtimes = ("download", "search", "rename") + (("caption",) if ongoing else ())
+    for name in (*runtimes, "sync"):
         monkeypatch.syspath_prepend(str(ROOT / "features" / name / "src"))
 
     async def exercise():
@@ -39,10 +51,36 @@ def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch
                 "year": "1996", "media_type": "movie", "scope": "work"}
         providers = FixtureProviders(case)
         storage = Memory115(directories=1000 if large_tree else 0)
+        if ongoing:
+            case.update(query="梦响年代", year="2026", media_type="series", expected_titles=["Tantara", "梦响年代"])
+            providers.works = [("Q91000009", "Tantara", "梦响年代", "2026", "series", 1)]
+            storage = EpisodePack115("Tantara.S01E01.mkv")
+            inventory = providers.episodes
+
+            def fact(row):
+                return FixtureProviders.fact(row) | {"episode_count": 22, "original_language": "ko"}
+
+            def episodes(language, title):
+                return inventory(language, title) | {
+                    "items": [{"season_number": 1, "episode_number": n,
+                               "air_date": "2026-01-01" if n <= 8 else "2999-01-01"}
+                              for n in range(1, 23)],
+                    "season_totals": {1: 22},
+                }
+
+            def releases(query, media_type):
+                providers.query_calls.append(query)
+                return [{"title": "【www.5BT0.com】梦响年代[第01-08集][简繁英字幕].Tantara.S01.2160p.NF.WEB-DL",
+                         "magnet_url": "magnet:?xt=urn:btih:" + "b" * 40, "seeders": 10,
+                         "size": 1024**3, "indexer": "fixture"}]
+
+            providers.fact = fact
+            providers.episodes = episodes
+            providers.releases = releases
         features = {}
         manifests = {name: PluginManifest.from_mapping(yaml.safe_load(
             (ROOT / "features" / name / "manifest.yaml").read_text()
-        )) for name in ("search", "download", "rename")}
+        )) for name in runtimes}
         hosts = {name: HostClient(harness.broker.socket_path, name + "-token") for name in manifests}
         if lose_submission_response:
             from telepiplex_plugin_sdk import FeatureError
@@ -109,7 +147,16 @@ def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch
                                                   "storage.provider": features["download"].storage_capability}},
                     "rename": {"events": {"download.completed": features["rename"].download_completed}},
                 }
-                for name in ("download", "search", "rename"):
+                if ongoing:
+                    from telepiplex_caption.service import CaptionFeature
+
+                    retrieve = AsyncMock(return_value=([], {"status": "no_match"}))
+                    features["caption"] = CaptionFeature(
+                        config={}, host=hosts["caption"], state_path=tmp_path,
+                        engine=SimpleNamespace(retrieve=retrieve),
+                    )
+                    handlers["caption"] = {"capabilities": {"subtitle.caption": features["caption"].capability}}
+                for name in runtimes:
                     clients[name] = await harness._start_runtime(manifests[name], name + "-token", **handlers[name])
                     features[name].bind_runtime(harness.runtimes[-1])
                 result = await clients["search"].request("command.dispatch", {
@@ -120,14 +167,27 @@ def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch
                 await drain("search")
                 plan_id, stored = next(iter(features["search"].plans.items()))
                 candidates = stored["candidates"]
-                matching = [i for i, item in enumerate(candidates) if str((item.get("media_metadata") or {}).get("identity", {}).get("year") or item.get("year")) == "1996"]
+                matching = [i for i, item in enumerate(candidates) if str((item.get("media_metadata") or {}).get("identity", {}).get("year") or item.get("year")) == case["year"]]
                 assert matching, candidates
                 index = matching[0]
                 await click(f"select:{plan_id}:{index}")
+                if ongoing:
+                    menu = await click(f"scope:{plan_id}:season:1")
+                    buttons = [b for row in menu["operation"]["details"]["keyboard"] for b in row]
+                    assert "8/22" in menu["operation"]["status_text"]
+                    packs = [b for b in buttons if "已播" in b["text"]]
+                    assert len(packs) == 1, buttons
+                    await click(packs[0]["callback_data"].removeprefix("search:"))
+                    assert "Tantara S01" in providers.query_calls
+                    assert "S01E01-E08" in harness.coordinator.get(operation_id).status_text
                 contract = deepcopy(stored["confirmed_contract"])
                 assert contract["schema_version"] == 2
-                assert contract["identity"]["primary_ref"] == {"provider": "wikidata", "id": "Q91000001"}
-                assert contract["scope"] == {"kind": "movie", "season_number": None, "episode_number": None}
+                if ongoing:
+                    assert contract["scope"] == {"kind": "episode_range", "season_number": 1,
+                                                 "episode_start": 1, "episode_end": 8}
+                else:
+                    assert contract["identity"]["primary_ref"] == {"provider": "wikidata", "id": "Q91000001"}
+                    assert contract["scope"] == {"kind": "movie", "season_number": None, "episode_number": None}
                 release_id = next(iter(stored["release_by_id"]))
                 selected_release = deepcopy(stored["release_by_id"][release_id])
                 selected_link = selected_release["magnet_url"]
@@ -157,7 +217,7 @@ def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch
                 assert harness.coordinator.get(operation_id).state == expected_state
                 assert harness.coordinator.get(operation_id).plugin_id == "rename"
                 assert storage.added == [(selected_link, selected_path)]
-                assert len([write for write in storage.writes if write[0] == "move"]) == 1
+                assert len([write for write in storage.writes if write[0] == "move"]) == (8 if ongoing else 1)
                 if large_tree:
                     assert downloaded["result"]["file_tree_transport"] == "snapshot_ref_v1"
                     assert downloaded["result"]["file_tree_snapshot"]["node_count"] == 1001
@@ -169,8 +229,24 @@ def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch
                     assert storage.tree_reads == 2  # Retain independent post-cleanup verification.
                 assert frame_sizes and max(frame_sizes) <= 1_048_576
                 videos = [(path, node) for path, node in storage.nodes.items() if not node["is_dir"]]
-                assert len(videos) == 1 and videos[0][1]["file_id"] == "downloaded-video"
-                assert "Fargo" in videos[0][0] and "/Release/" not in videos[0][0]
+                if ongoing:
+                    assert {Path(path).name for path, _ in videos} == {
+                        f"Tantara S01E{n:02d}.mkv" for n in range(1, 9)}
+                    queries = [call.args[0] for call in retrieve.await_args_list]
+                    assert sorted((q.season, q.episode) for q in queries) == [(1, n) for n in range(1, 9)]
+                    assert {q.original_language for q in queries} == {"ko"}
+                    assert downloaded["result"]["subtitle_context"]["original_language"] == "ko"
+
+                    from telepiplex_sync.jobs import PlexJobRepository
+                    from telepiplex_sync.sync_service import LibrarySyncService
+
+                    sync = LibrarySyncService(PlexJobRepository(tmp_path / "sync.db"), plex=None)
+                    job = sync.enqueue_organized_event(renamed["result"]["event_payload"])
+                    assert sorted((t["season_number"], t["episode_number"]) for t in job["payload"]["targets"]) == [
+                        (1, n) for n in range(1, 9)]
+                else:
+                    assert len(videos) == 1 and videos[0][1]["file_id"] == "downloaded-video"
+                    assert "Fargo" in videos[0][0] and "/Release/" not in videos[0][0]
                 writes_before_duplicate = list(storage.writes)
                 await click(f"release:{plan_id}:{release_id}")
                 await drain("download")
