@@ -1007,6 +1007,18 @@ plugins:
           branch: main
           commit: 8a15083bbb99a4f307ca64d207db5df5842e7287
         url: https://github.com/countott/telepiplex/releases/download/rename-v2.6.0/rename-2.6.0.tpx
+      2.9.0:
+        host_api: '>=1.11,<2.0'
+        provides:
+        - media.rename
+        requires:
+        - media.search
+        - storage.provider
+        sha256: 9d5b42f028dc98c1b2294ca11c056d8cf0b8f0cd41e16bd1f0386e4fa90337e9
+        source:
+          branch: main
+          commit: 746034c0b16130920128932d11a778a7e26df987
+        url: https://github.com/countott/telepiplex/releases/download/rename-v2.9.0/rename-2.9.0.tpx
   search:
     versions:
       1.0.0:
@@ -1895,5 +1907,5 @@ plugins:
           branch: main
           commit: 8a15083bbb99a4f307ca64d207db5df5842e7287
         url: https://github.com/countott/telepiplex/releases/download/sync-v2.2.0/sync-2.2.0.tpx
-release: download-v2.8.1
+release: rename-v2.9.0
 schema_version: 1
