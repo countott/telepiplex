@@ -10,6 +10,7 @@ import secrets
 import threading
 import time
 from pathlib import PurePosixPath
+from urllib.parse import urlsplit
 
 import requests
 
@@ -39,6 +40,7 @@ class Open115Client:
         ("GET", "/open/folder/get_info"): "storage.read",
         ("POST", "/open/folder/get_info"): "storage.read",
         ("GET", "/open/ufile/files"): "storage.read",
+        ("POST", "/open/ufile/downurl"): "storage.read",
         ("POST", "/open/folder/add"): "storage.mutation",
         ("POST", "/open/ufile/update"): "storage.mutation",
         ("POST", "/open/ufile/copy"): "storage.mutation",
@@ -59,6 +61,7 @@ class Open115Client:
         ("GET", "/open/folder/get_info"): "get_file_info",
         ("POST", "/open/folder/get_info"): "get_file_info",
         ("GET", "/open/ufile/files"): "get_file_list",
+        ("POST", "/open/ufile/downurl"): "subtitle_download_url",
         ("POST", "/open/folder/add"): "create_directory",
         ("POST", "/open/ufile/update"): "rename_file",
         ("POST", "/open/ufile/copy"): "move_files",
@@ -654,6 +657,55 @@ class Open115Client:
     def get_file_info(self, path: str):
         return self._read_path_info(path, strict=True)
 
+    def read_subtitle(self, path, file_id, sha1, size):
+        """Read a validated subtitle snapshot. Signed URLs stay inside Download."""
+        with self._bounded_read_budget(25):
+            info = self._fresh_file_info(path)
+            name = PurePosixPath(path).name
+            if (self._file_fingerprint(info) != (file_id, sha1, size)
+                    or str(info.get("file_category")) != "1" or info.get("file_name") != name):
+                raise Open115Error("subtitle identity changed")
+            pick = info.get("pick_code")
+            if not isinstance(pick, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", pick):
+                raise Open115Error("missing subtitle pick code")
+            result = self._request("POST", "/open/ufile/downurl", data={"pick_code": pick})
+            validate_status(result)
+            data = result.get("data")
+            entry = data.get(file_id) if isinstance(data, dict) and len(data) == 1 else None
+            if (not self._successful(result) or not isinstance(entry, dict)
+                    or entry.get("file_name") != name or entry.get("pick_code") != pick
+                    or str(entry.get("file_size")) != str(size) or self._item_sha1(entry).lower() != sha1):
+                raise Open115Error("subtitle download identity mismatch")
+            link = entry.get("url")
+            url = link.get("url") if isinstance(link, dict) else None
+            if not isinstance(url, str) or any(ord(ch) <= 32 for ch in url):
+                raise Open115Error("invalid subtitle download URL")
+            parsed = urlsplit(url)
+            if (parsed.scheme != "https" or not re.fullmatch(
+                    r"(?:[a-z0-9-]+\.)+(?:115\.com|115cdn\.(?:net|com))(?::443)?", parsed.netloc, re.I | re.ASCII)):
+                raise Open115Error("untrusted subtitle download URL")
+            with self._request_guard(self._storage_read_slots, "storage.read"), requests.Session() as cdn:
+                self._acquire_pacer("storage.read")
+                # Keep the signing User-Agent, never the API session, cookies or bearer token.
+                cdn.trust_env = False
+                headers = {"User-Agent": self._headers()["User-Agent"], "Accept-Encoding": "identity"}
+                with cdn.get(url, headers=headers, stream=True, allow_redirects=False,
+                             timeout=self._effective_request_timeout()) as response:
+                    self._observe_http_throttle("storage.read", response, operation="read_subtitle")
+                    if (response.status_code != 200 or "Content-Range" in response.headers
+                            or response.headers.get("Content-Encoding", "identity").lower() != "identity"
+                            or response.headers.get("Content-Length", str(size)) != str(size)):
+                        raise Open115Error("invalid subtitle download response")
+                    body = bytearray()
+                    for block in response.iter_content(64 * 1024):
+                        self._effective_request_timeout()
+                        if len(body) + len(block) > size:
+                            raise Open115Error("subtitle download exceeds declared size")
+                        body.extend(block)
+            if len(body) != size or hashlib.sha1(body).hexdigest() != sha1:
+                raise Open115Error("subtitle content mismatch")
+            return body
+
     def _read_path_info(self, path: str, *, strict=False, use_cache=True):
         path = self._normalize(path)
         with self._cache_condition:
@@ -831,16 +883,25 @@ class Open115Client:
         return True
 
     def get_offline_tasks(self):
-        first = self._request("GET", "/open/offline/get_task_list", params={"page": 1})
-        if not self._successful(first) or not isinstance(first.get("data"), dict):
-            return []
-        pages = max(1, int(first["data"].get("page_count") or 1))
-        tasks = list(first["data"].get("tasks") or [])
-        for page in range(2, pages + 1):
+        # Reattachment after 10008 requires a complete list: an exact URL
+        # on a later page takes precedence over an earlier hash-only match.
+        return list(self._iter_offline_tasks())
+
+    def _iter_offline_tasks(self, *, cancel_event=None, deadline=None):
+        page = pages = 1
+        while page <= pages:
+            if cancel_event is not None and cancel_event.is_set():
+                raise Open115Error("115 download cancelled")
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             result = self._request("GET", "/open/offline/get_task_list", params={"page": page})
             if self._successful(result) and isinstance(result.get("data"), dict):
-                tasks.extend(result["data"].get("tasks") or [])
-        return tasks
+                if page == 1:
+                    pages = max(1, int(result["data"].get("page_count") or 1))
+                for task in result["data"].get("tasks") or []:
+                    if isinstance(task, dict):
+                        yield task
+            page += 1
 
     @staticmethod
     def _normalize_info_hash(value):
@@ -965,7 +1026,7 @@ class Open115Client:
             if cancel_event is not None and cancel_event.is_set():
                 raise Open115Error("115 download cancelled")
             current_snapshot = None
-            for task in self.get_offline_tasks():
+            for task in self._iter_offline_tasks(cancel_event=cancel_event, deadline=deadline):
                 if bound_hash:
                     task_hashes = {
                         self._normalize_info_hash(task.get("info_hash")),
@@ -1155,13 +1216,13 @@ class Open115Client:
                     "source_path": source_path, "target_path": target, "error": error}
 
         source = self._fresh_file_info(source_path)
-        fingerprint = self._move_fingerprint(source)
+        fingerprint = self._file_fingerprint(source)
         if fingerprint is None:
             return outcome("copy_failed", error="source_identity_unverifiable")
         source_id, sha1, size = fingerprint
         existing_target = self._fresh_file_info(target)
         if existing_target is not None:
-            existing_fingerprint = self._move_fingerprint(existing_target)
+            existing_fingerprint = self._file_fingerprint(existing_target)
             if existing_fingerprint is None or existing_fingerprint[1:] != (sha1, size):
                 return outcome("copy_failed", error="target_conflict")
             if existing_fingerprint[0] == source_id:
@@ -1184,7 +1245,7 @@ class Open115Client:
                     observed = None
                 if time.monotonic() >= deadline:
                     break
-                observed_fingerprint = self._move_fingerprint(observed)
+                observed_fingerprint = self._file_fingerprint(observed)
                 if observed_fingerprint is not None:
                     target_verified = observed_fingerprint[1:] == (sha1, size)
                     if target_verified:
@@ -1210,7 +1271,7 @@ class Open115Client:
             return outcome("copied_source_retained", copied=True, error=type(exc).__name__)
         if time.monotonic() >= deadline:
             return outcome("copied_source_retained", copied=True, error="verification_deadline_exceeded")
-        if self._move_fingerprint(current_source) != fingerprint:
+        if self._file_fingerprint(current_source) != fingerprint:
             return outcome("copied_source_retained", copied=True, error="source_identity_changed")
         acknowledged = False
         error = ""
@@ -1247,7 +1308,7 @@ class Open115Client:
             if self._move_provider_id(source_after_delete) == source_id:
                 return outcome("copy_failed", copied=True, error="source_deletion_unverified")
             try:
-                final_target = self._move_fingerprint(self._fresh_file_info(target))
+                final_target = self._file_fingerprint(self._fresh_file_info(target))
                 if time.monotonic() >= post_delete_deadline:
                     final_target = None
             except Exception:
@@ -1278,7 +1339,7 @@ class Open115Client:
         return str(provider_id).strip()
 
     @staticmethod
-    def _move_fingerprint(value):
+    def _file_fingerprint(value):
         provider_id = Open115Client._move_provider_id(value)
         if provider_id is None:
             return None

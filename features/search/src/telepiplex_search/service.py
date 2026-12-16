@@ -16,6 +16,7 @@ from datetime import date
 from types import MappingProxyType
 
 from telepiplex_plugin_sdk import FeatureError
+from telepiplex_plugin_sdk.operation_cache import OperationCache
 from telepiplex_plugin_sdk.media_metadata import resolve_category_route
 
 from .adapters.douban import (
@@ -58,7 +59,7 @@ from .adapters.wikidata import (
     enrich_wikidata_entities,
     search_wikidata_entities,
 )
-from .config_wizard import SearchConfigWizard
+from .config_wizard import retired_config_reply
 from .confirmed_enrichment import (
     ConfirmedIdentity,
     build_anilist_query,
@@ -822,9 +823,8 @@ class SearchFeature:
         self.content_cache = content_cache or ContentCache()
         self.awaiting_queries = set()
         self.awaiting_scope_inputs = {}
-        self.config_wizard = SearchConfigWizard(config)
         self.runtime = None
-        self.operations = {}
+        self.operations = OperationCache(on_evict=self._forget_operation)
         self.owner_operations = {}
         self.raw_search = RawSearch(self)
 
@@ -1478,6 +1478,13 @@ class SearchFeature:
             # Keep enrichment outside the frozen minimal v2 naming identity.
             "subtitle_context": build_subtitle_context(private_contract, selected),
         }
+        # A season/series scope alone also covers missing or non-unique episodes.
+        # Return the actual reconciled subset for read-only library consumers.
+        if probe.get("observed_episodes") and contract["identity"]["media_type"] == "series":
+            result["matched_episodes"] = [
+                [int(item["season_number"]), int(item["episode_number"])]
+                for item in private_contract["items"]
+            ]
         if method == "confirm_metadata":
             self.metadata_resolution_store.cache_result(
                 resolution_id,
@@ -1500,20 +1507,9 @@ class SearchFeature:
                 return self._closed(
                     "⚠️ 请先完成或退出当前搜索，再打开 search 配置。"
                 )
-            result = self.config_wizard.start(request)
-            operation = self._new_operation(
-                request,
-                state="awaiting_input",
-                stage="config_section",
-                status_text=result["actions"][0]["text"],
-                control="exit",
-                kind="config",
-            )
-            result["operation"] = operation
-            return result
+            return retired_config_reply()
         if command not in {"search", "s"}:
             raise FeatureError("not_found", f"unknown search command: {command}")
-        self.config_wizard.clear(request)
         raw_query = " ".join(str(item) for item in request.get("args") or []).strip()
         if not raw_query:
             owner = self._owner_key(request)
@@ -1565,10 +1561,6 @@ class SearchFeature:
         return self._start_plan_task(raw_query, request)
 
     async def message(self, request: dict) -> dict:
-        if self.config_wizard.has_session(request):
-            return self._decorate_config_result(
-                request, self.config_wizard.message(request)
-            )
         key = self._owner_key(request)
         if key in self.raw_search.awaiting_queries:
             return self.raw_search.start(
@@ -1598,9 +1590,7 @@ class SearchFeature:
     async def callback(self, request: dict) -> dict:
         payload = str(request.get("payload") or "")
         if payload.startswith("config:"):
-            return self._decorate_config_result(
-                request, self.config_wizard.callback(request)
-            )
+            return retired_config_reply()
         if payload == "exit":
             return self._exit_owner_operation(request)
         parts = payload.split(":")
@@ -4372,8 +4362,10 @@ class SearchFeature:
         contract: dict,
         raw_items,
         indexer_summary: dict,
+        *,
+        ranked=None,
     ) -> dict:
-        gate, results = self._update_release_results(
+        gate, results = ranked if ranked is not None else self._update_release_results(
             stored,
             raw_items,
             contract,
@@ -4441,6 +4433,8 @@ class SearchFeature:
         }
         completed_wave_indexer_ids = {"first": set(), "tail": set()}
         raw_items = []
+        ranked = None
+        ranked_count = -1
         down_indexers = []
         completed = 0
         started = time.monotonic()
@@ -4714,11 +4708,12 @@ class SearchFeature:
                         )
                         raw_items.append(normalized)
                     finalize_indexer(state)
-                gate, results = self._update_release_results(
-                    stored,
-                    raw_items,
-                    contract,
-                )
+                # This list is append-only for one search. Timers and failed
+                # indexers affect progress, but do not change the ranking.
+                if len(raw_items) != ranked_count:
+                    ranked = self._update_release_results(stored, raw_items, contract)
+                    ranked_count = len(raw_items)
+                gate, results = ranked
                 first_wave_complete = bool(first_wave_ids) and all(
                     states[indexer_id]["finalized"]
                     for indexer_id in first_wave_ids
@@ -4779,6 +4774,7 @@ class SearchFeature:
             contract,
             raw_items,
             summary,
+            ranked=ranked if ranked_count == len(raw_items) else None,
         )
 
     @staticmethod
@@ -5006,12 +5002,13 @@ class SearchFeature:
             raise asyncio.CancelledError
         try:
             metadata = {"media_metadata": contract} if contract is not None else {}
-            if ((contract or {}).get("scope") or {}).get("kind") == "episode_range":
-                # Preserve per-episode evidence without asking Search to resolve an unfinished season.
-                metadata["subtitle_context"] = build_subtitle_context(
+            if contract is not None:
+                context = build_subtitle_context(
                     stored.get("private_confirmed_contract") or {},
                     stored.get("selected_candidate") or {},
                 )
+                if any(context.values()) or (contract.get("scope") or {}).get("kind") == "episode_range":
+                    metadata["subtitle_context"] = context
             result = await self.host.call_capability(
                 "download.provider",
                 "submit",
@@ -5041,6 +5038,7 @@ class SearchFeature:
                 control="",
             )
             raise
+        operation["handoff_completed"] = True
         self._release_plan(plan_id)
         return {
             "actions": [{
@@ -7484,7 +7482,6 @@ class SearchFeature:
         if self.owner_operations.get(owner) == operation_id:
             self.awaiting_queries.discard(owner)
             self.raw_search.awaiting_queries.discard(owner)
-            self.config_wizard.clear({"chat_id": owner[0], "user_id": owner[1]})
         plan_id = str(operation.get("plan_id") or "")
         task = operation.get("task")
         stored = self.plans.get(plan_id) or {}
@@ -7563,46 +7560,12 @@ class SearchFeature:
     async def operation_snapshot(self, request: dict) -> dict:
         requested = str(request.get("operation_id") or "")
         terminal = {"completed", "cancelled", "failed", "handed_off", "interrupted"}
+        operations = [self.operations.get(requested)] if requested else self.operations.values()
         return {"operations": [
             self._operation_view(operation)
-            for operation_id, operation in self.operations.items()
-            if operation.get("state") not in terminal
-            and (not requested or operation_id == requested)
+            for operation in operations
+            if operation and operation.get("state") not in terminal
         ]}
-
-    def _decorate_config_result(self, request, result):
-        owner = self._owner_key(request)
-        operation = self._operation_for_owner(owner)
-        if operation is None:
-            return result
-        session = result.get("session") if isinstance(result, dict) else None
-        if "config_patch" in result:
-            view = self._advance_operation(
-                operation["operation_id"],
-                state="running",
-                stage="config_apply",
-                status_text="正在保存搜索配置。",
-                control="cancel",
-            )
-        elif isinstance(session, dict) and session.get("state") == "open":
-            wizard_session = self.config_wizard.sessions.get(owner) or {}
-            view = self._advance_operation(
-                operation["operation_id"],
-                state="awaiting_input",
-                stage=f"config_{wizard_session.get('stage') or 'input'}",
-                status_text=result["actions"][0]["text"],
-                control="exit",
-            )
-        else:
-            view = self._advance_operation(
-                operation["operation_id"],
-                state="cancelled",
-                stage="config_cancelled",
-                status_text="已退出搜索配置。",
-                control="",
-            )
-        result["operation"] = view
-        return result
 
     def _exit_owner_operation(self, request):
         owner = self._owner_key(request)
@@ -7655,6 +7618,11 @@ class SearchFeature:
         self.operations[operation_id] = operation
         self.owner_operations[owner] = operation_id
         return self._operation_view(operation)
+
+    def _forget_operation(self, operation_id, operation):
+        owner = (operation["chat_id"], operation["user_id"])
+        if self.owner_operations.get(owner) == operation_id:
+            self.owner_operations.pop(owner)
 
     def _operation_for_owner(self, owner):
         operation_id = self.owner_operations.get(owner)
@@ -7785,7 +7753,7 @@ class SearchFeature:
                 view["details"]["defer_photo_until_media"] = True
             view["segment"] = {
                 "role": role,
-                "presentation_kind": "text" if role == "search" or operation.get("kind") == "config" else "photo",
+                "presentation_kind": "text" if role == "search" else "photo",
             }
         return view
 

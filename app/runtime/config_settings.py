@@ -1,19 +1,21 @@
 """Finite Host settings, backed by the active package or shipped package metadata."""
 from copy import deepcopy
-from dataclasses import dataclass, field as hidden
+from dataclasses import dataclass, field as hidden, replace
 import json
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 
 from app.runtime.central_config import CentralConfigError, _ABSENT, _get, _set, _equal, _mapped
-from app.runtime.config_projection import GITHUB, ProjectionContract, invalid, project_feature_config
+from app.runtime.config_projection import ADAPTERS, GITHUB, ProjectionContract, invalid, project_feature_config
 from app.runtime.config_role_edits import canonical_path, make_change, check_timeout_edit
 
 
 LABELS = {'directories': '115 目录与用途', 'shared_tmdb': '共享 TMDB 凭据',
-          'caption_policy': '字幕开关', 'caption_github': '字幕 GitHub 默认与来源',
-          'caption_credentials': '字幕来源凭据', 'search_prowlarr': 'Prowlarr 连接',
+          'caption_policy': '字幕开关与来源方案', 'caption_github': '字幕 GitHub 默认与来源',
+          'caption_credentials': '字幕来源凭据', 'search_prowlarr': 'Prowlarr 连接与搜索参数',
+          'search_wikipedia': 'Wikipedia', 'search_douban': '豆瓣', 'download_cleanup': '最小视频体积',
           'search_tvdb': 'TVDB 连接', 'search_anilist': 'AniList 连接',
           'search_tmdb_endpoint': 'Search TMDB 接口', 'sync_plex': 'Plex 连接',
           'sync_fanart': 'Fanart 连接', 'rename_ai': 'AI 整理', 'download_connection': '115 服务连接',
@@ -26,28 +28,73 @@ RECOVERY = {
     'repair_sync': ('tmdb.api_key','category_folder'),
     'repair_search': ('metadata.tmdb.api_key','category_folder'),
 }
+# The order is the Host menu order. Sync still owns its legacy entry point.
+HOST_MODULES = {'download': '115 下载', 'search': '媒体搜索', 'rename': '媒体整理', 'caption': '外挂字幕'}
+SHORTCUTS = {plugin + '_config': plugin for plugin in HOST_MODULES if plugin != 'download'}
 NAVIGATION = {
-    'search': {'shared_tmdb','directories','search_prowlarr','search_tvdb','search_anilist','search_tmdb_endpoint'},
+    'search': ('search_prowlarr','shared_tmdb','search_tmdb_endpoint','search_tvdb','search_anilist',
+               'search_wikipedia','search_douban','directories'),
     'sync': {'shared_tmdb','directories','sync_plex','sync_fanart'},
-    'rename': {'directories','rename_ai','caption_policy'},
-    'download': {'directories','download_connection'},
-    'caption': {'directories','caption_policy','caption_github','caption_credentials'},
+    'rename': ('rename_ai','directories','caption_policy'),
+    'download': ('directories','download_cleanup','download_connection'),
+    'caption': ('caption_policy','directories','caption_github','caption_credentials'),
 }
 FIELDS = {
-    'search_prowlarr': ('search.prowlarr.base_url','search.prowlarr.api_key'),
-    'search_tvdb': ('metadata.tvdb.base_url','metadata.tvdb.api_key','metadata.tvdb.subscriber_pin','metadata.tvdb.timeout'),
-    'search_anilist': ('metadata.anilist.endpoint','metadata.anilist.timeout'),
-    'search_tmdb_endpoint': ('metadata.tmdb.base_url','metadata.tmdb.timeout'),
+    'search_prowlarr': tuple('search.prowlarr.' + name for name in (
+        'base_url','api_key','timeout','indexer_timeout','status_timeout','indexer_ids',
+        'first_wave_indexer_ids','wave_delay','result_limit')),
+    'search_tvdb': ('metadata.tvdb.base_url','metadata.tvdb.api_key','metadata.tvdb.subscriber_pin','metadata.tvdb.timeout','metadata.tvdb.enable'),
+    'search_anilist': ('metadata.anilist.endpoint','metadata.anilist.timeout','metadata.anilist.enable'),
+    'search_tmdb_endpoint': ('metadata.tmdb.base_url','metadata.tmdb.timeout','metadata.tmdb.enable'),
+    'search_wikipedia': tuple('metadata.wikipedia.' + name for name in (
+        'enable','languages','timeout','min_interval','max_queries','rate_limit_cooldown')),
+    'search_douban': tuple('metadata.douban.' + name for name in (
+        'enable','timeout','cache_ttl','max_concurrency','circuit_breaker_failures','circuit_breaker_seconds')),
     'sync_plex': ('plex.base_url','plex.token'), 'sync_fanart': ('fanart.api_key',),
     'rename_ai': ('ai.enable','ai.api_url','ai.api_key','ai.model'),
-    'caption_policy': ('enabled','automatic'),
+    'caption_policy': ('enabled','automatic','source_profile'),
     'caption_github': tuple(group+'.'+key for group in ('provider_defaults.github', *('providers.'+p for p in GITHUB))
                             for key in ('github_token','cache_ttl_seconds')),
     'caption_credentials': tuple('providers.'+p+'.'+k for p, keys in {
         'assrt':['token'], 'opensubtitles':['api_key','username','password','token'],
         'subdl':['api_key'], 'subsource':['api_key']}.items() for k in keys),
     'download_connection': ('base_url','passport_url','auth_mode','app_id'),
+    'download_cleanup': ('minimum_video_size_mib',),
     'runtime': ('plugins.root','plugins.runtime_root'), **RECOVERY,
+}
+
+ADDRESS_FIELDS = {'base_url', 'api_url', 'endpoint', 'passport_url'}
+
+
+def _parse_address(value):
+    url = urlsplit(value)
+    if (url.scheme not in ('https', 'http') or not url.hostname or url.username is not None
+            or url.password is not None or any(c.isspace() for c in value)):
+        raise ValueError('Invalid service address')
+    _ = url.port
+    return url
+
+
+def display_address(value):
+    """Only display an HTTP origin. Paths and queries may contain credentials."""
+    try:
+        url = _parse_address(value)
+    except (ValueError, AttributeError, TypeError):
+        return '格式无效'
+    suffix = '/…' if url.path.strip('/') or url.query or url.fragment else ''
+    return f'{url.scheme}://{url.netloc}{suffix}'
+
+
+# Preserve the former Search editor's cross-provider selection without
+# admitting credentials, URLs, directory roles or unrelated module settings.
+SEARCH_PARAMETERS = {
+    'search_prowlarr': tuple(name for name in FIELDS['search_prowlarr']
+                             if name not in ('search.prowlarr.base_url','search.prowlarr.api_key')),
+    'search_wikipedia': FIELDS['search_wikipedia'],
+    'search_douban': FIELDS['search_douban'],
+    'search_tvdb': ('metadata.tvdb.enable',),
+    'search_tmdb_endpoint': ('metadata.tmdb.enable',),
+    'search_anilist': ('metadata.anilist.enable',),
 }
 
 
@@ -112,6 +159,10 @@ class Setting:
     expected: object = hidden(repr=False)
     dependencies: dict = hidden(repr=False)
 
+    def changed(self, value, reset):
+        # An explicit override can equal today's default and still block inheritance.
+        return not _equal(self.expected, _ABSENT if reset else value)
+
 
 def _location(plugin, path, version, repair=False):
     if repair:
@@ -121,12 +172,12 @@ def _location(plugin, path, version, repair=False):
     return (canonical_path if version == 3 else _mapped)(plugin, path)
 
 
-def setting_rows(manager, target, *, document=None):
+def setting_rows(manager, target, *, document=None, contract=None):
     if target not in FIELDS:
         invalid('settings')
     repair = target in RECOVERY
     plugin = _source(target)
-    defaults, schema = contract_for(manager, plugin)
+    defaults, schema = contract or contract_for(manager, plugin)
     doc = manager.store.central_config.read() if document is None else document
     version = doc.get('config_version', 1)
     if repair and version == 3:
@@ -141,7 +192,8 @@ def setting_rows(manager, target, *, document=None):
         spec = leaf_schema(schema, source)
         if not spec:
             continue
-        if plugin == 'search' and path[:1] == ('metadata',) and path[-1] == 'timeout':
+        adapter_timeout = plugin == 'search' and path[0] == 'metadata' and path[1] in ADAPTERS and path[-1] == 'timeout'
+        if adapter_timeout:
             from app.runtime.config_projection import timeout_bounds
             lo, hi = timeout_bounds(version == 3 and ProjectionContract(schema).extended_timeout)
             spec = {**spec, 'minimum': max(lo,spec.get('minimum',lo)), 'maximum': min(hi,spec.get('maximum',hi))}
@@ -160,16 +212,12 @@ def setting_rows(manager, target, *, document=None):
             value = _get(defaults,source)
         display = ('已配置' if value not in ('',None,_ABSENT) else '未配置') if sensitive else (
             '未配置' if value is _ABSENT else str(value))
-        if path[-1] in ('base_url','api_url','endpoint','passport_url') and value not in ('',_ABSENT):
-            from urllib.parse import urlsplit
-            try:
-                parsed=urlsplit(value)
-                if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
-                    display='已配置（地址含私有信息）'
-            except (ValueError,AttributeError,TypeError):
-                display='格式无效'
+        if not sensitive and path[-1] in ADDRESS_FIELDS and value not in ('',_ABSENT):
+            display = display_address(value)
         if not sensitive and isinstance(value,(dict,list)):
             display='已配置（结构化值）'
+            if name in ('metadata.wikipedia.languages','search.prowlarr.first_wave_indexer_ids') and isinstance(value,list):
+                display=', '.join(map(str, value)) or '空'
             if repair and isinstance(value,list):
                 if path[-1] in ('save_directories','category_folder'):
                     allowed=('kind','name','path','plex_library_id') if path[-1]=='category_folder' else ('name','path')
@@ -177,7 +225,7 @@ def setting_rows(manager, target, *, document=None):
                                         for r in value if isinstance(r,dict)],ensure_ascii=False)
                 elif path[-1]=='roots' and all(isinstance(p,str) for p in value):
                     display=json.dumps(value,ensure_ascii=False)
-        if (plugin=='search' and path[0]=='metadata' and path[-1]=='timeout' and version!=3
+        if (adapter_timeout and version!=3
             and type(value) in (float,int) and not spec['minimum']<=value<=spec['maximum']):
             display+=f'，实际 {min(spec["maximum"],max(spec["minimum"],value))}'
         deps = {}
@@ -198,8 +246,7 @@ def _source(target):
     return target.split('_')[1] if target in RECOVERY else target.split('_')[0]
 
 
-def _apply_field(manager, before, after, draft, value, reset):
-    current = next((r for r in setting_rows(manager,draft.target,document=before) if r.field==draft.field), None)
+def _apply_field(before, after, current, schema, draft, value, reset):
     if (current is None or current.version != draft.version or current.schema!=draft.schema
         or not _equal(current.expected,draft.expected) or not _equal(current.dependencies,draft.dependencies)):
         raise CentralConfigError('config_conflict','Setting changed')
@@ -207,19 +254,13 @@ def _apply_field(manager, before, after, draft, value, reset):
     plugin = _source(draft.target)
     path = tuple(current.field.split('.'))
     public = ('shared','category_folder') if draft.target=='repair_categories' else _location(plugin,path,current.version,repair)
-    defaults,schema = contract_for(manager, plugin)
     if not reset and not Draft202012Validator({**current.schema,'$defs':schema.get('$defs',{})}).is_valid(value):
         invalid('.'.join(public))
     if not reset and plugin=='host' and (not isinstance(value,str) or not value.startswith('/')):
         invalid('.'.join(public))
-    if not reset and public[-1] in ('base_url','api_url','endpoint','passport_url') and value:
-        from urllib.parse import urlsplit
+    if not reset and public[-1] in ADDRESS_FIELDS and value:
         try:
-            url=urlsplit(value)
-            if (url.scheme not in ('https','http') or not url.hostname or url.username is not None
-                or url.password is not None or any(c.isspace() for c in value)):
-                raise ValueError
-            _ = url.port
+            _parse_address(value)
         except ValueError:
             invalid('.'.join(public))
     if reset:
@@ -254,33 +295,59 @@ def _prepare_fields(manager, entries, *, repair_only):
     guards = {('config_version',)}
     consumers = set()
     seen = set()
+    sections = {}
+    contracts = {}
+
+    def contract(plugin):
+        if plugin not in contracts:
+            contracts[plugin] = contract_for(manager, plugin)
+        return contracts[plugin]
+
     for draft, value, reset in entries:
-        if repair_only and draft.target not in RECOVERY:
+        if (draft.target in RECOVERY) != repair_only:
             invalid('recovery')
-        public, dependencies, plugin = _apply_field(manager,before,after,draft,value,reset)
+        source = contract(_source(draft.target))
+        if draft.target not in sections:
+            rows = setting_rows(manager, draft.target, document=before, contract=source)
+            sections[draft.target] = {r.field: r for r in rows}
+        current = sections[draft.target].get(draft.field)
+        public, dependencies, plugin = _apply_field(before, after, current, source[1], draft, value, reset)
         if public in seen:
-            invalid('recovery')
+            invalid('recovery' if repair_only else 'settings')
         seen.add(public)
         guards.update((public,*dependencies))
         if plugin != 'host':
             consumers.update(('search','rename','sync') if draft.target=='repair_categories' else (plugin,))
     if not seen:
         invalid('settings')
+    change = make_change(before,after,guards)
+    if not change.changed_paths:
+        return change
     from app.runtime.plugin_store import _validate
     for plugin in consumers:
-        defaults,schema=contract_for(manager,plugin)
+        defaults,schema=contract(plugin)
         snapshot = project_feature_config(plugin, defaults, document=after, contract=ProjectionContract(schema))
         _validate(schema, snapshot, flat_search=plugin == 'search' and after.get('config_version') == 3)
-    change = make_change(before,after,guards)
-    from dataclasses import replace
-    affected = set(change.affected_plugins) | consumers if change.changed_paths else set()
-    if change.changed_paths and before.get('config_version')==3 and ('features','caption','automatic') in seen:
+    affected = set(change.affected_plugins) | consumers
+    automatic = ('features', 'caption', 'automatic')
+    if before.get('config_version') == 3 and automatic in seen and not _equal(_get(before, automatic), _get(after, automatic)):
         affected.add('rename')
     return replace(change, affected_plugins=tuple(sorted(affected)))
 
 
 def prepare_setting(manager, draft, value, reset):
-    return _prepare_fields(manager, [(draft,value,reset)], repair_only=False)
+    prepare = prepare_repair if draft.target in RECOVERY else prepare_settings
+    return prepare(manager, [(draft, value, reset)])
+
+
+def prepare_settings(manager, entries, *, search_parameters=False):
+    entries = tuple(entries)
+    if search_parameters:
+        if any(row.field not in SEARCH_PARAMETERS.get(row.target, ()) for row, _, _ in entries):
+            invalid('search_parameters')
+    elif len({row.target for row, _, _ in entries}) != 1 or entries[0][0].target not in FIELDS:
+        invalid('settings')
+    return _prepare_fields(manager, entries, repair_only=False)
 
 
 def prepare_repair(manager, entries):

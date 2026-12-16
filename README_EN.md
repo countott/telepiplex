@@ -40,7 +40,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.12.0 supports old and new Features together. The new packages require Host API 1.11 and bundle SDK 2.5.0.
+Host 3.14.0 supports old and new Features together. The new packages require Host API 1.11 and bundle SDK 2.5.1.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -99,7 +99,13 @@ Open your Bot in Telegram and send `/start`. Send `/plugin` to open module manag
 
 Use the buttons to install `download`, `search`, and `rename` in that order. Only dependency-satisfied, ready candidates receive an Install button; missing dependencies are listed on the page. Install and Update buttons target that Feature's newest stable, Host-compatible release. Telepiplex never installs automatically.
 
-You can fill in the main configuration before installing modules; installation uses the matching section. Alternatively, send `/config`, choose shared settings or a module wizard, and confirm changes to the same main file:
+You can fill in the main configuration before installing modules. You can also send `/config` to edit shared or module settings and confirm changes to the same file.
+
+Upgrade Host to 3.14.0 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
+
+Edit several fields within an ordinary settings group. The panel marks pending fields and previews the changes with sensitive values hidden. Select a field again to revise or undo it. Confirm once to validate and save the group. Cancel all changes or send `/q` to discard them. Correct validation errors in place. If someone changed the same field, reopen the group to review the latest values.
+
+For example, change the AI endpoint, API key and model together under `/rename_config`. Search also supports staging selected parameters across providers. Shared TMDB credentials, directories and roles, 115 authorization and migration repairs have separate controls.
 
 | Module | Initial configuration |
 | --- | --- |
@@ -109,7 +115,7 @@ You can fill in the main configuration before installing modules; installation u
 | `rename` | Configure the file-mapping AI endpoint, API Key and model as needed; no TVDB settings |
 | `sync` (optional) | Set the Plex address and Token; configure Fanart.tv as needed |
 
-A save directory is entered in two steps: its button label, then its actual path. For example, enter `真人电影` as both label and path, or use a nested path such as `series/live action`. Do not start a path entered in Telegram with `/`, which Telegram treats as a command.
+In the 115 directories and roles panel, create a directory with JSON such as `{"id":"movies","name":"Movies","path":"/Movies"}`. Assign the directory ID to a role such as manual downloads.
 
 Define each 115 path once in `shared.directories`. Set labels and order separately for manual downloads and media categories in `shared.directory_roles`. A category appears in the manual menu only if added there. Use Telegram `/config` to set basic options before installing a Feature; edit advanced settings in the main YAML and use `/reload`.
 
@@ -160,7 +166,7 @@ Typical output looks like this. Actual names come from confirmed metadata:
 
 Movie folders use `Chinese Title (Year) ⋯ Title`; series roots use `Chinese Title (Premiere Year) ⋯ Title`. The frozen naming title prefers source-backed Romaji for Japanese animation and English for live action and other animation. Movie filenames omit the year. All seasons share the series premiere year in the root folder; season folders and episode files omit it. Existing season/episode numbering stays in place. External subtitles retain their real extension. The `.chi` suffix is a naming convention, not evidence that the subtitle language was detected as Chinese.
 
-**Download cleanup and existing-media organization have different rules.** Before automatic handoff, download deletes non-video files and videos below `minimum_video_size_mib`, which defaults to **100 MiB**. This includes external subtitles in the download package. Setting the threshold to `0` still filters non-video files. If there is no qualifying video, cleanup stops before deletion. When organizing existing media, `/rename` keeps unmatched files and subtitles in place and reports items needing attention. If you need to preserve files accompanying a download, review the [download cleanup behavior](features/download/README.md) first.
+**Download cleanup and existing-media organization have different rules.** Download keeps videos that meet `minimum_video_size_mib` (default **100 MiB**) and SRT, ASS or SSA files verified by Caption as Simplified Chinese–English subtitles for one of those videos. It removes other files even when the threshold is `0`. Cleanup stops before deletion if no qualifying video exists. Without an active Caption installation, Download removes all non-video files as before. For existing media, `/rename` leaves unmatched files in place and reports them. See [Download cleanup](features/download/README.md).
 
 ### Manage Plex
 
@@ -245,6 +251,8 @@ The legacy default catalog is `<plugins.root>/catalog.yaml`; Telepiplex falls ba
 
 download's `enable_tree_snapshot_references` defaults to off, with a complete-tree limit of 1,000 descendant nodes. Enable it only after both download and rename support paged snapshots. When enabled, the limit becomes 20,000 nodes and depth 8, with all pages and digests checked before organization. Snapshot databases currently have no automatic garbage collection, so disk use grows with tasks. Preserve both modules' snapshots and active tasks before rollback. See [download](features/download/README.md) and [rename](features/rename/README.md) for the procedure.
 
+Once both Features include SDK 2.5.1, the optional [offline snapshot tool](docs/audits/2026-12-15-runtime-optimization.md#历史快照维护) can compact verified historical pages. It defaults to a read-only preview. Restore compacted pages to plain JSON before downgrading either Feature.
+
 The current search-to-organization flow uses `media_metadata v2`. Read each module's migration notes before upgrading older installations: search removes its old AI configuration through a package migration, while sync's old `ai:` section needs the treatment described in its documentation. Do not assume active tasks from older versions can migrate automatically.
 
 ### Local image
@@ -279,15 +287,17 @@ The v3 main YAML stores directory references, shared credentials and one automat
 
 | Component | Version |
 | --- | --- |
-| Host | `3.12.0` |
-| SDK | `2.5.0` |
-| `download` | `2.5.0` |
-| `search` | `2.13.0` |
-| `rename` | `2.6.0` |
-| `sync` | `2.2.0` |
-| `caption` | `1.5.0` |
+| Host | `3.14.0` |
+| SDK | `2.5.1` |
+| `download` | `2.8.1` |
+| `search` | `2.15.0` |
+| `rename` | `2.9.0` |
+| `sync` | `2.2.1` |
+| `caption` | `1.9.0` |
 
-Host 3.12.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.5.0. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
+The post-rename prompt for a series expires after 60 seconds. Update Host, Caption and Rename before Download. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
+
+Host 3.14.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.5.1. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
 
 Before using aired episode ranges, update Host first, then Download, Rename and any installed Caption and Sync Features. Update Search last. Earlier SDK versions cannot read the new `episode_range` field.
 

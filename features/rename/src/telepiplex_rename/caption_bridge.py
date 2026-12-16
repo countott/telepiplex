@@ -1,6 +1,7 @@
 """Public subtitle naming, bounded library inventory, and cloud placement."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -9,12 +10,13 @@ import time
 import uuid
 
 from telepiplex_plugin_sdk import FeatureError
+from telepiplex_plugin_sdk.episode_markers import episode_coordinates
 from telepiplex_plugin_sdk.media_metadata_v2 import validate_media_metadata_v2
 
 from .inventory import VIDEO_EXTENSIONS
-from .file_facts import build_file_facts, parse_file_evidence
+from .inventory_recognition import caption_inventory, inventory_episode
 from .media_metadata_v2 import naming_identity_from_v2, scope_allows_coordinate
-from .media_naming import build_media_naming_plan, parse_episode_marker
+from .media_naming import build_media_naming_plan
 
 
 def absolute_path(value):
@@ -35,6 +37,22 @@ def name_subtitle(payload):
         path = PurePosixPath(absolute_path(video))
         if path.suffix.lower() not in VIDEO_EXTENSIONS:
             raise FeatureError("invalid_request", "subtitle video path is not a supported media file")
+        if "media_metadata" in payload:
+            metadata = validate_media_metadata_v2(payload["media_metadata"])
+            if metadata is None:
+                raise FeatureError("invalid_media_metadata_v2", "invalid subtitle scope")
+            if metadata["identity"]["media_type"] == "series":
+                if payload.get("video_file_id"):
+                    try:
+                        season, episode = inventory_episode(path) or (None, None)
+                    except ValueError as exc:
+                        raise FeatureError("invalid_request", "ambiguous inventory episode") from exc
+                else:
+                    season, episode = episode_coordinates(path.name)
+                if (not scope_allows_coordinate(metadata, season, episode)
+                        or payload.get("season", season) != season
+                        or payload.get("episode", episode) != episode):
+                    raise FeatureError("invalid_request", "subtitle video must match the confirmed scope")
         directory, stem = str(path.parent), path.stem
     else:
         metadata = validate_media_metadata_v2(payload.get("media_metadata"))
@@ -77,6 +95,11 @@ async def capability(feature, request):
         info = await feature._storage_value("get_file_info", absolute_path(payload["video_path"]))
         if not info or feature._inventory_item_is_dir(info):
             raise FeatureError("media_not_found", "subtitle source video no longer exists")
+        if payload.get("video_file_id"):
+            if (feature._inventory_item_id(info) != payload["video_file_id"]
+                    or (payload.get("video_size") and str(feature._inventory_item_size(info) or info.get("file_size")) != str(payload["video_size"]))
+                    or (payload.get("video_sha1") and str(info.get("sha1") or info.get("sha") or info.get("file_sha1") or "").lower() != payload["video_sha1"])):
+                raise FeatureError("media_changed", "source video changed after the library scan")
     upload = {key: payload[key] for key in ("transfer_id", "chunk_base64", "chunk_index", "chunk_count", "content_sha1", "size_bytes") if key in payload}
     if "content_base64" in payload:
         encoded = payload["content_base64"]
@@ -127,16 +150,7 @@ async def scan_library(feature, payload):
         if not info or not feature._inventory_item_is_dir(info):
             raise FeatureError("media_not_found", "library root must be an existing directory")
         tree = await feature._inventory_file_tree(info, root, max_nodes=50000)
-        main_paths = {fact.absolute_path for fact in build_file_facts(tree, root_path=root, provider="download", snapshot_id="") if fact.media_kind == "video" and parse_file_evidence(fact).content_role == "main"}
-        media = []
-        for item in tree:
-            if item.get("is_dir") or item["path"] not in main_paths:
-                continue
-            marker = parse_episode_marker(item["relative_path"])
-            media.append({key: item[key] for key in ("path", "file_id", "name", "relative_path", "size")})
-            if marker:
-                media[-1].update(season=marker[0], episode=marker[1])
-        media.sort(key=lambda item: item["path"])
+        media = await asyncio.to_thread(caption_inventory, tree, root)
         token, offset = uuid.uuid4().hex, 0
         if len(scans) >= 8:
             scans.pop(min(scans, key=lambda key: scans[key]["expires"]))
@@ -146,6 +160,8 @@ async def scan_library(feature, payload):
     page_bytes = 0
     for item in cached["media"][offset:offset + limit]:
         size = len(json.dumps(item, ensure_ascii=False).encode())
+        if size > 128 * 1024:
+            raise FeatureError("inventory_too_large", "a video has too many subtitle candidates")
         if page and page_bytes + size > 128 * 1024:
             break
         page.append(item)

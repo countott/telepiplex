@@ -1017,6 +1017,12 @@ class InteractionCoordinatorTest(unittest.TestCase):
         self.assertEqual(sealed.state, "sealed")
         self.assertIsNotNone(sealed.sealed_at)
         self.assertIsNone(self.coordinator.get_active_segment("op-1"))
+        from app.runtime.interaction_coordinator import InteractionError
+        self.assertEqual(self.coordinator.seal_segment("search", "op-1", "identity"), sealed)
+        with self.assertRaises(InteractionError):
+            self.coordinator.seal_segment("rename", "op-1", "identity")
+        with self.assertRaises(InteractionError):
+            self.coordinator.seal_segment("search", "op-1", "search")
 
         operation, search_segment = self.coordinator.accept_segment_report(
             "search",

@@ -1395,6 +1395,42 @@ def test_native_transaction_guard_rejects_physical_target_directory_aliases():
     assert storage.native_calls == []
 
 
+def test_native_gate_and_reconciliation_index_each_fresh_listing_once(monkeypatch):
+    from unittest.mock import Mock
+
+    moves = [_resolution(str(i), f"/Downloads/{i}.mkv", f"/Series/Show/{i}.mkv", "move_only")
+             for i in range(50)]
+    storage = _FreshGateStorage(
+        files=[(move.source_path, move.source_id) for move in moves]
+              + [(f"/Series/Show/{i}.mkv", str(i)) for i in range(50, 200)],
+        directories=["/Downloads", "/Series/Show"],
+    )
+    provider_id = Mock(wraps=file_executor._provider_id)
+    name = Mock(wraps=file_executor._item_name)
+    monkeypatch.setattr(file_executor, "_provider_id", provider_id)
+    monkeypatch.setattr(file_executor, "_item_name", name)
+    summary = execute_file_resolutions(
+        storage, moves, selected_root="/Downloads",
+        preflight=_native_gate_snapshot(*moves), move_batch_size=100,
+    )
+    assert summary.organized_files == len(moves)
+    assert len(storage.native_calls) == 1
+    # Includes parsing both verified listings, preflight, and conflict checks.
+    assert provider_id.call_count + name.call_count < 10 * 200
+
+
+def test_reconciliation_rejects_duplicate_target_name_after_move(monkeypatch):
+    move = _resolution("1", "/Downloads/a.mkv", "/TV/a.mkv", "move_only")
+    listings = {"source": [], "target": [{"file_id": "1", "name": "a.mkv"},
+                                          {"file_id": "2", "name": "a.mkv"}]}
+    monkeypatch.setattr(file_executor, "_fresh_directory_items", lambda _, key: listings[key])
+    result, = file_executor._reconcile_native_chunk(None, [{
+        "resolution": move, "current_path": move.source_path, "target_path": move.target_path,
+        "source_parent_id": "source", "target_dir_id": "target",
+    }])
+    assert result.reason_codes == ("target_name_mismatch_after_move",)
+
+
 def test_native_gate_rejects_stale_source_identity_name_and_foreign_target():
     stale_id = _resolution(
         "stale-id",

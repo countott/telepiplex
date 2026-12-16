@@ -5,7 +5,7 @@ from pathlib import PurePosixPath
 import math
 import re
 
-from telepiplex_plugin_sdk.episode_markers import has_multiple_episode_markers
+from telepiplex_plugin_sdk.episode_markers import episode_coordinates, has_multiple_episode_markers
 from telepiplex_plugin_sdk.media_metadata_v2 import scope_contains_episode, validate_media_metadata_v2
 
 from .models import MediaQuery
@@ -21,17 +21,6 @@ def _is_extra(item: dict) -> bool:
     stem = PurePosixPath(str(item.get("name") or path.name)).stem.casefold()
     return bool(re.fullmatch(r"(?:sample|trailer|preview)(?:[ ._-]*\d{1,2})?", stem)
                 or re.search(r"[._-](?:sample|trailer|preview)$", stem))
-
-
-def episode_coordinates(value: str) -> tuple[int | None, int | None]:
-    if has_multiple_episode_markers(value):
-        return None, None
-    match = re.search(r"(?i)(?<![a-z0-9])s(\d{1,3})[ ._-]*e(\d{1,4})(?!\d)", value)
-    if not match:
-        match = re.search(r"(?i)(?<!\d)(\d{1,2})x(\d{1,4})(?!\d)", value)
-    if match:
-        return int(match[1]), int(match[2])
-    return None, None
 
 
 def same_work(left: dict, right: dict) -> bool:
@@ -71,7 +60,9 @@ def make_query(metadata: dict, context: dict | None = None, item: dict | None = 
         season, episode = item.get("season"), item.get("episode")
     if season is None and not path:
         season, episode = scope.get("season_number"), scope.get("episode_number")
-    if scope["kind"] == "episode_range" and not scope_contains_episode(scope, season, episode):
+    if (identity["media_type"] == "series"
+            and (scope["kind"] == "episode_range" or (season is not None and episode is not None))
+            and not scope_contains_episode(scope, season, episode)):
         raise ValueError("episode_outside_scope")
     if identity["media_type"] == "series" and path and (season is None or episode is None):
         raise ValueError("episode_mapping_unresolved")
@@ -103,6 +94,29 @@ def make_query(metadata: dict, context: dict | None = None, item: dict | None = 
         shooter_hash=str(item.get("shooter_hash") or ""),
         category_kind=metadata["placement"]["category_kind"],
     )
+
+
+def scan_groups(items):
+    """Group only on Rename's evidence. Legacy or ambiguous rows stay independent."""
+    groups = {}
+    for index, item in enumerate(items):
+        work = item.get("work_id")
+        key = (work, item.get("identity_query"), item.get("season") is not None)
+        if not work or item.get("recognition_error"):
+            key = index
+        groups.setdefault(key, []).append(item)
+    return list(groups.values())
+
+
+def scan_probe(members):
+    if not members[0].get("identity_query"):
+        return None
+    coords = [(item["season"], item["episode"]) for item in members if item.get("season") is not None]
+    seasons = sorted({season for season, _ in coords})
+    shape = ("multi_season_pack" if len(seasons) > 1 else "season_pack" if len(coords) > 1
+             else "single_episode" if coords else "movie")
+    return {"content_shape": shape, "video_count": len(members), "observed_seasons": seasons,
+            "observed_episodes": [{"season_number": s, "episode_number": e} for s, e in coords]}
 
 
 def _duration(value):

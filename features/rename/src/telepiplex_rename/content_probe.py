@@ -83,7 +83,7 @@ _BRACKET_NOISE = re.compile(
 )
 _NON_PRIMARY_VIDEO_PART = re.compile(
     r"(?i)^(?:samples?|trailers?|extras?|featurettes?|"
-    r"behind[ ._-]*the[ ._-]*scenes?|花絮|预告片?)$"
+    r"behind[ ._-]*the[ ._-]*scenes?|deleted[ ._-]*scenes?|preview|花絮|样片|预告片?)$"
 )
 _GENERIC_IDENTITIES = {
     "raw",
@@ -274,7 +274,7 @@ def _identity_tokens(value: str) -> tuple[str, ...]:
     return tuple(re.findall(r"[\w]+", _text(value).casefold()))
 
 
-def _is_primary_video(path: str) -> bool:
+def is_primary_video(path: str) -> bool:
     relative = PurePosixPath(path)
     if parse_auxiliary_video_marker(str(relative)) is not None:
         return False
@@ -392,7 +392,7 @@ def _has_strong_file_identity_evidence(path: str) -> bool:
     )
 
 
-def _identity_query(payload: dict, video_paths: list[str]) -> str:
+def identity_query_for_paths(payload: dict, video_paths: list[str]) -> str:
     root_query = _identity_query_value(_root_name(payload))
     file_query, file_conflict = _file_identity_consensus(video_paths)
     if file_conflict:
@@ -665,7 +665,7 @@ def build_metadata_probe(payload: dict) -> dict:
         if not path:
             continue
         paths.append(path)
-        if _VIDEO.search(path) and _is_primary_video(path):
+        if _VIDEO.search(path) and is_primary_video(path):
             video_paths.append(path)
         elif _SUBTITLE.search(path):
             subtitle_paths.append(path)
@@ -708,7 +708,7 @@ def build_metadata_probe(payload: dict) -> dict:
         shape = "movie"
     else:
         shape = "unknown"
-    identity_query = _identity_query(payload, identity_paths)
+    identity_query = identity_query_for_paths(payload, identity_paths)
     identity_contract = _probe_identity_contract(
         payload,
         identity_paths,

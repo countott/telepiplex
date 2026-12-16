@@ -1,5 +1,4 @@
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -148,93 +147,71 @@ class ConfigHandlerTest(unittest.IsolatedAsyncioTestCase):
             "download",
         )
 
-    async def test_config_search_dispatches_the_real_provider_api_wizard(self):
-        import json
-        from app.handlers.config_handler import config_command, select_config_plugin
-        with patch.object(sys, "path", [str(ROOT / "features/search/src"), str(ROOT / "sdk/src"), *sys.path]):
-            from telepiplex_search.service import SearchFeature
+    async def test_central_menu_and_direct_plugin_buttons_do_not_start_feature_sessions(self):
+        from app.handlers.config_handler import config_command, direct_config_callback
+        from app.handlers.shared_config_handler import host_draft, shared_config_callback
+        from app.runtime.config_settings import HOST_MODULES, NAVIGATION, LABELS
+        from tests.test_config_semantics_migration import contracts
+
         update, context, manager = self.request(text="/config")
-        config = {"search": {"prowlarr": {"api_key": "private-search-key"}}}
-        feature = SearchFeature(config=config, host=None)
-        manager.views = {"search": {
-            "plugin_id": "search", "version": "2.11.0", "config": config,
-            "schema": json.loads((ROOT / "features/search/config.schema.json").read_text()),
-        }}
-        manager.statuses = [{"plugin_id": "search", "version": "2.11.0", "state": "active"}]
-        route = self.custom_route("search_config")
-        route.plugin_id = "search"
-        route.manifest.callbacks = ("search",)
-        async def request(method, params, **kwargs):
-            self.assertEqual(method, "command.dispatch")
-            return await feature.command(params)
-        route.client.request.side_effect = request
-        context.application.bot_data["telepiplex_plugin_router"].plugin_route.return_value = route
-        with patch("app.handlers.config_handler.init.check_user", return_value=True), \
-             patch("app.handlers.config_handler.deliver_feature_result", new_callable=AsyncMock) as deliver:
+        manager.central_config_enabled = True
+        manager.views = {name: {"schema": schema} for name, (_, schema) in contracts().items()
+                         if name in HOST_MODULES}
+        manager.statuses = [{"plugin_id": name} for name in manager.views]
+        manager.store = Mock()
+        manager.store.active.return_value = None
+        manager.store.central_config.read.return_value = {
+            "config_version": 3, "features": {"download": {"access_token": "private", "refresh_token": "private"}}}
+        router = context.application.bot_data["telepiplex_plugin_router"]
+        with patch("app.handlers.config_handler.init.check_user", return_value=True):
             await config_command(update, context)
-            self.assertEqual(context.user_data["host_config_plugins"], ["search"])
-            update.callback_query.data = "host-config-plugin:0"
-            await select_config_plugin(update, context)
-        result = deliver.await_args.args[3]
-        buttons = result["actions"][0]["data"]["keyboard"]
-        self.assertTrue(any(b["callback_data"] == "search:config:apis" for row in buttons for b in row))
-        self.assertNotIn("private-search-key", repr(result))
+            menu = update.effective_message.reply_text.await_args.kwargs["reply_markup"].inline_keyboard
+            for plugin in HOST_MODULES:
+                data = f"host-config-direct:{plugin}"
+                self.assertIn(data, [b.callback_data for row in menu for b in row])
+                update.callback_query.data = data
+                await direct_config_callback(update, context)
+                self.assertEqual(host_draft(update, context)["module"], plugin)
+                panel = update.callback_query.edit_message_text.await_args
+                self.assertNotIn("private", str(panel))
+                buttons = [b for row in panel.kwargs["reply_markup"].inline_keyboard for b in row]
+                self.assertTrue(all(len(b.callback_data.encode()) <= 64 for b in buttons))
+                self.assertTrue({LABELS[t] for t in NAVIGATION[plugin]} <= {b.text for b in buttons})
+                update.callback_query.data = next(b.callback_data for b in buttons if b.text == "返回")
+                await shared_config_callback(update, context)
+                self.assertIsNone(host_draft(update, context))
+        router.plugin_route.assert_not_called()
 
-    async def test_search_provider_prompts_reach_the_native_host_message(self):
-        from app.handlers.interaction_handler import COORDINATOR_KEY, ROUTER_KEY
-        from app.handlers.plugin_handler import handle_feature_result
-        from app.runtime.interaction_coordinator import InteractionCoordinator
-        with patch.object(sys, "path", [str(ROOT / "features/search/src"), str(ROOT / "sdk/src"), *sys.path]):
-            from telepiplex_search.service import SearchFeature
-        with tempfile.TemporaryDirectory() as directory:
-            coordinator = InteractionCoordinator(Path(directory) / "host.db")
-            self.addCleanup(coordinator.close)
-            route = SimpleNamespace(plugin_id="search", client=object(), manifest=SimpleNamespace(callbacks=("search",)))
-            router = Mock()
-            router.plugin_route.return_value = route
-            methods = ("send_message", "send_photo", "edit_message_text", "edit_message_media", "edit_message_caption", "edit_message_reply_markup")
-            bot = SimpleNamespace(**{name: AsyncMock(return_value=SimpleNamespace(message_id=90)) for name in methods})
-            context = SimpleNamespace(user_data={},application=SimpleNamespace(
-                bot_data={COORDINATOR_KEY: coordinator, ROUTER_KEY: router}, bot=bot,
-            ))
-            update = SimpleNamespace(
-                effective_chat=SimpleNamespace(id=10), effective_user=SimpleNamespace(id=1),
-                effective_message=SimpleNamespace(message_id=5, photo=[], reply_text=AsyncMock()), callback_query=None,
-            )
-            owner = {"chat_id": 10, "user_id": 1}
-            feature = SearchFeature(config={"search": {"prowlarr": {"api_key": "old-private-key"}}}, host=None)
+    async def test_old_module_cards_cannot_reopen_retired_feature_menus(self):
+        from app.handlers.plugin_handler import dynamic_callback_gateway
+        update, context, manager = self.request()
+        manager.central_config_enabled = True
+        with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+            for plugin in ("search", "rename", "caption", "download"):
+                update.callback_query.data = plugin + ":config:save"
+                await dynamic_callback_gateway(update, context)
+        self.assertEqual(update.callback_query.answer.await_count, 4)
+        context.application.bot_data["telepiplex_plugin_router"].callback_route.assert_not_called()
 
-            async def deliver(result):
-                await handle_feature_result(update, context, route, result)
-                record = coordinator.get(result["operation"]["operation_id"])
-                expected = result["actions"][0]["text"]
-                self.assertEqual(record.status_text, expected)
-                rendered = bot.edit_message_text.await_args or bot.send_message.await_args
-                self.assertEqual(rendered.kwargs["text"], expected)
-                calls = repr([getattr(bot, name).mock_calls for name in methods])
-                self.assertNotIn("old-private-key", calls)
-                self.assertNotIn("new-private-key", calls)
-
-            await deliver(await feature.command({**owner, "command": "search_config"}))
-            for payload in ("config:apis", "config:api:prowlarr", "config:field:prowlarr:timeout"):
-                await deliver(await feature.callback({**owner, "payload": payload}))
-            await deliver(await feature.message({**owner, "text": "nan"}))
-            await deliver(await feature.message({**owner, "text": "123"}))
-            from tests.test_config_semantics_migration import contracts
-            defaults,schema=contracts()['search']
-            manager = Mock(central_config_enabled=True)
-            manager.store.active.return_value = object()
-            manager.store.config_defaults.return_value = defaults
-            manager.store.config_schema.return_value = schema
-            manager.store.central_config.read.return_value = {'config_version':3}
-            context.application.bot_data['telepiplex_plugin_manager']=manager
-            result=await feature.callback({**owner,'payload':'config:field:prowlarr:api_key'})
-            with patch('app.handlers.plugin_handler.init.check_user',return_value=True):
-                await handle_feature_result(update,context,route,result)
-            self.assertIsNone(coordinator.active(10,1))
-            self.assertEqual(context.user_data['host_shared_config'][(10,1)]['target'],'search_prowlarr')
-            self.assertIn('Prowlarr',update.effective_message.reply_text.await_args.args[0])
-            bot.send_photo.assert_not_awaited()
+    async def test_only_explicit_download_authorization_dispatches_and_cannot_replay(self):
+        from app.handlers.config_handler import direct_config_callback
+        from app.handlers.shared_config_handler import shared_config_callback, host_draft
+        update, context, manager = self.request(callback_data="host-config-direct:download")
+        manager.central_config_enabled = True
+        route = self.custom_route("auth")
+        context.application.bot_data["telepiplex_plugin_router"].plugin_route.return_value = route
+        with patch("app.handlers.config_handler.init.check_user", return_value=True), patch(
+            "app.handlers.config_handler.deliver_feature_result", new_callable=AsyncMock
+        ):
+            await direct_config_callback(update, context)
+            route.client.request.assert_not_awaited()
+            buttons = update.callback_query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard
+            update.callback_query.data = buttons[0][0].callback_data
+            await shared_config_callback(update, context)
+            self.assertIsNone(host_draft(update, context))
+            await shared_config_callback(update, context)
+            route.client.request.assert_awaited_once()
+            self.assertEqual(route.client.request.await_args.args[1]["command"], "auth")
 
     async def test_config_chooser_uses_exit_label_and_copy(self):
         from app.handlers.config_handler import (

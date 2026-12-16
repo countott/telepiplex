@@ -19,14 +19,14 @@ def panel(manager,monkeypatch):
     return update,ctx
 
 
-@pytest.mark.parametrize('command',['search_config','auth'])
+@pytest.mark.parametrize('command',['search_config','rename_config','caption_config','auth'])
 def test_declared_feature_command_switches_real_conversation(tmp_path,monkeypatch,command):
     from app.handlers.config_handler import register_feature_config_handlers
     from app.handlers.plugin_handler import dynamic_command_gateway,dynamic_message_gateway,ROUTER_KEY
     from app.handlers.settings_editor import open_section
     manager=manager_with_settings(tmp_path,monkeypatch)
     update,ctx=panel(manager,monkeypatch)
-    feature='search' if command=='search_config' else 'download'
+    feature=command.removesuffix('_config') if command!='auth' else 'download'
     route=SimpleNamespace(plugin_id=feature,client=AsyncMock(),manifest=SimpleNamespace(callbacks=(feature,)))
     route.client.request.side_effect=[{'actions':[],'session':{'state':'open'}},{'actions':[],'session':{'state':'close'}}]
     ctx.application.bot_data[ROUTER_KEY]=SimpleNamespace(command_route=lambda name:route if name==command else None,
@@ -63,6 +63,14 @@ def test_declared_feature_command_switches_real_conversation(tmp_path,monkeypatc
     dispatch(event(text='/Movies'))
     old=bot.send_message.await_args.kwargs['reply_markup'].inline_keyboard[0][0].callback_data
     dispatch(event(text='/'+command))
+    if command != 'auth':
+        draft = ctx.user_data['host_shared_config'][(10,1)]
+        assert draft['module']==feature and draft['stage']=='module'
+        dispatch(event(data=old))
+        assert ctx.user_data['host_shared_config'][(10,1)] is draft
+        assert 'features' not in manager.store.central_config.read()
+        route.client.request.assert_not_awaited()
+        return
     assert 'host_shared_config' not in ctx.user_data
     assert route.client.request.await_args.args[0]=='command.dispatch'
     dispatch(event(data=old))

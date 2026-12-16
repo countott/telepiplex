@@ -9,6 +9,7 @@ from pathlib import Path
 
 from app.runtime.plugin_contract import ContractError
 from telepiplex_plugin_sdk.diagnostics import (
+    bounded_diagnostic_value,
     dispatch_diagnostic_params,
     outbound_diagnostic_context,
 )
@@ -59,18 +60,6 @@ class RpcClient:
             "deadline_ms": float(deadline) * 1000,
             "idempotency_key_present": bool(idempotency_key),
         }
-        rpc_logger.info(
-            "Host 开始调用 Feature RPC",
-            extra={
-                "event_name": "rpc.feature.started",
-                "diagnostic_fields": {
-                    "stage": "rpc",
-                    "status": "started",
-                    "input": {"params": dispatch_diagnostic_params(method, params)},
-                    "transport": transport,
-                },
-            },
-        )
         try:
             frame = (json.dumps(
                 envelope,
@@ -83,6 +72,22 @@ class RpcClient:
         if len(frame) > self.max_frame_bytes:
             raise ContractError("frame_too_large", "RPC request exceeds frame limit")
 
+        if rpc_logger.isEnabledFor(logging.INFO):
+            logged_params = dispatch_diagnostic_params(method, params)
+            if len(frame) > 8192:
+                logged_params = bounded_diagnostic_value(logged_params)
+            rpc_logger.info(
+                "Host 开始调用 Feature RPC",
+                extra={
+                    "event_name": "rpc.feature.started",
+                    "diagnostic_fields": {
+                        "stage": "rpc",
+                        "status": "started",
+                        "input": {"params": logged_params},
+                        "transport": transport,
+                    },
+                },
+            )
         writer = None
         try:
             async with asyncio.timeout(float(deadline)):
@@ -143,19 +148,21 @@ class RpcClient:
             result = response.get("result")
             if not isinstance(result, dict):
                 raise ContractError("invalid_response", "RPC result must be an object")
-            rpc_logger.info(
-                "Feature RPC 调用完成",
-                extra={
-                    "event_name": "rpc.feature.completed",
-                    "diagnostic_fields": {
-                        "stage": "rpc",
-                        "status": "completed",
-                        "duration_ms": (time.monotonic_ns() - started_ns) / 1_000_000,
-                        "transport": transport,
-                        "output": {"result": result},
+            if rpc_logger.isEnabledFor(logging.INFO):
+                logged_result = bounded_diagnostic_value(result) if len(response_frame) > 8192 else result
+                rpc_logger.info(
+                    "Feature RPC 调用完成",
+                    extra={
+                        "event_name": "rpc.feature.completed",
+                        "diagnostic_fields": {
+                            "stage": "rpc",
+                            "status": "completed",
+                            "duration_ms": (time.monotonic_ns() - started_ns) / 1_000_000,
+                            "transport": transport,
+                            "output": {"result": logged_result},
+                        },
                     },
-                },
-            )
+                )
             return result
         error = response.get("error") or {}
         rpc_logger.error(

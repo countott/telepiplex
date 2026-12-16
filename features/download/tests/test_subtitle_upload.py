@@ -35,6 +35,56 @@ def test_durable_chunks_reordered_replayed_and_content_removed(tmp_path):
         assert db.execute('SELECT COUNT(*) FROM chunks').fetchone()[0] == 0
 
 
+def test_incomplete_upload_reads_only_indices_until_all_chunks_arrive(tmp_path, monkeypatch):
+    jobs = SimpleNamespace(path=str(tmp_path / "jobs.db"))
+    content = b"a" * (CHUNK_BYTES * 2 + 1)
+    selects = []
+    connect = sqlite3.connect
+
+    def traced_connection(*args):
+        db = connect(*args)
+        db.set_trace_callback(lambda sql: selects.append(sql) if sql.startswith("SELECT") else None)
+        return db
+
+    monkeypatch.setattr(sqlite3, "connect", traced_connection)
+    with patch("telepiplex_download.subtitle_upload.upload", return_value={"status": "placed"}):
+        for index in (2, 0):
+            assert receive_chunk(jobs, object(), part(content, index))["status"] == "uploading"
+        assert not any("body" in sql.lower() for sql in selects)
+        assert receive_chunk(jobs, object(), part(content, 1))["status"] == "placed"
+        assert len([sql for sql in selects if "body" in sql.lower()]) == 1
+
+
+def test_target_conflict_releases_capacity_and_bytes_without_touching_other_transfers(tmp_path):
+    jobs = SimpleNamespace(path=str(tmp_path / "jobs.db"))
+    client = UploadClient(b"a", existing={"file_id": "old", "sha1": "f" * 40})
+    content = b"a" * (CHUNK_BYTES + 1)
+    for index in range(32):
+        receive_chunk(jobs, client, {**part(content, 1), "transfer_id": f"transfer{index:03}"})
+    with pytest.raises(FeatureError) as full:
+        receive_chunk(jobs, client, {**part(content, 1), "transfer_id": "another01"})
+    assert full.value.code == "capacity_exceeded"
+    with pytest.raises(FeatureError) as conflict:
+        receive_chunk(jobs, client, part(content))
+    assert conflict.value.code == "target_conflict"
+    assert not client.calls
+    assert receive_chunk(jobs, client, {**part(content, 1), "transfer_id": "another01"})["status"] == "uploading"
+    with sqlite3.connect(jobs.path + ".subtitles.sqlite3") as db:
+        assert db.execute("SELECT COUNT(*) FROM chunks WHERE id='transfer001'").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM chunks").fetchone()[0] == 32
+
+
+def test_retryable_upload_error_keeps_complete_chunks_for_replay(tmp_path):
+    jobs = SimpleNamespace(path=str(tmp_path / "jobs.db"))
+    content = b"a" * (CHUNK_BYTES + 1)
+    receive_chunk(jobs, object(), part(content))
+    with patch("telepiplex_download.subtitle_upload.upload",
+               side_effect=[FeatureError("upload_failed", "temporary"), {"status": "placed"}]):
+        with pytest.raises(FeatureError, match="temporary"):
+            receive_chunk(jobs, object(), part(content, 1))
+        assert receive_chunk(jobs, object(), part(content, 1))["status"] == "placed"
+
+
 def test_chunk_identity_checksum_and_bounds_are_enforced(tmp_path):
     jobs=SimpleNamespace(path=str(tmp_path/'jobs.db'))
     content=b'a'*(CHUNK_BYTES+1)
@@ -48,6 +98,9 @@ def test_chunk_identity_checksum_and_bounds_are_enforced(tmp_path):
     wrong=part(b'a');wrong['content_sha1']='0'*40;wrong['transfer_id']='checksum01'
     with pytest.raises(FeatureError,match='checksum'):
         receive_chunk(jobs,object(),wrong)
+    with sqlite3.connect(jobs.path + ".subtitles.sqlite3") as db:
+        assert not db.execute("SELECT 1 FROM transfers WHERE id='checksum01'").fetchone()
+        assert not db.execute("SELECT 1 FROM chunks WHERE id='checksum01'").fetchone()
     wrong=part(b'a');wrong['size_bytes']=9*1024*1024
     with pytest.raises(FeatureError,match='bounds'):
         receive_chunk(jobs,object(),wrong)

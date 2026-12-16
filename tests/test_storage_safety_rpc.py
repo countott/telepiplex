@@ -1,7 +1,10 @@
 """Exercise cloud storage identity and absence checks across real Feature RPC."""
 import asyncio
+import hashlib
+import importlib.util
 from copy import deepcopy
 from pathlib import Path, PurePosixPath
+from unittest.mock import Mock
 from urllib.parse import urlsplit
 
 import pytest
@@ -29,6 +32,62 @@ class Response:
 
     def json(self):
         return deepcopy(self.payload)
+
+
+def test_bundled_subtitles_cross_real_broker_as_verified_chunks(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT / "features/download/src"))
+    monkeypatch.syspath_prepend(str(ROOT / "features/caption/src"))
+    from telepiplex_caption.service import CaptionFeature
+    from telepiplex_download.service import DownloadFeature
+    from telepiplex_plugin_sdk import FeatureError
+    from telepiplex_plugin_sdk.host_client import HostClient
+
+    async def exercise():
+        harness = host_fixture.OperationPipelineEndToEndTest()
+        await harness.asyncSetUp()
+        try:
+            # An unchunked base64 response would exceed the 1 MiB RPC frame.
+            content = ("\n".join(
+                f"{i + 1}\n00:00:{i:02},000 --> 00:00:{i + 1:02},000\n"
+                f"我们已经来到了这里，时间还在变化。{i}\nWe are testing this example {i}.\n"
+                for i in range(25)
+            ) + "\n" * 820_000).encode()
+            digest = hashlib.sha1(content).hexdigest()
+            client = Mock()
+            client.read_subtitle.return_value = content
+            download = DownloadFeature(config={}, host=None, client=client)
+            caption = CaptionFeature(config={}, host=HostClient(harness.broker.socket_path, "caption-token"),
+                                     state_path=tmp_path, providers=[])
+            await harness._start_runtime(harness._manifest("download", provides=("storage.provider",)),
+                                         "download-token", capabilities={"storage.provider": download.storage_capability})
+            await harness._start_runtime(harness._manifest("caption", requires=("storage.provider",),
+                                                          provides=("subtitle.caption",)),
+                                         "caption-token", capabilities={"subtitle.caption": caption.capability})
+            await harness._start_runtime(harness._manifest("rename", requires=("subtitle.caption", "storage.provider")),
+                                         "rename-token")
+            caller = HostClient(harness.broker.socket_path, "rename-token")
+            sub = {"path": "/bundle/Film.cht.srt", "file_id": "20", "size": len(content), "sha1": digest}
+            with pytest.raises(FeatureError):
+                await caller.call_capability("storage.provider", "read_subtitle_chunk",
+                                             {**sub, "chunk_index": 0, "caller_plugin_id": "caption"})
+            client.read_subtitle.assert_not_called()
+            result = await caller.call_capability("subtitle.caption", "inspect_bundled", {
+                "file_tree": [{"path": "/bundle/Film.mkv", "file_id": "10"}, sub],
+            })
+            client.read_subtitle.assert_called_once_with(sub["path"], "20", digest, len(content))
+            row, = result["results"]
+            assert row["video_id"] == "10" and row["subtitle_id"] == "20"
+            assert row["bilingual"] and row["cue_count"] == 25
+            if importlib.util.find_spec("opencc"):
+                assert row["status"] == "eligible" and row["language"] == "chi"
+            else:  # Host-only installations do not bundle Caption's script detector.
+                assert row["status"] == "unresolved" and "script_detector_unavailable" in row["reasons"]
+            assert "chunk_base64" not in str(result) and "testing this example" not in str(result)
+            assert len(client.method_calls) == 1
+        finally:
+            await harness.asyncTearDown()
+
+    asyncio.run(exercise())
 
 
 class CopyAckTransport:

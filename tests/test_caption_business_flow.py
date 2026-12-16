@@ -27,6 +27,14 @@ class SubtitleMemory115(Memory115):
     def __init__(self):
         super().__init__()
         self.subtitle_contents = {}
+        self.reads = []
+
+    def read_subtitle(self, path, file_id, sha1, size):
+        with self._lock:
+            node = self.nodes[path]
+            assert (node["file_id"], node["sha1"], node["size"]) == (file_id, sha1, size)
+            self.reads.append(file_id)
+            return self.subtitle_contents[file_id]
 
     def _remove_cached_file(self, path):
         pass
@@ -89,8 +97,34 @@ def _subtitle(language, extension, *, large=False):
     return "\n".join(lines).encode()
 
 
-@pytest.mark.parametrize("language,extension", [("chi", "ass"), ("cht", "srt")])
-def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, monkeypatch, language, extension):
+class BundledMemory115(SubtitleMemory115):
+    def __init__(self, content, series):
+        super().__init__()
+        self.series = series
+        if series:
+            self.filename = "Fargo.S01E01.1080p.mkv"
+        self.subtitle_contents = {"verified": content, "mono": _subtitle("chi", "srt")}
+
+    def add_offline_task(self, link, selected_path):
+        super().add_offline_task(link, selected_path)
+        folder = selected_path + "/Release/Subs"
+        self.create_dir_recursive(folder)
+        if self.series:
+            self._put(selected_path + "/Release/Fargo.S01E02.1080p.mkv", directory=False, file_id="episode2")
+        for file_id, suffix in [("verified", "cht.ass"), ("mono", "chs&eng.srt")]:
+            stem = ("S01E01" if file_id == "verified" else "S01E02") if self.series else "Fargo.1996.1080p"
+            path = f"{folder}/{stem}.{suffix}"
+            self._put(path, directory=False, file_id=file_id)
+            body = self.subtitle_contents[file_id]
+            self.nodes[path].update(size=len(body), sha1=hashlib.sha1(body).hexdigest())
+        self._put(folder + "/sample.txt", directory=False, file_id="other")
+        return True
+
+
+@pytest.mark.parametrize("language,extension,bundled", [
+    ("chi", "ass", None), ("cht", "srt", None), ("chi", "ass", "movie"), ("chi", "ass", "series"),
+])
+def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, monkeypatch, language, extension, bundled):
     for name in ("caption", "download", "rename"):
         monkeypatch.syspath_prepend(str(ROOT / "features" / name / "src"))
 
@@ -108,6 +142,8 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
         from telepiplex_rename.jobs import RenameJobStore
         from telepiplex_rename.context import runtime_context as rename_context
 
+        series = bundled == "series"
+        release_name = "Fargo.S01E02.1080p" if series else "Fargo.1996.1080p"
         expected_content = _subtitle(language, extension, large=extension == "ass")
         class SyntheticProvider:
             # Exercise ASSRT's visible credit policy with synthetic transport.
@@ -117,22 +153,30 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
             def search(self, query):
                 self.queries.append(query)
                 return ProviderResult(self.name, "ok", (SubtitleCandidate(
-                    self.name, "synthetic-one", "Fargo", year=1996, media_type="movie",
+                    self.name, "synthetic-one", "Fargo", year=1996, media_type="series" if series else "movie",
                     # Labels deliberately disagree with the actual file body.
                     language="cht" if language == "chi" else "chi", subtitle_format=extension,
-                    release_name="Fargo.1996.1080p", detail_url="https://assrt.net/xml/sub/42/fixture.html" if self.name == "assrt" else "https://fixture.invalid/subtitle",
+                    release_name=release_name, detail_url="https://assrt.net/xml/sub/42/fixture.html" if self.name == "assrt" else "https://fixture.invalid/subtitle",
                 ),))
             def download(self, candidate):
                 self.downloads.append(candidate.candidate_id)
-                return expected_content, f"Fargo.1996.CHS.{extension}"
+                return expected_content, f"{release_name}.CHS.{extension}"
         provider = SyntheticProvider()
         harness = host_fixture.OperationPipelineEndToEndTest()
         await harness.asyncSetUp()
-        storage, features, clients = SubtitleMemory115(), {}, {}
+        storage = BundledMemory115(expected_content, series) if bundled else SubtitleMemory115()
+        features, clients = {}, {}
         names = ("search", "download", "rename", "caption")
         manifests = {name: PluginManifest.from_mapping(yaml.safe_load((ROOT / "features" / name / "manifest.yaml").read_text())) for name in names}
         hosts = {name: HostClient(harness.broker.socket_path, name + "-token") for name in names}
         contract = _metadata()
+        if series:
+            from telepiplex_plugin_sdk.media_metadata_v2 import build_media_metadata_v2_id
+            contract["identity"].update(primary_ref={"provider": "tmdb_tv", "id": "275"},
+                                        provider_refs={"tmdb_tv": "275"}, media_type="series")
+            contract["scope"].update(kind="season", season_number=1)
+            contract["placement"]["category_kind"] = "live_action_series"
+            contract["metadata_id"] = build_media_metadata_v2_id(contract)
         metadata_calls = []
         async def resolve(request):
             assert request["method"] == "resolve_metadata"
@@ -204,11 +248,42 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
                 await drain("rename")
                 renamed = features["rename"].jobs.get("caption-e2e-download")
                 assert renamed["state"] == "completed", renamed
+                if series:
+                    folder = "/Movies/冰血暴 (1996) ⋯ Fargo/Fargo Season 01/Fargo S01E"
+                    assert [(query.season, query.episode) for query in provider.queries] == [(1, 2)]
+                    assert provider.downloads == ["synthetic-one"] and upload_chunks
+                    assert storage.nodes[folder + "01.chi.ass"]["file_id"] == "verified"
+                    assert storage.nodes[folder + "02.chi.ass"]["file_id"] != "verified"
+                    assert all(folder + number + ".mkv" in storage.nodes for number in ("01", "02"))
+                    assert sorted(storage.reads) == ["mono", "verified"]
+                    result = renamed["result"]["event_payload"]["caption_result"]
+                    assert result["retained_count"] == result["added_count"] == 1
+                    assert "字幕服务由 assrt.net 提供" in renamed["result"]["terminal_operation_report"]["status_text"]
+                    return
                 canonical = f"/Movies/冰血暴 (1996) ⋯ Fargo/Fargo.{language}.{extension}"
                 assert canonical in storage.nodes, sorted(storage.nodes)
                 assert storage.nodes[canonical]["sha1"] == hashlib.sha1(expected_content).hexdigest()
                 assert storage.subtitle_contents[storage.nodes[canonical]["file_id"]] == expected_content
                 assert "/Movies/冰血暴 (1996) ⋯ Fargo/Fargo.mkv" in storage.nodes
+                if bundled:
+                    assert storage.nodes[canonical]["file_id"] == "verified"
+                    assert sorted(storage.reads) == ["mono", "verified"]
+                    assert not upload_chunks and not provider.queries and not provider.downloads and not metadata_calls
+                    completed = features["download"].jobs.get("caption-e2e-download")["result"]
+                    assert set(completed["cleanup_deleted_paths"]) == {
+                        "/Movies/Release/Subs/Fargo.1996.1080p.chs&eng.srt", "/Movies/Release/Subs/sample.txt",
+                    }
+                    result = renamed["result"]["event_payload"]["caption_result"]
+                    assert result["retained_count"] == 1 and result["added_count"] == 0
+                    assert "沿用包内简中双语 1 份" in renamed["result"]["terminal_operation_report"]["status_text"]
+                    writes = list(storage.writes)
+                    replay = await clients["rename"].request("event.deliver", {
+                        "event_type": "download.completed", "event_id": "duplicate-bundled", "payload": completed,
+                    }, deadline=20)
+                    await drain("rename")
+                    assert replay["duplicate"] is True and storage.writes == writes
+                    assert len(storage.reads) == 2 and not provider.queries and max(frames) <= 1_048_576
+                    return
                 assert next(write[0] for write in storage.writes if write[0] in {"upload", "rename", "move"}) == "upload", storage.writes
                 assert renamed["result"]["event_payload"]["caption_result"]["added_count"] == 1
                 assert renamed["result"]["event_payload"]["media_metadata"] == contract
@@ -254,6 +329,7 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
                 assert metadata_calls == metadata_before_scan
                 assert upload_chunks == chunks_before_scan
                 assert storage.writes == writes_before_replay
+                assert not storage.reads
 
                 start = next(button for row in scanned["details"]["keyboard"] for button in row
                              if button["text"].startswith("开始补字幕"))
@@ -272,7 +348,10 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
                 assert scanned["result"]["added_count"] == 0
                 assert scanned["result"]["existing_count"] == 1
                 assert storage.writes == writes_before_replay
-                assert provider.queries[-1].video_path == "/Movies/冰血暴 (1996) ⋯ Fargo/Fargo.mkv"
+                assert storage.reads == [storage.nodes[canonical]["file_id"]]
+                assert provider.queries == queries_before_scan
+                assert provider.downloads == downloads_before_scan
+                assert upload_chunks == chunks_before_scan
 
                 # Standalone query follows media.search -> caption -> media.rename,
                 # without Download submission or the existence of a video file.

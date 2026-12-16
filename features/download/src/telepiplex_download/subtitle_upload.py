@@ -35,6 +35,13 @@ def validate_target(path):
     return str(value)
 
 
+def _discard_transfer(db, transfer_id):
+    # Persist only the failed transfer's cleanup before the caller raises.
+    db.execute("DELETE FROM chunks WHERE id=?", (transfer_id,))
+    db.execute("DELETE FROM transfers WHERE id=?", (transfer_id,))
+    db.commit()
+
+
 def receive_chunk(jobs, client, payload):
     if jobs is None or not getattr(jobs, "path", None):
         raise FeatureError("not_ready", "durable subtitle transfer store is required")
@@ -77,25 +84,33 @@ def receive_chunk(jobs, client, payload):
                 raise FeatureError("target_conflict", "existing subtitle changed after upload; it was preserved")
             # A prior target can have moved or been deleted. Never claim a stale
             # receipt still exists; allow the caller to resend the byte stream.
-            db.execute("UPDATE transfers SET result=NULL WHERE id=?", (transfer_id,))
-        if not row:
+        if not row or row[1]:
             if db.execute("SELECT COUNT(*) FROM transfers WHERE result IS NULL").fetchone()[0] >= 32:
                 raise FeatureError("capacity_exceeded", "too many active subtitle transfers")
-            db.execute("INSERT INTO transfers VALUES (?,?,NULL,?)", (transfer_id, metadata, time.time()))
-        previous = db.execute("SELECT body FROM chunks WHERE id=? AND part=?", (transfer_id, index)).fetchone()
-        if previous and previous[0] != chunk:
+            db.execute("INSERT OR REPLACE INTO transfers VALUES (?,?,NULL,?)", (transfer_id, metadata, time.time()))
+        inserted = db.execute("INSERT OR IGNORE INTO chunks VALUES (?,?,?)", (transfer_id, index, chunk))
+        if not inserted.rowcount and not db.execute(
+            "SELECT 1 FROM chunks WHERE id=? AND part=? AND body=?", (transfer_id, index, chunk)
+        ).fetchone():
             raise FeatureError("transfer_conflict", "subtitle chunk changed on retry")
-        db.execute("INSERT OR IGNORE INTO chunks VALUES (?,?,?)", (transfer_id, index, chunk))
         db.execute("UPDATE transfers SET updated=? WHERE id=?", (time.time(), transfer_id))
-        pieces = db.execute("SELECT part,body FROM chunks WHERE id=? ORDER BY part", (transfer_id,)).fetchall()
+        present = {part for part, in db.execute("SELECT part FROM chunks WHERE id=?", (transfer_id,))}
         db.commit()
-        if len(pieces) < count:
-            present = {part for part, _ in pieces}
+        if len(present) < count:
             return {"status": "uploading", "next_chunk_index": next(i for i in range(count) if i not in present)}
-        content = b"".join(body for _, body in pieces)
+        pieces = db.execute("SELECT body FROM chunks WHERE id=? ORDER BY part", (transfer_id,))
+        content = b"".join(body for body, in pieces)
         if len(content) != size or hashlib.sha1(content).hexdigest() != sha1:
+            _discard_transfer(db, transfer_id)
             raise FeatureError("content_mismatch", "subtitle transfer checksum failed")
-        result = upload(client, path, content)
+        try:
+            result = upload(client, path, content)
+        except FeatureError as exc:
+            if exc.code == "target_conflict":
+                # The target has different bytes. Free this transfer's slot and
+                # payload immediately, without touching the cloud object.
+                _discard_transfer(db, transfer_id)
+            raise
         db.execute("UPDATE transfers SET result=?,updated=? WHERE id=?", (json.dumps(result), time.time(), transfer_id))
         db.execute("DELETE FROM chunks WHERE id=?", (transfer_id,))
         return result

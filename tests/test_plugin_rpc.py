@@ -68,6 +68,20 @@ class PluginRpcClientTest(unittest.IsolatedAsyncioTestCase):
             await wrong.request("handshake", {}, deadline=1)
         self.assertEqual(raised.exception.code, "unauthorized")
 
+    async def test_large_rpc_logs_are_bounded_without_changing_frames(self):
+        from app.runtime.plugin_rpc import RpcClient
+
+        await self._server()
+        client = RpcClient(self.socket_path, "secret-token")
+        body = "文件" * 5000
+        with self.assertLogs("telepiplex.rpc.feature", level="INFO") as logs:
+            result = await client.request("handshake", {"message": body}, deadline=1)
+        self.assertEqual(result["echo"], body)
+        started, finished = (r.diagnostic_fields for r in logs.records)
+        for data in (started["input"]["params"], finished["output"]["result"]):
+            self.assertGreater(data["_diagnostic_summary"]["bytes"], 8192)
+            self.assertNotIn(body, str(data))
+
     async def test_unknown_method_and_internal_error_use_stable_sanitized_codes(self):
         from app.runtime.plugin_contract import ContractError
         from app.runtime.plugin_rpc import RpcClient

@@ -3325,11 +3325,14 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             async def call_capability(
                 self, capability, method, payload, **kwargs
             ):
+                if capability == "subtitle.caption":
+                    self.caption_payload = payload
                 if capability == "media.search" and method == "confirm_metadata":
                     self.confirm_payload = payload
                     return {
                         "status": "resolved",
                         "media_metadata": movie_contract_v2(),
+                        "subtitle_context": {"original_language": "en"},
                         "naming_metadata": {
                             "source": "search",
                             "media_type": "movie",
@@ -3396,6 +3399,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
                 host.confirm_payload["resolution_id"],
                 "resolution-after-restart",
             )
+            self.assertEqual(host.caption_payload["subtitle_context"], {"original_language": "en"})
             self.assertEqual(
                 restored.jobs.get("job-restart-resolution")["state"],
                 "completed",
@@ -3918,11 +3922,14 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             async def call_capability(
                 self, capability, method, payload, **kwargs
             ):
+                if capability == "subtitle.caption":
+                    self.caption_payload = payload
                 if capability == "media.search" and method == "resolve_metadata":
                     self.metadata_payload = payload
                     return {
                         "status": "resolved",
                         "media_metadata": series_contract_v2(),
+                        "subtitle_context": {"original_language": "ja"},
                         "presentation": {
                             "milestone_id": "game-life",
                             "text": "📺 游戏人生 ⋯ No Game, No Life",
@@ -3972,6 +3979,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             await runtime.wait()
 
             saved = jobs.get("job-m-recovery-v2")
+            self.assertEqual(host.caption_payload["subtitle_context"], {"original_language": "ja"})
             self.assertEqual(saved["state"], "completed", saved)
             self.assertEqual(
                 saved["result"]["event_payload"]["media_metadata"],
@@ -5910,10 +5918,10 @@ class FeatureSourceContractTest(unittest.TestCase):
         )
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
-        self.assertEqual(manifest["version"], "2.6.0")
+        self.assertEqual(manifest["version"], "2.9.0")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
-        self.assertIn('version = "2.6.0"', project)
-        self.assertIn('telepiplex-plugin-sdk==2.5.0', project)
+        self.assertIn('version = "2.9.0"', project)
+        self.assertIn('telepiplex-plugin-sdk==2.5.1', project)
 
     def test_inventory_command_is_visible_and_config_command_is_hidden(self):
         manifest = yaml.safe_load(
@@ -5928,8 +5936,8 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/rename-2.6.0.tpx", source)
-        self.assertNotIn("dist/rename-2.6.0.tpx", source)
+        self.assertIn("/tmp/rename-2.9.0.tpx", source)
+        self.assertNotIn("dist/rename-2.9.0.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

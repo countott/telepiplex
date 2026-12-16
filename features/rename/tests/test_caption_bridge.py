@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from telepiplex_plugin_sdk import FeatureError
 from telepiplex_rename.caption_bridge import capability, name_subtitle
+from telepiplex_rename.inventory_recognition import caption_inventory, group_inventory
 from telepiplex_rename.service import RenameFeature
 from telepiplex_rename.models import DownloadCompletedEvent
 from telepiplex_rename.processor import validate_inline_tree
@@ -51,12 +52,107 @@ def test_no_video_uses_frozen_title_folder_and_scope():
         name_subtitle({'target_dir':'/字幕','language':'chi','extension':'srt'})
 
 
+@pytest.mark.parametrize("name", ["S02E04", "S02E03-E04", "S03E03", "Unnumbered"])
+@async_test
+async def test_video_path_must_match_confirmed_episode_before_storage(name):
+    feature = RenameFeature(config={}, host=object())
+    feature._storage_value = AsyncMock()
+    with pytest.raises(FeatureError, match="scope"):
+        await capability(feature, {"method": "place_subtitle", "payload": {
+            "media_metadata": contract("episode"), "video_path": f"/TV/{name}.mkv",
+            "language": "chi", "extension": "srt", "season": 2, "episode": 3,
+        }})
+    feature._storage_value.assert_not_awaited()
+
+
 def test_chi_and_cht_do_not_collide_or_get_variant_suffixes():
     plan=build_movie_subtitle_plan(final_path='/input',target_dir='/movie',target_stem='Movie',file_tree=[
         {'relative_path':'source.chi.srt','file_id':'1'},
         {'relative_path':'source.cht.srt','file_id':'2'},
     ])
     assert {operation['rename_to'] for operation in plan['operations']}=={'Movie.chi.srt','Movie.cht.srt'}
+
+
+def _bundled_node(name, identity, video_id=None):
+    node = dict(path="/tv/" + name, name=name, relative_path=name, file_id=identity,
+                size=2048, is_dir=False, sha1="a" * 40)
+    if video_id:
+        node.update(bundled_video_id=video_id, language_code="chi")
+    return node
+
+
+def test_multiple_movie_tracks_follow_only_the_selected_video():
+    tree = [_bundled_node("film.cht.ass", "one", "v"), _bundled_node("film.chs.ass", "two", "v"),
+            _bundled_node("second.cht.srt", "three", "other")]
+    plan = build_movie_subtitle_plan(final_path="/tv", target_dir="/library", target_stem="Film",
+                                     file_tree=tree, main_video_id="v")
+    assert [item["rename_to"] for item in plan["operations"]] == ["Film.chi.ass", "Film.variant-02.chi.ass"]
+    assert plan["kept_sources"] == ["second.cht.srt"]
+
+
+def test_retained_series_tracks_use_the_same_target_as_their_video():
+    from telepiplex_rename.processor import _deterministic_episode_plan
+    from telepiplex_rename.tvdb_rename import build_confirmed_rename_plan
+
+    tree = [_bundled_node("Show.S02E03.mkv", "v"), _bundled_node("Show.S02E04.mkv", "other"),
+            _bundled_node("Show_S02E03.cht.srt", "s", "v")]
+    value = contract("season")
+    mapping = _deterministic_episode_plan(value, tree)
+    assert not mapping["subtitle_mapping_incomplete"]
+    # Subtitle-only inference must not override a verified video binding.
+    mapping["subtitle_map"][0]["episode_number"] = 4
+    plan = build_confirmed_rename_plan(final_path="/tv", selected_path="/Series", metadata={},
+                                       media_metadata=value, ai_plan=mapping, file_tree=tree)
+    item, = [op for op in plan["operations"] if op["media_kind"] == "subtitle"]
+    assert item["target_relative_path"] == "English Series Season 02/English Series S02E03.chi.srt"
+
+
+@pytest.mark.parametrize("case", ["all", "disabled", "duplicate", "missing_video"])
+@async_test
+async def test_bundled_coverage_skips_retrieval_without_losing_duplicate_protection(case):
+    tree = [_bundled_node("Show.S02E03.mkv", "v"), _bundled_node("Show.S02E03.cht.srt", "s", "v")]
+    if case == "disabled":
+        tree.append(_bundled_node("Show.S02E04.mkv", "other"))
+    if case == "duplicate":
+        tree.append(_bundled_node("Show.S02E03.Alt.mkv", "other"))
+    if case == "missing_video":
+        tree[1]["bundled_video_id"] = "gone"
+    host = SimpleNamespace(call_capability=AsyncMock())
+    feature = RenameFeature(config={"caption_enabled": case != "disabled"}, host=host)
+    event = DownloadCompletedEvent("", "/Series", 1, "/tv", "Show", file_tree=tree)
+    payload = {"media_metadata": contract("season")}
+    if case == "missing_video":
+        with pytest.raises(FeatureError, match="视频"):
+            await feature._prepare_caption(payload, event, "")
+    else:
+        await feature._prepare_caption(payload, event, "")
+        assert payload["caption_result"]["retained_count"] == 1
+        assert payload["caption_result"]["added_count"] == 0
+    host.call_capability.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", ["file_id", "sha1", "size", "video", "removed"])
+@async_test
+async def test_mixed_batch_rejects_stale_evidence_after_new_caption_upload(change):
+    tree = [_bundled_node("Show.S02E03.mkv", "v"), _bundled_node("Show.S02E03.cht.srt", "s", "v"),
+            _bundled_node("Show.S02E04.mkv", "other")]
+    new = [dict(item) for item in tree]
+    if change == "video":
+        new[0]["sha1"] = "e" * 40
+    elif change == "removed":
+        new.pop(1)
+    else:
+        new[1][change] = {"file_id": "replacement", "sha1": "f" * 40, "size": 7}[change]
+    host = SimpleNamespace(call_capability=AsyncMock(return_value={"status": "completed", "added_count": 1}))
+    feature = RenameFeature(config={}, host=host)
+    feature._storage_value = AsyncMock(return_value={"is_dir": True, "file_id": "root"})
+    feature._inventory_file_tree = AsyncMock(return_value=new)
+    event = DownloadCompletedEvent("", "/Series", 1, "/tv", "Show", file_tree=tree)
+    with pytest.raises(FeatureError) as exc:
+        await feature._prepare_caption({"media_metadata": contract("season"), "final_path": "/tv"}, event, "")
+    assert exc.value.code == "download_tree_incomplete"
+    assert [row["file_id"] for row in host.call_capability.await_args.args[2]["file_tree"]] == ["other"]
+    assert not event.caption_tree_verified
 
 
 @async_test
@@ -86,6 +182,45 @@ async def test_scanner_paginated_stable_media_only_and_root_bound_cursor():
         await capability(feature,{'method':'scan_library','payload':{'root_path':'/other','cursor':first['next_cursor']}})
 
 
+def test_read_only_scan_uses_inventory_work_ids_and_unique_sidecars():
+    names = [f"测试 (2020) ⋯ Test Work/Test Work Season 01/Test Work S01E{n:02}.mkv" for n in range(1, 25)]
+    names += [names[0][:-4] + ".chi.ass", names[0][:-4] + ".variant-02.cht.srt", "Other S01E01.chi.srt",
+              "Test Work (2021)/Season 01/S01E01.mkv", "Test Work (2021)/Season 01/02.mkv",
+              "Test Work (2021)/Season 02/S01E02.mkv", "Extras/Scene.mkv", "Trailer.mkv", "样片/Clip.mp4",
+              "Other.S01E01.mkv", "Other.S01E01.mp4", "Multi.S01E01E02.mkv", "Film (1999).mkv", "Film (2019).mkv"]
+    tree = [dict(path="/lib/"+name, name=name.split("/")[-1], relative_path=name,
+                 file_id=str(i), size=500, file_sha1="a"*40) for i, name in enumerate(names)]
+    groups = group_inventory(tree, "/lib", "snapshot").groups
+    group = next(g for g in groups if "0" in g.source_ids)
+    videos = {row["relative_path"]: row for row in caption_inventory(tree, "/lib")}
+    assert {videos[n]["work_id"] for n in names[:24]} == {group.group_id + ":series"}
+    assert {videos[n]["identity_query"] for n in names[:24]} == {"Test Work 2020"}
+    assert [videos[n]["episode"] for n in names[:24]] == list(range(1, 25))
+    assert {s["file_id"] for s in videos[names[0]]["sidecars"]} == {"24", "25"}
+    assert videos[names[27]]["work_id"] == videos[names[28]]["work_id"] != videos[names[0]]["work_id"]
+    assert videos[names[28]]["episode"] == 2
+    assert videos[names[29]]["recognition_error"] == "episode_mapping_unresolved"
+    assert all(n not in videos for n in names[30:33])
+    assert all(videos[n]["recognition_error"] == "duplicate_episode" for n in names[33:35])
+    assert videos[names[35]]["recognition_error"] == "multi_episode_video_unsupported"
+    assert videos[names[36]]["work_id"] != videos[names[37]]["work_id"]
+
+
+@async_test
+async def test_library_placement_checks_folder_scope_and_stable_video_before_upload():
+    host = SimpleNamespace(call_capability=AsyncMock())
+    feature = RenameFeature(config={}, host=host)
+    feature._storage_value = AsyncMock(return_value={"file_id": "changed", "is_dir": False})
+    payload = dict(video_path="/lib/Show/Season 02/03.mkv", video_file_id="original",
+                   season=2, episode=3, media_metadata=contract("episode"), language="chi", extension="srt")
+    assert name_subtitle(payload)["path"] == "/lib/Show/Season 02/03.chi.srt"
+    with pytest.raises(FeatureError, match="changed"):
+        await capability(feature, {"method": "place_subtitle", "payload": payload})
+    with pytest.raises(FeatureError, match="scope"):
+        name_subtitle(dict(payload, episode=4))
+    host.call_capability.assert_not_awaited()
+
+
 def test_single_file_scope_allows_only_exact_matching_sidecars():
     video={'path':'/download/Movie.mkv','relative_path':'Movie.mkv','file_id':'v','is_dir':False}
     sidecar={'path':'/download/Movie.cht.srt','relative_path':'Movie.cht.srt','file_id':'s','is_dir':False}
@@ -102,12 +237,66 @@ async def test_caption_hook_refreshes_before_processing_and_keeps_root():
     host=SimpleNamespace(call_capability=AsyncMock(return_value={'status':'completed','added_count':1}))
     feature=RenameFeature(config={},host=host)
     feature._report_if_active=AsyncMock()
-    feature._storage_value=AsyncMock(side_effect=lambda method,path: {'/download/Movie.mkv':video,'/download/Movie.cht.srt':sidecar}.get(path))
+    def read(method, path):
+        if method == 'get_file_info_batch':
+            return {item: sidecar if item == sidecar['path'] else None for item in path}
+        return video if path == video['path'] else None
+    feature._storage_value=AsyncMock(side_effect=read)
     event=DownloadCompletedEvent(link='',selected_path='/library',user_id=1,final_path='/download/Movie.mkv',resource_name='Movie',file_tree=[video])
     await feature._prepare_caption({'final_path':'/download/Movie.mkv','file_tree':[video]},event,'')
     assert event.final_path=='/download/Movie.mkv'
     assert event.file_tree==[video,sidecar]
     assert event.caption_tree_verified
+    reads = feature._storage_value.await_args_list
+    assert [call.args[0] for call in reads] == ['get_file_info', 'get_file_info_batch']
+    assert len(set(reads[1].args[1])) == 8 and video['path'] not in reads[1].args[1]
+
+
+@async_test
+async def test_incomplete_caption_refresh_batch_is_not_evidence_of_missing_sidecars():
+    video = dict(path='/download/Movie.mkv', relative_path='Movie.mkv', name='Movie.mkv', file_id='v', is_dir=False)
+    feature = RenameFeature(config={}, host=SimpleNamespace(
+        call_capability=AsyncMock(return_value={'status':'completed', 'existing_count':1})))
+    feature._storage_value = AsyncMock(side_effect=lambda method, path: {} if method == 'get_file_info_batch' else video if path == video['path'] else None)
+    event = DownloadCompletedEvent('', '/library', 1, video['path'], 'Movie', file_tree=[video])
+    with pytest.raises(FeatureError) as exc:
+        await feature._prepare_caption({'final_path': video['path']}, event, '')
+    assert exc.value.code == 'invalid_response'
+    assert not event.caption_tree_verified
+
+
+@pytest.mark.parametrize('scope,expected', [
+    ('episode', ['S02E03']), ('season', ['S02E03', '2x04']),
+    ('whole_series', ['S01E03', 'S02E03', '2x04']),
+])
+@async_test
+async def test_auto_caption_excludes_unresolved_duplicate_and_out_of_scope_videos(scope, expected):
+    names = ['S01E03', 'S02E03', '2x04', 'S02E05-E06', 'Unknown', 'S02E07', '2x07']
+    tree = [dict(path=f'/tv/Show.{name}.mkv', file_id=str(i), is_dir=False) for i, name in enumerate(names)]
+    notify = AsyncMock(return_value={'status':'completed'})
+    feature = RenameFeature(config={}, host=SimpleNamespace(call_capability=notify))
+    event = DownloadCompletedEvent('', '/library', 1, '/tv', 'Show', file_tree=tree)
+    await feature._prepare_caption({'media_metadata': contract(scope)}, event, '')
+    assert [row['name'] for row in notify.await_args.args[2]['file_tree']] == [f'Show.{name}.mkv' for name in expected]
+    assert len(event.file_tree) == len(names)
+
+
+@async_test
+async def test_auto_caption_rejects_duplicate_across_fifty_video_batch_boundary():
+    from telepiplex_plugin_sdk.media_metadata_v2 import build_media_metadata_v2_id
+    value = contract()
+    value['scope'] = dict(kind='episode_range', season_number=1, episode_start=1, episode_end=52)
+    value['metadata_id'] = build_media_metadata_v2_id(value)
+    names = [f'Show.S01E{i:02d}.mkv' for i in range(1, 54)] + ['Show.S01E01.B.mkv']
+    tree = [dict(path=f'/tv/{name}', file_id=str(i), is_dir=False) for i, name in enumerate(names)]
+    notify = AsyncMock(return_value={'status':'completed'})
+    feature = RenameFeature(config={}, host=SimpleNamespace(call_capability=notify))
+    event = DownloadCompletedEvent('', '/library', 1, '/tv', 'Show', file_tree=tree)
+    await feature._prepare_caption({'media_metadata': value}, event, '')
+    batches = [call.args[2]['file_tree'] for call in notify.await_args_list]
+    assert [len(batch) for batch in batches] == [50, 1]
+    assert [item['name'] for batch in batches for item in batch] == names[1:52]
+    assert event.file_tree == tree
 
 
 @pytest.mark.parametrize('enabled', [False, True])
@@ -187,7 +376,8 @@ async def test_ambiguous_caption_waits_for_write_barrier_before_rescan():
     feature=RenameFeature(config={},host=SimpleNamespace(call_capability=request))
     feature._report_if_active=AsyncMock()
     video={'path':'/download/Movie.mkv','name':'Movie.mkv','relative_path':'Movie.mkv','file_id':'v','is_dir':False,'size':100}
-    feature._storage_value=AsyncMock(side_effect=lambda method,path:video if path=='/download/Movie.mkv' else None)
+    feature._storage_value=AsyncMock(side_effect=lambda method,path:
+        {item: None for item in path} if method == 'get_file_info_batch' else video if path=='/download/Movie.mkv' else None)
     event=DownloadCompletedEvent(link='',selected_path='/library',user_id=1,final_path='/download/Movie.mkv',resource_name='Movie',file_tree=[video])
     task=asyncio.create_task(feature._prepare_caption({'final_path':event.final_path},event,''))
     await barrier_entered.wait()

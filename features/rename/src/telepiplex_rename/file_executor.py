@@ -1151,6 +1151,25 @@ def _prepare_native_move(
     }
 
 
+class _DirectoryIndex:
+    """Index one verified observation only. None marks a non-unique key."""
+
+    def __init__(self, items):
+        self.by_id: dict[str, str | None] = {}
+        self.by_name: dict[str, str | None] = {}
+        for item in items:
+            provider_id = _provider_id(item)
+            name = _item_name(item)
+            self.by_id[provider_id] = name if provider_id not in self.by_id else None
+            self.by_name[name] = provider_id if name not in self.by_name else None
+
+    def exact(self, provider_id: str, name: str) -> bool:
+        return self.by_id.get(provider_id) == name and self.by_name.get(name) == provider_id
+
+    def absent(self, provider_id: str, name: str) -> bool:
+        return provider_id not in self.by_id and name not in self.by_name
+
+
 def _reconcile_native_chunk(storage, chunk: list[dict], journal=None):
     listings = {}
     directory_ids = {
@@ -1159,9 +1178,9 @@ def _reconcile_native_chunk(storage, chunk: list[dict], journal=None):
         item["source_parent_id"] for item in chunk
     }
     for directory_id in directory_ids:
-        listings[directory_id] = _fresh_directory_items(
-            storage, directory_id
-        )
+        items = _fresh_directory_items(storage, directory_id)
+        if items is not None:
+            listings[directory_id] = _DirectoryIndex(items)
     outcomes = []
     for item in chunk:
         resolution = item["resolution"]
@@ -1175,28 +1194,18 @@ def _reconcile_native_chunk(storage, chunk: list[dict], journal=None):
                 "fresh_listing_failed",
             ))
             continue
-        target_identity_items = [
-            value for value in target_items
-            if _provider_id(value) == resolution.source_id
-        ]
-        target_ok = any(
-            _item_name(value) == PurePosixPath(item["target_path"]).name
-            for value in target_identity_items
-        )
-        source_present = any(
-            _provider_id(value) == resolution.source_id
-            for value in source_items
-        )
+        target_ok = target_items.exact(resolution.source_id, PurePosixPath(item["target_path"]).name)
+        source_present = resolution.source_id in source_items.by_id
         if target_ok and not source_present:
             _transition(journal, resolution, "verified", item["target_path"])
             outcomes.append(_outcome(
                 resolution, "organized", item["target_path"]
             ))
             continue
-        if target_identity_items and not target_ok:
-            reason = "target_name_mismatch_after_move"
-        elif not target_identity_items:
+        if resolution.source_id not in target_items.by_id:
             reason = "target_missing_after_move"
+        elif not target_ok:
+            reason = "target_name_mismatch_after_move"
         else:
             reason = "source_still_present_after_move"
         outcomes.append(_outcome(
@@ -1243,7 +1252,7 @@ def _gate_native_move_chunk(
                     "fresh_listing_failed",
                 )
             return [], outcomes
-        listings[directory_id] = items
+        listings[directory_id] = _DirectoryIndex(items)
 
     accepted = []
     outcomes = {}
@@ -1254,34 +1263,10 @@ def _gate_native_move_chunk(
         source_id = str(resolution.source_id)
         expected_source_name = PurePosixPath(item["current_path"]).name
         target_name = PurePosixPath(item["target_path"]).name
-        source_identity_indexes = [
-            index for index, value in enumerate(source_items)
-            if _provider_id(value) == source_id
-        ]
-        source_name_indexes = [
-            index for index, value in enumerate(source_items)
-            if _item_name(value) == expected_source_name
-        ]
-        target_identity_indexes = [
-            index for index, value in enumerate(target_items)
-            if _provider_id(value) == source_id
-        ]
-        target_name_indexes = [
-            index for index, value in enumerate(target_items)
-            if _item_name(value) == target_name
-        ]
-        source_is_expected = (
-            len(source_identity_indexes) == 1
-            and len(source_name_indexes) == 1
-            and source_identity_indexes == source_name_indexes
-        )
-        source_is_absent = not source_identity_indexes and not source_name_indexes
-        target_is_clear = not target_identity_indexes and not target_name_indexes
-        target_is_exact_replay = (
-            len(target_identity_indexes) == 1
-            and len(target_name_indexes) == 1
-            and target_identity_indexes == target_name_indexes
-        )
+        source_is_expected = source_items.exact(source_id, expected_source_name)
+        source_is_absent = source_items.absent(source_id, expected_source_name)
+        target_is_clear = target_items.absent(source_id, target_name)
+        target_is_exact_replay = target_items.exact(source_id, target_name)
 
         if source_is_absent and target_is_exact_replay:
             _transition(

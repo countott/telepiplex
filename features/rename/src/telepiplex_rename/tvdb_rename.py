@@ -335,6 +335,7 @@ def build_confirmed_rename_plan(
         _display_folder(chinese_title, english_title, year),
     )
     operations = []
+    video_targets = {}
     seen_sources = set()
     seen_targets = set()
     for item in ai_plan.get("episode_map") or []:
@@ -366,6 +367,8 @@ def build_confirmed_rename_plan(
             continue
         seen_sources.add(source_relative_path)
         seen_targets.add(resolved_path)
+        if source_node.get("file_id"):
+            video_targets[source_node["file_id"]] = (season, episode)
         source_path = str(source_node.get("path") or "") or _join_path(
             final_path, source_relative_path
         )
@@ -414,6 +417,7 @@ def build_confirmed_rename_plan(
         file_tree=file_tree,
         allowed_targets=allowed_targets or None,
         episode_assignments=subtitle_assignments,
+        video_targets=video_targets,
     )
     if bounded_season is not None:
         invalid_bounded_sources = [

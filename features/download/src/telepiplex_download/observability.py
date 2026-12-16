@@ -23,8 +23,10 @@ _OPERATIONS = {
     "get_file_list",
     "get_offline_tasks",
     "move_files",
+    "read_subtitle",
     "refresh_access_token",
     "rename_file",
+    "subtitle_download_url",
     "wait_for_download",
 }
 _ENDPOINT_CLASSES = {

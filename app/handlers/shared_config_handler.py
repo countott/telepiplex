@@ -77,6 +77,8 @@ def _shared(manager, *, include_categories=True):
 
 
 def central_config_saved_feedback(outcome):
+    if (getattr(outcome, "details", None) or {}).get("changed") is False:
+        return "配置没有变化，主配置未写入。"
     affected = (getattr(outcome, "details", None) or {}).get("affected_plugins") or []
     reload_status = (
         "已重新加载：" + "、".join(affected) + "。"
@@ -97,25 +99,25 @@ async def shared_config_callback(update, context, *, _action=None):
         await _show(update, "集中配置暂时不可用。")
         return ConversationHandler.END
     action = _action or str(query.data or "").removeprefix(_PREFIX)
-    from app.handlers.settings_editor import open_section, editor_action
+    from app.handlers.settings_editor import open_basics, open_section, editor_action, navigation
     from app.runtime.config_settings import LABELS, RECOVERY
-    if action.startswith('go:') and action[3:] in {*LABELS,*RECOVERY,'migration','recovery'}:
-        return await open_section(update, context, manager, action[3:])
     if action.startswith('e:'):
         return await editor_action(update,context,manager,action)
-    if action == "open":
-        set_host_draft(update, context, {
-            "owner": _owner(update), "expires": time.monotonic() + 1800, "stage": "choose",
-        })
-        await _show(update, "基础配置 · 未安装的 Feature 也可以预先配置。", [
-            [(label,'go:'+target)] for target,label in LABELS.items()
-        ]+[[('迁移诊断与修复','go:migration')],[('退出','cancel')]])
-        return CONFIG_SHARED
     session = _session(update, context)
+    if session and session.get('edits'):
+        await _show(update, "旧配置按钮已失效，请使用当前面板。", fresh=True)
+        return CONFIG_SHARED
+    if action.startswith('go:') and action[3:] in {*LABELS,*RECOVERY,'migration','recovery'}:
+        return await open_section(update, context, manager, action[3:])
+    if action == "open":
+        return await open_basics(update, context)
     if session is None:
         await _show(update, "配置会话已失效，请重新打开 /config。")
         return ConversationHandler.END
     if action == "cancel":
+        if session.get("module"):
+            await _show(update, "旧配置按钮已失效，请使用当前面板。", fresh=True)
+            return CONFIG_SHARED
         clear_host_draft(update, context)
         await _show(update, "已退出公共配置。")
         return ConversationHandler.END
@@ -132,15 +134,15 @@ async def shared_config_callback(update, context, *, _action=None):
                 await _show(update, "公共配置已变化，本次修改未写入。请重新打开 /config。")
                 return ConversationHandler.END
             session["stage"] = "confirm"
-            await _show(update, "配置保存失败；请检查主配置或稍后重试。", [
-                [("重试保存", action)], [("退出", "cancel")],
-            ])
+            controls = navigation(session) if session.get('module') else [("退出", "cancel")]
+            await _show(update, "配置保存失败，请检查主配置或稍后重试。", [[("重试保存", action)], controls])
             return CONFIG_SHARED
         clear_host_draft(update, context)
         await _show(update, central_config_saved_feedback(outcome))
         return ConversationHandler.END
     if session.get("stage") not in {"choose", "routes"}:
-        await _show(update, "请完成当前输入，或退出后重新开始。", [[("退出", "cancel")]])
+        controls = navigation(session) if session.get('module') else [("退出", "cancel")]
+        await _show(update, "请完成当前输入，或退出后重新开始。", [controls])
         return CONFIG_SHARED
     try:
         if action == 'routes' or action.startswith('route:'):
@@ -162,7 +164,8 @@ async def shared_config_callback(update, context, *, _action=None):
         expected = {'api_key': current.get('api_key', '')} if isinstance(tmdb, dict) else tmdb
         session.update(stage='tmdb', current=deepcopy(current), expected={'tmdb': expected})
         state = "已配置" if session["current"].get("api_key") else "未配置"
-        await _show(update, f"TMDB：{state}\n请输入 API Read Access Token；- 保留，clear 清空。", [[("退出", "cancel")]])
+        controls = navigation(session) if session.get('module') else [("退出", "cancel")]
+        await _show(update, f"TMDB：{state}\n请输入 API Read Access Token；- 保留，clear 清空。", [controls])
     elif action.startswith("route:") and action.split(":", 1)[1] in _LABELS:
         kind = action.split(":", 1)[1]
         routes = deepcopy(shared.get("category_folder") or [])
@@ -190,6 +193,9 @@ async def shared_config_message(update, context):
         return ConversationHandler.END
     raw = str(update.effective_message.text or "")
     stage = session.get("stage")
+    if stage == 'module':
+        await _show(update, "请在当前配置面板选择分组。")
+        return CONFIG_SHARED
     if stage in ('edit','rows','editor_confirm','saving') and session.get('target'):
         from app.handlers.settings_editor import editor_message
         return await editor_message(update,session)
@@ -225,11 +231,15 @@ async def shared_config_message(update, context):
         else:
             raise ValueError
     except (ValueError, StopIteration, KeyError):
-        await _show(update, "输入无效，请按当前提示重新输入。", [[("退出", "cancel")]])
+        from app.handlers.settings_editor import navigation
+        controls = navigation(session) if session.get('module') else [("退出", "cancel")]
+        await _show(update, "输入无效，请按当前提示重新输入。", [controls])
         return CONFIG_SHARED
     session["stage"] = "confirm"
     session["confirm_id"] = secrets.token_hex(6)
+    from app.handlers.settings_editor import navigation
+    controls = navigation(session) if session.get('module') else [("退出", "cancel")]
     await _show(update, "修改已暂存，敏感值不会回显。确认保存到主配置并重新加载相关插件？", [
-        [("确认保存", "confirm:"+session["confirm_id"])], [("退出", "cancel")],
+        [("确认保存", "confirm:"+session["confirm_id"])], controls,
     ])
     return CONFIG_SHARED

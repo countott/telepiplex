@@ -8,6 +8,40 @@ from tests import test_interaction_handler as fixtures
 
 
 class SearchTimeoutTest(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_caption_menu_releases_owner_even_if_worker_is_unreachable(self):
+        from app.handlers.interaction_handler import operation_gate, FEATURE_SESSION_KEY
+
+        record, _ = self.coordinator.accept_segment_report("caption", self.fixture.report(
+            state="awaiting_input", stage="inventory_root_selection", control="exit",
+            segment={"role": "caption", "presentation_kind": "text"}))
+        self.application.bot_data[FEATURE_SESSION_KEY] = {
+            (10, 1): {"operation_id": record.operation_id, "plugin_id": "caption"}}
+        self.client.request.side_effect = TimeoutError()
+        with patch("time.time", return_value=record.updated_at + 1801):
+            await operation_gate(self.fixture.message_update("/s next"), self.context)
+        self.assertIsNone(self.coordinator.active(10, 1))
+        self.assertNotIn((10, 1), self.application.bot_data[FEATURE_SESSION_KEY])
+        self.assertEqual(self.client.request.await_args.args[1]["action"], "exit")
+        self.assertNotIn("搜索", self.coordinator.get(record.operation_id).status_text)
+
+    async def test_other_feature_expiry_only_applies_to_idle_exitable_prompts(self):
+        from app.runtime.search_timeouts import expire_interaction
+
+        for user, (plugin, stage, control, expired) in enumerate((
+            ("download", "authorization_mode", "exit", True),
+            ("rename", "inventory_confirmation", "exit", True),
+            ("sync", "config_section", "exit", True),
+            ("rename", "metadata_confirmation", "cancel", False),
+            ("rename", "metadata_confirmation", "exit", False),
+            ("sync", "selection", "cancel", False),
+            ("caption", "config_apply", "exit", False),
+        ), 1):
+            record = self.coordinator.report(plugin, self.fixture.report(
+                operation_id=f"dialog-{user}", user_id=user, state="awaiting_input",
+                stage=stage, control=control))
+            self.assertFalse(await expire_interaction(self.application, record, now=record.updated_at+1799))
+            self.assertEqual(await expire_interaction(self.application, record, now=record.updated_at+1800), expired)
+
     async def asyncSetUp(self):
         self.fixture = fixtures.InteractionHandlerTest()
         await self.fixture.asyncSetUp()

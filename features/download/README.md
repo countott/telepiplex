@@ -1,5 +1,15 @@
 # download Feature
 
+2.8.1 配套 Host 3.14.0，修复 `/magnet` 选择保存目录时的回调错误。使用 `/config` 中的 Download 设置管理目录、最小视频体积和 115 服务连接。选择“115 授权”或发送 `/auth` 后，由 Download 处理扫码和 Token 授权。请先更新 Host。
+
+2.7.0 在清理前可选调用 Caption 检查包内字幕。建议先更新 Caption 1.7.0 和 Rename 2.7.0，再更新 Download。
+
+2.6.0 新增 `storage.provider.read_subtitle_chunk`，仅允许 Caption 用已扫描的绝对路径、文件 ID、大小及 SHA1 读取 SRT、ASS 和 SSA。单文件最多 8 MiB，按 192 KiB 分块。只访问经检查的 115 HTTPS 地址，不向下载节点发送授权令牌，不保存下载地址和字幕正文。自动清理规则保持不变。
+
+2.5.1 普通轮询命中任务后停止翻页。下载完成后按原任务版本恢复交接，明确的同名字幕冲突会释放暂存额度。
+
+大目录仍需两次读取云端目录，只有复核后内容摘要相同才复用本地分页。使用过[历史快照压缩](../../docs/audits/2026-12-15-runtime-optimization.md#历史快照维护)的数据库须先还原再回退到旧版。
+
 2.5.0 传递已选季集范围、原始语言和字幕信息，供下载完成后的整理与字幕匹配使用。
 
 2.4.0 的手动下载菜单使用公共目录引用，可保留路径段内的空格；115 授权继续写回主配置。
@@ -10,7 +20,7 @@
 
 2.2.4 撤回 2.2.3 为矛盾分页和清理后文件树复核增加的自动读重试：现有日志不足以证明这是暂态问题，重复读取不能作为根因修复。保留当前目录与稳定排序查询、严格完整性检查、具体 Storage 错误码及不含文件名的分页诊断。清理后仍进行一次必要的完整复核；不一致时停止后续文件变更。下载已完成而复核失败会明确提示已有文件尚未整理。115 分页异常的根因仍待实际响应证据确认，本版本不宣称已修复该根因。
 
-当前版本：`2.5.0`；SDK：`2.5.0`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.12.0`。
+当前版本：`2.8.1`；SDK：`2.5.1`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.14.0`。
 
 2.2.2 区分路径查询返回的明确不存在与服务错误，使 Rename 能继续创建尚不存在的规范目录。批量查询失败直接上报，避免把查询失败当作不存在；身份不明时仍停止文件变更。
 
@@ -18,18 +28,22 @@
 
 `features/download` 是独立 Feature 源码目录，提供 `download.provider` 与 `storage.provider`。2.2.5 在任何 115 副作用发生前严格校验并深拷贝 search 交付的最小 `media_metadata v2`，拒绝 v1、未知字段、非法范围和新链路中的 `naming_metadata`；完成事件原样转交冻结合同，不追加展示元数据。下载进度、资源选择和终态只覆写 Host API 1.7 的一条 `download` 消息，终态被 Host 精确确认后封存消息段，再交接 Rename；回执不确定时只重试同一消息段，不创建第二条可点击消息。
 
-115 离线轮询、离线写入、存储读取、存储写入和 Token 刷新分别限速，长时间不变的下载轮询从 2 秒起按 1.7 倍退避到最多 30 秒；进度或状态变化会立即把下一次等待恢复为 2 秒。存储读取全局最多四路并发，成功写入与文件信息缓存通过同一代际屏障收敛，残缺或没有稳定 provider ID 的文件事实不会进入缓存。`move_files_by_id` 使用 115 官方 `POST /open/ufile/move` 服务端移动接口，一次接收 1–100 个去重文件 ID 与目标目录 ID；正常 115 整理不再通过 copy 后 delete 放大请求和等待时间。旧 `move_file_detailed` 仅保留给不支持新 capability 的兼容路径。`get_file_info_batch` 的单次上限仍为 32 个路径，文件树继续保留 provider 返回的 SHA1。它使用 SDK 2.5.0，由 Telepiplex 构建为不可变 `.tpx`，安装后在 Telepiplex 容器内以独立 venv/子进程运行。
+115 离线轮询、离线写入、存储读取、存储写入和 Token 刷新分别限速，长时间不变的下载轮询从 2 秒起按 1.7 倍退避到最多 30 秒；进度或状态变化会立即把下一次等待恢复为 2 秒。存储读取全局最多四路并发，成功写入与文件信息缓存通过同一代际屏障收敛，残缺或没有稳定 provider ID 的文件事实不会进入缓存。`move_files_by_id` 使用 115 官方 `POST /open/ufile/move` 服务端移动接口，一次接收 1–100 个去重文件 ID 与目标目录 ID；正常 115 整理不再通过 copy 后 delete 放大请求和等待时间。旧 `move_file_detailed` 仅保留给不支持新 capability 的兼容路径。`get_file_info_batch` 的单次上限仍为 32 个路径，文件树继续保留 provider 返回的 SHA1。它使用 SDK 2.5.1，由 Telepiplex 构建为不可变 `.tpx`，安装后在 Telepiplex 容器内以独立 venv/子进程运行。
 
 集中模式下，`features.download.minimum_video_size_mib` 控制交给 Rename 的最小视频体积，默认 100 MiB；设为 0 可仅按扩展名过滤。通过 Telegram 的公共目录编辑器创建 115 目录（如 `/series/live action`），再将目录引用加入手动下载菜单；显示名称和顺序只影响这个菜单。目录路径用绝对路径，手动菜单不自动继承四分类。发送 `/auth` 可录入 Access/Refresh Token 或扫码授权；两种方式及后续自动刷新都更新主文件，Token 不进入消息与日志。
 
-下载完成后、发布 `download.completed` 前，Feature 会删除所有非视频文件以及小于 `minimum_video_size_mib` 的视频，再从 115 重新读取文件树确认清理结果。至少保留一个合格视频后才交给 Rename；如果没有合格视频，清理会在删除前失败并发布 `download.failed`，避免清空下载内容或触发错误重命名。完成事件中的 `download_root`/`final_path` 是 115 上未经业务改名的真实文件或目录，`file_tree` 只含清理后重新读取的结构与下载片源证据。Feature 不创建业务目录；命名和冲突处理仍由 rename Feature 完成。
+下载完成后先筛选达到 `minimum_video_size_mib` 的视频。没有合格视频时会在删除前停止并发布 `download.failed`。有候选字幕才调用 Caption，检查最多 8 MiB 的 SRT、ASS、SSA。每批最多 32 份字幕，同时传入可能对应的全部视频，检查完整批次后才开始删除。
+
+只有通过正文质量检查、确认为简中双语且能唯一匹配合格视频的字幕才会随视频保留。其余文件沿用原清理规则，包括小视频、单语或繁中字幕、无法匹配的字幕及杂项。Caption 未安装、已停用或不支持检查方法时沿用原清理规则。检查过程中遇到读取失败、超时、缺少校验信息、结果不完整或服务中断，停止清理并报告原因，原文件留在下载目录。
+
+清理后从 115 重新读取文件树，核对路径、类型、ID、大小与 SHA1。通过后才发布 `download.completed`。保留的字幕节点携带 `bundled_video_id` 和 `language_code=chi`，内联文件树与分页快照使用相同字段。Rename 负责命名、移动和目标冲突处理。
 
 如果 Host 在交接前确认 rename 未安装或未启用，download 会把下载本身收敛为成功终态，明确通知保存目录和“已跳过自动整理”，且不会发布无人消费的 `download.completed`。
 
 纯本地验证构建（不读取 Git 元数据）：
 
 ```bash
-python tools/build_feature.py features/download /tmp/download-2.5.0.tpx \
+python tools/build_feature.py features/download /tmp/download-2.8.1.tpx \
   --repository local/telepiplex --branch main \
   --commit 0000000000000000000000000000000000000000
 ```

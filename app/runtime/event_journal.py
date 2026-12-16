@@ -86,6 +86,8 @@ class EventJournal:
                 projected_at REAL,
                 PRIMARY KEY (event_id, plugin_id)
             );
+            CREATE INDEX IF NOT EXISTS event_delivery_failures_by_plugin
+            ON event_delivery_failures(plugin_id) WHERE dead_lettered_at IS NOT NULL;
             CREATE TABLE IF NOT EXISTS event_handoff_bindings (
                 event_id TEXT PRIMARY KEY REFERENCES events(id) ON DELETE CASCADE,
                 operation_id TEXT NOT NULL,
@@ -410,6 +412,18 @@ class EventJournal:
             and int(row["source_revision"]) == binding.source_revision
             and str(row["target_plugin_id"]) == binding.target_plugin_id
         )
+
+    def delivery_counts(self, plugin_id: str) -> tuple[int, int]:
+        """Count all pending deliveries and dead letters without reading payloads."""
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT (SELECT COUNT(*) FROM event_deliveries "
+                "WHERE plugin_id = ? AND status IN ('pending', 'delivering')), "
+                "(SELECT COUNT(*) FROM event_delivery_failures "
+                "WHERE plugin_id = ? AND dead_lettered_at IS NOT NULL)",
+                (str(plugin_id), str(plugin_id)),
+            ).fetchone()
+        return int(row[0]), int(row[1])
 
     def pending(self, plugin_id: str, limit: int = 100) -> list[EventDelivery]:
         with self._lock:

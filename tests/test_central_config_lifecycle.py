@@ -69,16 +69,91 @@ class CentralLifecycleTest(unittest.IsolatedAsyncioTestCase):
             config_default={"category_folder": category_routes("/old"),
                             "access_token": "old", "prefix": "old"}))
 
-    async def install_download(self):
+    async def install_download(self, *, full_contract=False):
         from app.runtime.plugin_artifact import build_tpx
-        self._artifact("download", config_schema={"type": "object"},
-                       config_default={"access_token": "old", "refresh_token": "refresh"})
+        defaults, schema = {}, {"type": "object"}
+        if full_contract:
+            from tests.test_config_semantics_migration import contracts
+            defaults, schema = contracts()['download']
+        self._artifact("download", config_schema=schema,
+                       config_default={**defaults, "access_token": "old", "refresh_token": "refresh"})
         source = self.root / "source-download-1.0.0"
         path = source / "manifest.yaml"
         manifest = yaml.safe_load(path.read_text())
         manifest["config_write_mode"] = "host_rpc_v1"
         path.write_text(yaml.safe_dump(manifest))
         await self.manager.install(build_tpx(source, self.root / "modern-download.tpx"))
+
+    async def test_group_preserves_both_tokens_refreshed_while_editing_and_draining(self):
+        from app.runtime.config_settings import setting_rows
+        self.path.write_text('config_version: 3\n')
+        await self.install_download(full_contract=True)
+        rows = {r.field: r for r in setting_rows(self.manager, 'download_connection')}
+        identity = SimpleNamespace(plugin_id='download', active=True)
+        initial = {'access_token': 'old', 'refresh_token': 'refresh'}
+        first = {'access_token': 'first', 'refresh_token': 'first-refresh'}
+        latest = {'access_token': 'latest', 'refresh_token': 'latest-refresh'}
+        self.manager._write_live_config(identity, first, initial)
+        original_drain = self.supervisor.drain
+
+        async def refresh(process, timeout):
+            self.manager._write_live_config(identity, latest, first)
+            return await original_drain(process, timeout)
+
+        self.supervisor.drain = refresh
+        values = {'app_id': '12345', 'base_url': 'https://download.example.org'}
+        count = len(self.supervisor.instances)
+        result = await self.manager.save_settings([(rows[key], value, False) for key, value in values.items()])
+        self.assertEqual(result.details['affected_plugins'], ['download'])
+        self.assertEqual(len(self.supervisor.instances), count + 1)
+        self.assertEqual(self.central.read()['features']['download'], {**latest, **values})
+        for key, value in {**latest, **values}.items():
+            self.assertEqual(self.supervisor.process('download').launch_config[key], value)
+
+    async def test_group_switches_each_consumer_once_and_unchanged_values_skip_transaction(self):
+        from unittest.mock import patch
+        from app.runtime.config_settings import setting_rows
+        from tests.test_config_semantics_migration import contracts
+        self.path.write_text('config_version: 3\n')
+        packages = contracts()
+        for name in ('caption', 'rename'):
+            defaults, schema = packages[name]
+            await self.manager.install(self._artifact(name, commands=(name,), provides=((name+'.test', True),),
+                                                      config_schema=schema, config_default=defaults))
+
+        def edits():
+            values = {'automatic': False, 'source_profile': 'all'}
+            return [(r, values[r.field], False) for r in setting_rows(self.manager, 'caption_policy')
+                    if r.field in values]
+
+        count = len(self.supervisor.instances)
+        with (patch.object(self.central, 'commit', wraps=self.central.commit) as commit,
+              patch.object(self.manager, '_central_transaction', wraps=self.manager._central_transaction) as transaction):
+            result = await self.manager.save_settings(edits())
+            self.assertCountEqual(result.details['affected_plugins'], ['caption', 'rename'])
+            self.assertFalse(self.supervisor.process('rename').config['caption_enabled'])
+            self.assertEqual(self.supervisor.process('caption').config['source_profile'], 'all')
+            unchanged = await self.manager.save_settings(edits())
+            self.assertFalse(unchanged.details['changed'])
+            self.assertEqual(unchanged.details['affected_plugins'], [])
+            self.assertEqual(len(self.supervisor.instances), count + 2)
+            commit.assert_called_once()
+            transaction.assert_awaited_once()
+
+    async def test_group_failed_candidate_keeps_all_previous_fields_and_route(self):
+        from app.runtime.config_settings import setting_rows
+        self.path.write_text('config_version: 3\n')
+        await self.install_download(full_contract=True)
+        rows = {r.field: r for r in setting_rows(self.manager, 'download_connection')}
+        before = self.path.read_bytes()
+        old = self.supervisor.process('download')
+        self.supervisor.fail_plugin = 'download'
+        with self.assertRaisesRegex(RuntimeError, 'child failed'):
+            await self.manager.save_settings([(rows['auth_mode'], 'scan', False), (rows['app_id'], '123', False)])
+        self.assertEqual(self.path.read_bytes(), before)
+        self.assertIs(self.supervisor.process('download'), old)
+        self.assertIs(self.router.plugin_route('download').client, old.client)
+        self.assertEqual(old.state, 'healthy')
 
     async def test_quarantined_old_search_can_upgrade_to_marked_target(self):
         from app.runtime.plugin_manager import PluginOperationError
@@ -316,6 +391,39 @@ class CentralLifecycleTest(unittest.IsolatedAsyncioTestCase):
         await self.manager.enable("echo")
         self.assertEqual(states, [True])
 
+    async def test_restore_overlaps_independent_health_waits_and_isolates_failure(self):
+        from app.runtime.capability_router import CapabilityRouter
+        import asyncio
+
+        for name in ("alpha", "beta", "gamma"):
+            await self.install_feature(name)
+        await self.supervisor.close_all()
+        self.manager.router = self.router = CapabilityRouter()
+        peak = active = 0
+        health = self.supervisor.health
+
+        async def check(process):
+            nonlocal peak, active
+            active += 1
+            peak = max(peak, active)
+            try:
+                await asyncio.sleep(0.01)
+                if process.plugin_id == "beta":
+                    raise RuntimeError("failed startup")
+                return await health(process)
+            finally:
+                active -= 1
+
+        self.supervisor.health = check
+        results = await self.manager.restore_active()
+        self.assertEqual(peak, 2)
+        self.assertEqual([r.state for r in results], ["active", "quarantined", "active"])
+        self.assertEqual(set(self.supervisor.active), {"alpha", "gamma"})
+        self.assertIsNotNone(self.router.command_route("alpha"))
+        self.assertIsNotNone(self.router.command_route("gamma"))
+        self.assertIsNone(self.router.command_route("beta"))
+        self.assertTrue(self.store.active("beta").enabled)
+
     async def test_disabled_consumer_validates_but_does_not_start(self):
         for name in ("search", "rename"):
             await self.install_feature(name)
@@ -341,6 +449,90 @@ class CentralLifecycleTest(unittest.IsolatedAsyncioTestCase):
             await self.manager.reload_all_configs()
         self.assertIs(self.supervisor.process("echo"), old)
         self.assertIs(self.router.plugin_route("echo").client, old.client)
+
+    async def test_reload_uses_effective_snapshots_and_skips_unchanged_busy_children(self):
+        await self.install_feature("echo")
+        await self.install_feature("other", "2.0.0")
+        old = dict(self.supervisor.active)
+        self.supervisor.busy_versions.add("1.0.0")
+        # Explicitly specifying an inherited default changes the YAML only.
+        self.central.commit(self.central.prepare_patch("echo", {"prefix": "old"}))
+        self.assertEqual(await self.manager.reload_all_configs(), [])
+        self.assertEqual(self.supervisor.drained, [])
+        self.central.commit(self.central.prepare_patch("other", {"prefix": "new"}))
+        self.assertEqual(await self.manager.reload_all_configs(), ["other"])
+        self.assertEqual([row[0] for row in self.supervisor.drained], ["other"])
+        self.assertIs(self.supervisor.process("echo"), old["echo"])
+        self.assertIsNot(self.supervisor.process("other"), old["other"])
+        self.assertEqual(self.supervisor.process("other").config["prefix"], "new")
+
+    async def test_reload_repairs_missing_or_unhealthy_runtime_even_with_identical_yaml(self):
+        await self.install_feature("echo")
+        old = self.supervisor.process("echo")
+        await self.supervisor.stop(old)
+        self.assertEqual(await self.manager.reload_all_configs(), ["echo"])
+        restored = self.supervisor.process("echo")
+        self.router.deactivate("echo")
+        self.assertEqual(await self.manager.reload_all_configs(), ["echo"])
+        current = self.supervisor.process("echo")
+        self.assertIsNot(current, restored)
+        self.assertIs(self.router.plugin_route("echo").client, current.client)
+        health = self.supervisor.health
+        async def check(process):
+            if process is current:
+                return SimpleNamespace(state="failed")
+            return await health(process)
+        self.supervisor.health = check
+        self.assertEqual(await self.manager.reload_all_configs(), ["echo"])
+        self.assertIsNot(self.supervisor.process("echo"), current)
+
+    async def test_reload_rechecks_unchanged_peer_before_switching(self):
+        from app.runtime.plugin_manager import PluginOperationError
+        await self.install_feature("echo")
+        await self.install_feature("other")
+        old = dict(self.supervisor.active)
+        self.central.commit(self.central.prepare_patch("other", {"prefix": "edited"}))
+        def concurrent_edit(release):
+            if release.plugin_id == "other":
+                self.central.commit(self.central.prepare_patch("echo", {"prefix": "concurrent"}))
+        self.supervisor.on_start = concurrent_edit
+        with self.assertRaises(PluginOperationError) as raised:
+            await self.manager.reload_all_configs()
+        self.assertEqual(raised.exception.code, "config_conflict")
+        self.assertEqual([row[0] for row in self.supervisor.drained], ["other"])
+        for name, process in old.items():
+            self.assertIs(self.supervisor.process(name), process)
+            self.assertIs(self.router.plugin_route(name).client, process.client)
+            self.assertEqual(process.state, "healthy")
+
+    async def test_reload_preserves_live_token_refresh_on_skipped_peer(self):
+        await self.install_download()
+        await self.install_feature("other")
+        download = self.supervisor.process("download")
+        self.central.commit(self.central.prepare_patch("other", {"prefix": "new"}))
+        def refresh(release):
+            if release.plugin_id == "other":
+                self.manager._write_live_config(
+                    SimpleNamespace(plugin_id="download", active=True),
+                    {"access_token": "fresh"}, {"access_token": "old"},
+                )
+        self.supervisor.on_start = refresh
+        self.assertEqual(await self.manager.reload_all_configs(), ["other"])
+        self.assertIs(self.supervisor.process("download"), download)
+        self.assertEqual(download.config["access_token"], "fresh")
+
+    async def test_live_write_cannot_mask_unapplied_manual_edits(self):
+        await self.install_download()
+        self.central.commit(self.central.prepare_patch("download", {"prefix": "edited"}))
+        self.manager._write_live_config(
+            SimpleNamespace(plugin_id="download", active=True),
+            {"access_token": "fresh"}, {"access_token": "old"},
+        )
+        self.assertEqual(await self.manager.reload_all_configs(), ["download"])
+        applied = self.supervisor.process("download").config
+        self.assertEqual(applied["prefix"], "edited")
+        self.assertEqual(applied["access_token"], "fresh")
+        self.assertEqual(await self.manager.reload_all_configs(), [])
 
     async def test_raw_patch_retains_token_refreshed_during_candidate_start(self):
         await self.install_feature("echo")

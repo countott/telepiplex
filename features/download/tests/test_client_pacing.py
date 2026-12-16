@@ -682,6 +682,50 @@ def test_429_observation_reports_only_bounded_cooldown_details():
     assert "Authorization" not in repr(throttled)
 
 
+@pytest.mark.parametrize("match_page", [1, 3])
+def test_regular_poll_stops_on_first_match_and_reattachment_prefers_exact_url(match_page):
+    client = Open115Client({})
+    link = "magnet:?xt=urn:btih:" + "a" * 40
+    pages = []
+
+    def request(method, endpoint, *, params):
+        page = params["page"]
+        pages.append(page)
+        task = {"url": link + "&dn=alternate", "name": "first", "status": 2}
+        if page == 4:
+            task.update(url=link, name="exact")
+        return {"state": True, "data": {"page_count": 4, "tasks": [task] if page in (match_page, 4) else []}}
+
+    client._request = request
+    assert client.wait_for_download(link, timeout=1)["resource_name"] == "first"
+    assert pages == list(range(1, match_page + 1))
+    pages.clear()
+    assert client.find_offline_task(link)["name"] == "exact"
+    assert pages == [1, 2, 3, 4]
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_offline_poll_does_not_request_another_page_after_deadline_or_cancel(cancel):
+    client = Open115Client({})
+    cancelled = threading.Event()
+    clock = FakeClock()
+    pages = []
+
+    def request(method, endpoint, *, params):
+        pages.append(params["page"])
+        if cancel:
+            cancelled.set()
+        else:
+            clock.value += 2
+        return {"state": True, "data": {"page_count": 10, "tasks": []}}
+
+    client._request = request
+    with patch("telepiplex_download.client.time.monotonic", side_effect=clock.monotonic):
+        with pytest.raises(Open115Error, match="cancelled" if cancel else "timed out"):
+            client.wait_for_download("magnet:?xt=urn:btih:" + "a" * 40, timeout=1, cancel_event=cancelled)
+    assert pages == [1]
+
+
 def test_download_poll_observation_emits_only_when_backoff_delay_changes():
     """Fails if unchanged polling state emits noise or an increased delay is invisible."""
     clock = FakeClock()
@@ -697,7 +741,7 @@ def test_download_poll_observation_emits_only_when_backoff_delay_changes():
         [{"info_hash": "A" * 40, "name": "private.mkv", "status": 1, "percentDone": 25}],
         [{"info_hash": "A" * 40, "name": "private.mkv", "status": 2, "percentDone": 100}],
     ])
-    client.get_offline_tasks = lambda: next(snapshots)
+    client._iter_offline_tasks = lambda **_: next(snapshots)
 
     with patch(
         "telepiplex_download.client.time.monotonic",
@@ -748,7 +792,7 @@ def test_observer_failure_never_changes_request_or_poll_outcome():
         pacer=RecordingPacer(),
         on_observation=broken_observer,
     )
-    poll_client.get_offline_tasks = lambda: [{
+    poll_client._iter_offline_tasks = lambda **_: [{
         "info_hash": "A" * 40,
         "name": "private.mkv",
         "status": 2,

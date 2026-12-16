@@ -104,7 +104,7 @@ DEFAULT_PLUGIN_CATALOG_URL = PLUGIN_DEFAULTS["catalog"]
 
 
 def get_version(md_format=False):
-    version = "v3.12.0-host"
+    version = "v3.14.0-host"
     if md_format:
         return escape_markdown(version, version=2)
     return version
@@ -511,7 +511,9 @@ async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "",
         "Feature 重载结果：",
     ]
-    lines.extend(feature_lines or ["- 无已启用 Feature"])
+    lines.extend(feature_lines or [
+        "- 配置未变化，无需重载 Feature" if enabled_ids else "- 无已启用 Feature"
+    ])
     if restart_fields:
         lines.extend([
             "",

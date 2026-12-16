@@ -113,6 +113,19 @@ class ActiveQueryCostTest(unittest.TestCase):
         self.assertIsNone(self.coordinator.active(999, 999))
         self.assertLessEqual(after_steps, before_steps + 256)
 
+    def test_restarting_with_retired_messages_needs_no_per_message_existence_query(self):
+        self.insert_operations(self.terminal_history(100))
+        db = self.coordinator._connection
+        db.execute("UPDATE operations SET message_id=rowid")
+        self.coordinator._restore_message_ownership()
+        self.coordinator._restore_retired_message_cleanups()
+        queries = []
+        db.set_trace_callback(queries.append)
+        self.coordinator._restore_retired_message_cleanups()
+        db.set_trace_callback(None)
+        self.assertLess(len(queries), 5)
+        self.assertEqual(db.execute("SELECT COUNT(*) FROM operation_message_cleanups").fetchone()[0], 100)
+
     def test_active_records_cost_and_order_are_independent_of_terminal_history(self):
         from app.runtime.interaction_coordinator import ACTIVE_STATES
 

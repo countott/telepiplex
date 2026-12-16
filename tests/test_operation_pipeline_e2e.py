@@ -880,7 +880,6 @@ class OperationPipelineEndToEndTest(unittest.IsolatedAsyncioTestCase):
 
         class DownloadCoreHost:
             def __init__(self):
-                self.lost_handoff_response = False
                 self.handoff_revisions = []
                 self.publish_count = 0
 
@@ -888,8 +887,8 @@ class OperationPipelineEndToEndTest(unittest.IsolatedAsyncioTestCase):
                 response = await sink("download", report)
                 if report.get("state") == "handed_off":
                     self.handoff_revisions.append(report["revision"])
-                    if not self.lost_handoff_response:
-                        self.lost_handoff_response = True
+                    # Lose every reply through the live retry budget.
+                    if len(self.handoff_revisions) <= 3:
                         raise RuntimeError(
                             "Core committed Download handoff before response loss"
                         )
@@ -1005,10 +1004,7 @@ class OperationPipelineEndToEndTest(unittest.IsolatedAsyncioTestCase):
 
         core = self.coordinator.get(operation_id)
         self.assertEqual((core.plugin_id, core.state), ("rename", "running"))
-        self.assertEqual(host.handoff_revisions, [
-            committed_revision,
-            committed_revision,
-        ])
+        self.assertEqual(host.handoff_revisions, [committed_revision] * 4)
         self.assertEqual(host.publish_count, 1)
         self.assertEqual(host.assert_event_type, "download.completed")
         self.assertNotIn("download_handoff_report", host.published_payload)

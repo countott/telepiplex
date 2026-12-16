@@ -47,7 +47,6 @@ class RawSearch:
             return {"actions": [{
                 "kind": "send_message", "text": "请先完成或退出当前搜索。",
             }]}
-        feature.config_wizard.clear(request)
         return self.start(
             command_query(request), request,
             reuse_owner=owner in self.awaiting_queries,

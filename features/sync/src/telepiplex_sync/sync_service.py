@@ -1721,9 +1721,14 @@ class LibrarySyncService:
         return self.plex.list_libraries()
 
     def scan_libraries(self, library_ids=None, *, should_cancel=None):
+        return self.scan_validated_libraries(
+            self.plex.list_libraries(), library_ids, should_cancel=should_cancel
+        )
+
+    def scan_validated_libraries(self, libraries, library_ids, *, should_cancel=None):
         libraries = [
             dict(library)
-            for library in self.plex.list_libraries()
+            for library in libraries
             if str((library or {}).get("id") or "").strip()
         ]
         for library in libraries:

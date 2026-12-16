@@ -6,6 +6,7 @@ from telepiplex_plugin_sdk.log_sanitizer import sanitize_log_text
 
 from .client import Open115Error
 from .cleanup import DownloadCleanupError
+from .bundled import SubtitleInspectionError
 from .transport_capacity import TreeCapacityError
 from telepiplex_plugin_sdk.storage_snapshot import SnapshotError
 
@@ -82,6 +83,14 @@ def classify_download_failure(exc: Exception, *, stage: str) -> DownloadFailure:
         )
 
     normalized = f"{provider_operation} {detail}".lower()
+    if isinstance(exc, SubtitleInspectionError):
+        return DownloadFailure(
+            code="subtitle_inspection_failed",
+            summary="下载已完成，字幕检查未通过，尚未清理或整理文件。",
+            detail=detail,
+            remedy="请核对下载目录和字幕读取权限，文件仍在原处，无需重新下载。",
+            stage=safe_stage,
+        )
     if isinstance(exc, DownloadCleanupError):
         return DownloadFailure(
             code="download_cleanup_failed",

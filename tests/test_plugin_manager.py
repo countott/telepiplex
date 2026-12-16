@@ -1327,6 +1327,57 @@ class PluginManagerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(updates), 1)
         self.assertEqual(resolver.calls, [({"echo": "1.0.0"}, "1.11")])
 
+    async def test_overview_shares_one_validated_catalog_and_keeps_install_cache_offline(self):
+        import io
+        from unittest.mock import AsyncMock, patch
+        from app.handlers.plugin_handler import _show_feature_overview
+        from app.runtime.plugin_catalog import PluginCatalog
+
+        await self.manager.install(self._artifact(plugin_id="echo", version="1.0.0"))
+        release = {
+            "url": "https://example.test/feature.tpx",
+            "sha256": "a" * 64, "host_api": ">=1.0,<2.0",
+            "source": {"branch": "main", "commit": "b" * 40},
+        }
+        payload = yaml.safe_dump({"plugins": {
+            name: {"versions": {"1.2.0": release}} for name in ("echo", "other")
+        }}).encode()
+        opener = Mock(return_value=io.BytesIO(payload))
+        resolver = PluginCatalog("https://example.test/catalog.yaml", self.root / "cache",
+                                 opener=opener, retry_delays=())
+        self.manager._artifact_resolver = resolver
+        message = SimpleNamespace(reply_text=AsyncMock())
+        with (patch.object(PluginCatalog, "_parse_catalog", wraps=resolver._parse_catalog) as parse,
+              patch.object(self.store, "list_installed", wraps=self.store.list_installed) as inventory,
+              patch.object(self.journal, "delivery_counts", side_effect=AssertionError("overview is not doctor"))):
+            await _show_feature_overview(message, self.manager)
+            self.assertEqual(inventory.call_count, 1)
+            self.assertEqual(opener.call_count, 1)
+            self.assertEqual(parse.call_count, 1)
+        text = message.reply_text.await_args.args[0]
+        self.assertIn("echo 1.0.0 → 1.2.0", text)
+        self.assertIn("other 1.2.0", text)
+        opener.side_effect = OSError("offline")
+        await _show_feature_overview(message, self.manager)
+        self.assertEqual(opener.call_count, 2)
+        text = message.reply_text.await_args.args[0]
+        self.assertNotIn("echo 1.0.0 → 1.2.0", text)
+        self.assertIn("other 1.2.0", text)
+        self.assertIn("catalog_download_failed", text)
+
+    async def test_doctor_counts_all_deliveries_without_loading_payloads(self):
+        await self.manager.install(self._artifact(plugin_id="echo"))
+        self.journal.set_subscriptions("echo", ["test.event"])
+        ids = [self.journal.publish("test.event", {"n": i}, str(i)) for i in range(104)]
+        self.journal.ack(ids[0], "echo")
+        self.journal.record_failure(ids[1], "echo", "error", 1)
+        self.journal.record_failure(ids[2], "echo", "retry", 2)
+        self.journal.pending = Mock(side_effect=AssertionError("loaded event body"))
+        self.journal.dead_letters = Mock(side_effect=AssertionError("loaded every failure"))
+        status, = self.manager.doctor()
+        self.assertEqual(status["pending_events"], 102)
+        self.assertEqual(status["dead_letter_events"], 1)
+
     async def test_available_updates_is_empty_for_basic_resolver(self):
         self.manager._artifact_resolver = SimpleNamespace(resolve=None)
 

@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import math
 import sqlite3
 import time
 import uuid
@@ -35,14 +34,30 @@ class NextActions:
                         "message_id INTEGER, expires REAL NOT NULL, last_tick INTEGER DEFAULT 60, "
                         "delete_pending INTEGER NOT NULL DEFAULT 0, next_delete REAL NOT NULL DEFAULT 0, "
                         "choice TEXT NOT NULL DEFAULT '', next_operation_id TEXT NOT NULL DEFAULT '')")
+        if "delete_attempts" not in {row[1] for row in self.db.execute("PRAGMA table_info(next_action_cards)")}:
+            self.db.execute("ALTER TABLE next_action_cards ADD COLUMN delete_attempts INTEGER NOT NULL DEFAULT 0")
+        self.db.execute("CREATE INDEX IF NOT EXISTS next_action_pending ON next_action_cards(token) "
+                        "WHERE state='open' OR delete_pending=1")
+        self.db.execute("CREATE INDEX IF NOT EXISTS next_action_expiry ON next_action_cards(expires) "
+                        "WHERE delete_pending=0")
         self._task = None
+        self._wake = asyncio.Event()
+        self.coordinator.on_rename_sealed = self.wake
         self._locks = WeakValueDictionary()
+
+    def wake(self):
+        if self._task is None or self._task.done():
+            self._wake.set()
+        else:
+            self._task.get_loop().call_soon_threadsafe(self._wake.set)
 
     def start(self):
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self.run(), name="telepiplex-next-actions")
 
     async def close(self):
+        if self.coordinator.on_rename_sealed == self.wake:
+            self.coordinator.on_rename_sealed = None
         if self._task is not None:
             self._task.cancel()
             try:
@@ -70,8 +85,8 @@ class NextActions:
         except Exception:
             return False
 
-    def markup(self, card, remaining):
-        labels = {"continue": "继续找这部剧", "scan": "扫描 Plex", "exit": f"退出（{remaining}s）"}
+    def markup(self, card):
+        labels = {"continue": "继续找这部剧", "scan": "扫描 Plex", "exit": "退出"}
         return InlineKeyboardMarkup([
             [InlineKeyboardButton(labels[action], callback_data=f"{CALLBACK_PREFIX}{card['token']}:{action}")]
             for action in json.loads(card["actions"])
@@ -101,7 +116,7 @@ class NextActions:
         )
         actions = (["continue"] if can_continue else []) + (["scan"] if can_scan else []) + ["exit"]
         self.db.execute("UPDATE next_action_cards SET actions=? WHERE token=?", (json.dumps(actions), token))
-        if self.coordinator.active(record.chat_id, record.user_id) is not None:
+        if len(actions) == 1 or self.coordinator.active(record.chat_id, record.user_id) is not None:
             self.db.execute("UPDATE next_action_cards SET state='closed' WHERE token=?", (token,))
             return
         card = self.get(token)
@@ -110,8 +125,8 @@ class NextActions:
             self.db.execute("UPDATE next_action_cards SET state='sending' WHERE token=?", (token,))
             sent = await asyncio.wait_for(self.application.bot.send_message(
                 chat_id=record.chat_id,
-                text="请选择下一步。60 秒内未选择将自动退出并删除此消息。",
-                reply_markup=self.markup(card, CHOICE_SECONDS),
+                text=f"请选择下一步。{CHOICE_SECONDS} 秒内未选择将自动退出并删除此消息。",
+                reply_markup=self.markup(card),
             ), 10)
             message_id = int(sent.message_id)
             self.db.execute("UPDATE next_action_cards SET state='open',message_id=?,expires=? WHERE token=?",
@@ -139,8 +154,9 @@ class NextActions:
             raise
         except Exception as exc:
             if not (isinstance(exc, BadRequest) and "message to delete not found" in str(exc).casefold()):
-                self.db.execute("UPDATE next_action_cards SET next_delete=? WHERE token=?",
-                                (self.clock() + 5, card["token"]))
+                delay = min(300, 5 * 2 ** min(6, card["delete_attempts"]))
+                self.db.execute("UPDATE next_action_cards SET next_delete=?,delete_attempts=delete_attempts+1 WHERE token=?",
+                                (self.clock() + delay, card["token"]))
                 return
         self.db.execute("UPDATE next_action_cards SET delete_pending=0 WHERE token=?", (card["token"],))
 
@@ -237,30 +253,33 @@ class NextActions:
             async with self._lock(token):
                 card = self.get(token)
                 now = self.clock()
-                if card["state"] == "open":
-                    remaining = max(0, math.ceil(card["expires"] - now))
-                    if remaining == 0 or self.coordinator.active(card["chat_id"], card["user_id"]) is not None:
-                        self._close_card(token)
-                        card = self.get(token)
-                    elif card["last_tick"] - remaining >= 5:
-                        self.db.execute("UPDATE next_action_cards SET last_tick=? WHERE token=?", (remaining, token))
-                        try:
-                            await asyncio.wait_for(self.application.bot.edit_message_reply_markup(
-                                chat_id=card["chat_id"], message_id=card["message_id"],
-                                reply_markup=self.markup(card, remaining),
-                            ), 3)
-                        except Exception:
-                            pass
+                if card["state"] == "open" and (
+                    now >= card["expires"] or self.coordinator.active(card["chat_id"], card["user_id"]) is not None
+                ):
+                    self._close_card(token)
+                    card = self.get(token)
                 if card["delete_pending"] and card["next_delete"] <= now:
                     await self._delete(card)
         self.db.execute("DELETE FROM next_action_cards WHERE expires<? AND delete_pending=0", (now - 7 * 86400,))
+        # The wake notification is an optimization. Recheck durable state on
+        # startup and periodically even if a notification was lost.
+        due = self.db.execute(
+            "SELECT MIN(CASE WHEN state='open' THEN 0 ELSE next_delete END) "
+            "FROM next_action_cards WHERE state='open' OR delete_pending=1"
+        ).fetchone()[0]
+        return 15 if due is None else max(1, min(15, due - self.clock()))
 
     async def run(self):
         while True:
+            self._wake.clear()
+            delay = 5
             try:
-                await self.run_once()
+                delay = await self.run_once()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 _LOGGER.warning("Telepiplex next-action worker failed: %s", type(exc).__name__)
-            await asyncio.sleep(1)
+            try:
+                await asyncio.wait_for(self._wake.wait(), timeout=delay)
+            except TimeoutError:
+                pass

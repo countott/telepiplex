@@ -52,6 +52,14 @@ class NextActionsTest(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.assert_not_awaited()
         assert self.worker.db.execute("SELECT COUNT(*) FROM next_action_cards").fetchone()[0] == 0
 
+    async def test_no_exit_only_prompt_when_neither_followup_is_available(self):
+        self.client.request.return_value = {"available": False}
+        card = await self.offer()
+        self.assertEqual(card["state"], "closed")
+        await self.worker.offer(self.record)
+        self.bot.send_message.assert_not_awaited()
+        self.assertEqual(self.client.request.await_count, 2)
+
     def update(self, card, action, *, user_id=1, message_id=200):
         return SimpleNamespace(update_id=1, effective_chat=SimpleNamespace(id=10),
             effective_user=SimpleNamespace(id=user_id), callback_query=SimpleNamespace(
@@ -65,7 +73,9 @@ class NextActionsTest(unittest.IsolatedAsyncioTestCase):
         card = await self.offer()
         assert json.loads(card["actions"]) == ["continue", "exit"]
         assert all(call.args[0] == "capability.call" for call in self.client.request.await_args_list)
-        assert "60s" in self.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[-1][0].text
+        message = self.bot.send_message.await_args.kwargs
+        assert "60 秒" in message["text"]
+        assert [row[0].text for row in message["reply_markup"].inline_keyboard] == ["继续找这部剧", "退出"]
 
     async def test_all_buttons_delete_choice_first_and_only_continue_launches_fresh_search(self):
         for action in ("continue", "scan", "exit"):
@@ -107,15 +117,22 @@ class NextActionsTest(unittest.IsolatedAsyncioTestCase):
         self.client.request.assert_not_awaited()
         self.bot.delete_message.assert_awaited_once_with(chat_id=10, message_id=200)
 
-    async def test_countdown_and_expiry_survive_restart_without_touching_completion(self):
+    async def test_static_choice_expires_once_across_restart_without_touching_completion(self):
         card = await self.offer()
-        self.now += 5
+        assert card["expires"] == self.now + 60
+        buttons = self.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard
+        assert [row[0].text for row in buttons] == ["继续找这部剧", "扫描 Plex", "退出"]
+        for second in range(1, 60):
+            self.now += 1
+            if second == 30:
+                await self.worker.close()
+                self.worker = NextActions(self.application, self.coordinator, self.router, clock=lambda: self.now)
+            await self.worker.run_once()
+        self.bot.delete_message.assert_not_awaited()
+        self.now += 1
         await self.worker.run_once()
-        assert "55s" in self.bot.edit_message_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard[-1][0].text
-        await self.worker.close()
-        self.worker = NextActions(self.application, self.coordinator, self.router, clock=lambda: self.now)
-        self.now = card["expires"]
         await self.worker.run_once()
+        self.bot.edit_message_reply_markup.assert_not_awaited()
         self.bot.delete_message.assert_awaited_once_with(chat_id=10, message_id=200)
         assert self.bot.send_message.await_count == 1
         assert self.worker.get(card["token"])["state"] == "closed"
@@ -149,6 +166,20 @@ class NextActionsTest(unittest.IsolatedAsyncioTestCase):
         await self.worker.offer(self.record)
         assert self.bot.send_message.await_count == 1
 
+    async def test_idle_worker_wakes_and_pending_deletes_back_off(self):
+        self.assertGreater(await self.worker.run_once(), 5)
+        card = await self.offer()
+        self.assertEqual(await self.worker.run_once(), 1)
+        self.bot.delete_message.side_effect = RuntimeError("offline")
+        await self.worker.callback(self.update(card, "exit"))
+        self.assertEqual(await self.worker.run_once(), 5)
+        self.now += 5
+        self.assertEqual(await self.worker.run_once(), 10)
+        self.now += 5
+        await self.worker.run_once()
+        self.assertEqual(self.bot.delete_message.await_count, 2)
+        self.assertEqual(self.bot.send_message.await_count, 1)
+
     async def test_only_sealed_completed_rename_produces_one_prompt(self):
         report = {"operation_id": "real", "chat_id": 10, "user_id": 1,
                   "state": "completed", "stage": "completed", "control": "", "revision": 1,
@@ -164,6 +195,7 @@ class NextActionsTest(unittest.IsolatedAsyncioTestCase):
         self.coordinator.seal_segment("rename", "real", "rename")
         self.coordinator.ack_message_cleanup("real", 99)
         self.coordinator.complete_segment_seal(segment.segment_id, owner_plugin_id="rename", generation=segment.generation)
+        self.assertTrue(self.worker._wake.is_set())
         await self.worker.run_once()
         await self.worker.run_once()
         self.bot.send_message.assert_awaited_once()

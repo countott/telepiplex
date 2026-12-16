@@ -668,6 +668,37 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.feature.host.reports[-1]["state"], "completed")
         self.assertIn("电影", self.feature.host.reports[-1]["status_text"])
 
+    async def test_scan_reuses_click_validation_only_for_the_immediate_task(self):
+        from unittest.mock import Mock
+
+        plex = Mock()
+        plex.list_libraries.return_value = [{"id": "12", "title": "电影"}]
+        self.feature.service = LibrarySyncService(self.jobs, plex)
+        owner = {"chat_id": 10, "user_id": 1}
+        await self.feature.command({**owner, "command": "scan"})
+        result = await self.feature.callback({**owner, "payload": "scan:12"})
+        await self.runtime.tasks.pop("plex-scan-" + result["operation"]["operation_id"])
+        self.assertEqual(plex.list_libraries.call_count, 2)
+        plex.scan_library.assert_called_once_with("12")
+        plex.list_libraries.return_value = []
+        self.feature.service.scan_libraries(["12"])
+        self.assertEqual(plex.list_libraries.call_count, 3)
+        plex.scan_library.assert_called_once_with("12")
+
+    async def test_delayed_scan_all_revalidates_without_adding_unconfirmed_libraries(self):
+        from unittest.mock import Mock, patch
+
+        plex = Mock()
+        plex.list_libraries.return_value = [{"id": "12", "title": "电影"}]
+        self.feature.service = LibrarySyncService(self.jobs, plex)
+        with patch("telepiplex_sync.feature.time") as clock:
+            clock.monotonic.side_effect = [1.0, 3.0]
+            accepted = await self.feature.callback({"payload": "scan:all", "chat_id": 10, "user_id": 1})
+            plex.list_libraries.return_value = [{"id": "13", "title": "新库"}]
+            await self.runtime.tasks.pop("plex-scan-" + accepted["operation"]["operation_id"])
+        self.assertEqual(plex.list_libraries.call_count, 2)
+        plex.scan_library.assert_not_called()
+
     async def test_scan_rejects_library_removed_from_fresh_list(self):
         await self.feature.command({
             "command": "scan",
@@ -1751,7 +1782,7 @@ class FeatureSourceContractTest(unittest.TestCase):
         }
 
         self.assertEqual(commands["scan"], "扫描 Plex 媒体库")
-        self.assertEqual(manifest["version"], "2.2.0")
+        self.assertEqual(manifest["version"], "2.2.1")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertEqual(manifest["state_schema_version"], 2)
 
@@ -1761,13 +1792,13 @@ class FeatureSourceContractTest(unittest.TestCase):
         )
         source = (ROOT / "README.md").read_text(encoding="utf-8")
 
-        self.assertEqual(package["project"]["version"], "2.2.0")
+        self.assertEqual(package["project"]["version"], "2.2.1")
         self.assertEqual(
             package["project"]["dependencies"][0],
-            "telepiplex-plugin-sdk==2.5.0",
+            "telepiplex-plugin-sdk==2.5.1",
         )
-        self.assertIn("/tmp/sync-2.2.0.tpx", source)
-        self.assertNotIn("dist/sync-2.2.0.tpx", source)
+        self.assertIn("/tmp/sync-2.2.1.tpx", source)
+        self.assertNotIn("dist/sync-2.2.1.tpx", source)
         self.assertIn("独立手动", source)
         self.assertNotIn("media.organized", source)
         self.assertIn("`/scan`", source)

@@ -42,6 +42,14 @@ class PluginOperationResult:
     details: dict = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class CatalogSnapshot:
+    installed: dict[str, str]
+    data: dict | None
+    refresh_error: CatalogError | None
+    plugin_ids: tuple[str, ...]
+
+
 class PluginManager:
     def __init__(
         self,
@@ -221,12 +229,20 @@ class PluginManager:
         self.store.validate_config(release, candidate)
         document = central.commit(change)
         latest = self.store.project_config(release, document=document)
-        self._active_configs["download"] = deepcopy(latest)
         process = self.supervisor.process("download")
+        # Only the patch is known to be live. An unrelated operator edit on
+        # disk must still be picked up by the next coordinated reload.
+        active = deepcopy(process.config) if process and process.config is not None else deepcopy(latest)
+        for key in patch:
+            if key in latest:
+                active[key] = deepcopy(latest[key])
+            else:
+                active.pop(key, None)
+        self._active_configs["download"] = active
         if process is not None:
             # Automatic process restart rewrites its isolated snapshot from this
             # value; never revive credentials from the original startup snapshot.
-            process.config = deepcopy(latest)
+            process.config = deepcopy(active)
         return latest
 
     async def configure_patch(self, plugin_id, patch, *, should_cancel=None, source_process=None):
@@ -296,12 +312,24 @@ class PluginManager:
                                          {"affected_plugins": switched})
 
     async def save_setting(self, draft, value=None, *, reset=False):
-        from app.runtime.config_settings import prepare_setting
+        from app.runtime.config_settings import RECOVERY
+        save = self.save_repairs if draft.target in RECOVERY else self.save_settings
+        return await save([(draft, value, reset)])
+
+    async def save_search_parameters(self, entries):
+        return await self.save_settings(entries, search_parameters=True)
+
+    async def save_settings(self, entries, *, search_parameters=False):
+        from app.runtime.config_settings import prepare_settings
+        entries = tuple(entries)
         async with self._lifecycle_lock:
-            change = prepare_setting(self,draft,value,reset)
-            switched = await self._central_transaction(change)
-        return PluginOperationResult("configured", "host", "", "Configuration saved",
-                                     {"affected_plugins": switched, "restart_host": draft.target == "runtime"})
+            change = prepare_settings(self, entries, search_parameters=search_parameters)
+            changed = bool(change.changed_paths)
+            switched = await self._central_transaction(change) if changed else []
+        return PluginOperationResult("configured", "search" if search_parameters else "host", "",
+                                     "Configuration saved" if changed else "Configuration unchanged",
+                                     {"affected_plugins": switched, "changed": changed,
+                                      "restart_host": changed and entries[0][0].target == "runtime"})
 
     async def save_repairs(self, entries):
         from app.runtime.config_settings import prepare_repair
@@ -349,6 +377,17 @@ class PluginManager:
                 peers.add(item.plugin_id)
         return peers
 
+    def _has_live_route(self, release, process):
+        if (process is None or process.state != "healthy" or process.client is None
+                or process.shadow or getattr(process, "desired_stop", False)
+                or process.release.manifest != release.manifest
+                or self.supervisor.process(release.plugin_id) is not process):
+            return False
+        route = self.router.plugin_route(release.plugin_id)
+        return (route is not None and route.manifest == release.manifest
+                and (route.client is process.client
+                     or isinstance(route.client, RoutedPluginClient) and route.client.process is process))
+
     async def _central_transaction(self, change, *, should_cancel=None, only=None):
         central = self.store.central_config
         document = change.after if change is not None else central.read()
@@ -371,6 +410,7 @@ class PluginManager:
             if should_cancel is not None and should_cancel():
                 raise PluginOperationError("config_cancelled", "Feature configuration change was cancelled")
         old = {key: self.supervisor.process(key) for key in releases}
+        reused = set()
         candidates = {}
         drained = []
         switched = []
@@ -380,6 +420,11 @@ class PluginManager:
             check_cancel()
             for key, release in releases.items():
                 if not release.enabled:
+                    continue
+                if (self._has_live_route(release, old[key])
+                        and old[key].config == configs[key]
+                        and (await self.supervisor.health(old[key])).state == "healthy"):
+                    reused.add(key)
                     continue
                 if old[key] is not None:
                     drained.append(key)
@@ -393,7 +438,7 @@ class PluginManager:
                 configs[key] = self.store.validate_config(release,
                     self.store.project_config(release, document=document))
             for key, release in releases.items():
-                if not release.enabled:
+                if not release.enabled or key in reused:
                     continue
                 check_cancel()
                 candidates[key] = await self._start_candidate(release, configs[key])
@@ -409,6 +454,12 @@ class PluginManager:
             for key, release in releases.items():
                 if key in candidates:
                     self._check_launch_config(release, configs[key], document=document)
+                elif key in reused:
+                    # A live token write may have advanced the active snapshot
+                    # during startup. Reject any other drift before switching.
+                    if not self._has_live_route(release, old[key]):
+                        raise PluginOperationError("config_conflict", "Feature runtime changed during reload")
+                    self._check_launch_config(release, old[key].config, document=document)
                 else:
                     self.store.validate_config(release, self.store.project_config(release, document=document))
             if change is not None:
@@ -575,47 +626,57 @@ class PluginManager:
 
     async def enable(self, plugin_id: str) -> PluginOperationResult:
         async with self._lifecycle_lock:
-            release = self.store.active(plugin_id)
-            if release is None:
-                raise PluginOperationError("not_installed", "Feature is not installed")
-            if release.enabled and self.supervisor.process(plugin_id) is not None:
-                return self._result("active", release, "Feature is already active")
-            process = None
-            try:
-                launch_config = self.store.read_config(release) if self.central_config_enabled else None
-                process = await self._start_candidate(release, launch_config)
-                if self.central_config_enabled:
-                    await self._verify_stable(process)
-                prepared = self.router.prepare_activation(
-                    plugin_id,
-                    release.manifest,
-                    self._route_client(process),
-                )
-                if self.central_config_enabled:
-                    self._check_launch_config(release, launch_config)
-                enabled = self.store.set_active(
-                    release,
-                    previous_version=release.previous_version,
-                    enabled=True,
-                )
-                self.router.commit(prepared)
-                self.supervisor.promote(process)
-                if not self.central_config_enabled:
-                    await self._verify_stable(process)
-                self.journal.set_subscriptions(plugin_id, release.manifest.subscribes)
-                self.assert_active_consistency(enabled)
-                await asyncio.to_thread(
-                    self.store.write_config_example,
-                    enabled,
-                )
-                self._remember_active_config(enabled)
-                return self._result("active", enabled, "Feature enabled")
-            except Exception as exc:
-                self.router.deactivate(plugin_id)
-                self.store.set_enabled(plugin_id, False)
-                if process is not None:
-                    await self._safe_stop(process)
-                raise self._operation_error(exc, "enable_failed") from None
+            return await self._enable_locked(plugin_id)
+
+    async def _enable_locked(self, plugin_id):
+        release = self.store.active(plugin_id)
+        if release is None:
+            raise PluginOperationError("not_installed", "Feature is not installed")
+        if release.enabled and self.supervisor.process(plugin_id) is not None:
+            return self._result("active", release, "Feature is already active")
+        process = None
+        try:
+            launch_config = self.store.read_config(release) if self.central_config_enabled else None
+            process = await self._start_candidate(release, launch_config)
+            if self.central_config_enabled:
+                await self._verify_stable(process)
+            prepared = self.router.prepare_activation(
+                plugin_id,
+                release.manifest,
+                self._route_client(process),
+            )
+            if self.central_config_enabled:
+                self._check_launch_config(release, launch_config)
+            enabled = self.store.set_active(
+                release,
+                previous_version=release.previous_version,
+                enabled=True,
+            )
+            self.router.commit(prepared)
+            self.supervisor.promote(process)
+            if not self.central_config_enabled:
+                await self._verify_stable(process)
+            self.journal.set_subscriptions(plugin_id, release.manifest.subscribes)
+            self.assert_active_consistency(enabled)
+            await asyncio.to_thread(
+                self.store.write_config_example,
+                enabled,
+            )
+            self._remember_active_config(enabled)
+            return self._result("active", enabled, "Feature enabled")
+        except asyncio.CancelledError:
+            if process is not None:
+                if self.supervisor.process(plugin_id) is process:
+                    self.router.deactivate(plugin_id)
+                    self.journal.set_subscriptions(plugin_id, [])
+                await self._safe_stop(process)
+            raise
+        except Exception as exc:
+            self.router.deactivate(plugin_id)
+            self.store.set_enabled(plugin_id, False)
+            if process is not None:
+                await self._safe_stop(process)
+            raise self._operation_error(exc, "enable_failed") from None
 
     async def remove(self, plugin_id: str) -> PluginOperationResult:
         async with self._lifecycle_lock:
@@ -653,6 +714,20 @@ class PluginManager:
             )
 
     async def restore_active(self) -> list[PluginOperationResult]:
+        async with self._lifecycle_lock:
+            return await self._restore_locked()
+
+    async def _restore_locked(self):
+        async def restore_one(release):
+            try:
+                return await self._enable_locked(release.plugin_id)
+            except PluginOperationError as exc:
+                self.store.set_enabled(release.plugin_id, True)
+                return PluginOperationResult(
+                    state="quarantined", plugin_id=release.plugin_id,
+                    version=release.version, message=str(exc), details={"code": exc.code},
+                )
+
         results = []
         pending = {
             item.plugin_id: self.store.active(item.plugin_id)
@@ -680,17 +755,16 @@ class PluginManager:
                         details={"code": "missing_capability", "missing": missing},
                     ))
                 break
-            for plugin_id in sorted(ready):
-                release = pending.pop(plugin_id)
-                try:
-                    results.append(await self.enable(plugin_id))
-                except PluginOperationError as exc:
-                    self.store.set_enabled(plugin_id, True)
-                    results.append(PluginOperationResult(
-                        state="quarantined", plugin_id=plugin_id,
-                        version=release.version, message=str(exc),
-                        details={"code": exc.code},
-                    ))
+            # Each wave sees only providers from preceding waves. In central
+            # mode every await for stabilization precedes route preparation.
+            # The prepare/commit/promotion sequence itself contains no await.
+            ready.sort()
+            width = 2 if self.central_config_enabled else 1
+            for offset in range(0, len(ready), width):
+                batch = ready[offset:offset + width]
+                async with asyncio.TaskGroup() as group:
+                    tasks = [group.create_task(restore_one(pending.pop(key))) for key in batch]
+                results.extend(task.result() for task in tasks)
         return results
 
     async def start(self) -> list[PluginOperationResult]:
@@ -698,45 +772,65 @@ class PluginManager:
             await self.broker.start()
         return await self.restore_active()
 
-    async def available_updates(self):
+    async def catalog_snapshot(self) -> CatalogSnapshot:
+        """Share one refresh and installed-version view within a discovery request."""
         resolver = self._artifact_resolver
-        discover = getattr(resolver, "available_updates", None)
-        if not callable(discover):
-            return []
+        refresh_data = getattr(resolver, "refresh_data", None)
         refresh = getattr(resolver, "refresh", None)
-        if callable(refresh):
-            await refresh()
-        installed = {
-            item.plugin_id: item.version
-            for item in self.store.list_installed()
-            if item.active
-        }
-        if not installed:
-            return []
-        return await discover(installed, self.host_api_version)
-
-    async def available_plugins(self):
-        resolver = self._artifact_resolver
-        discover = getattr(resolver, "available_plugins", None)
-        if not callable(discover):
-            return []
-        refresh = getattr(resolver, "refresh", None)
-        if callable(refresh):
-            try:
+        data = None
+        error = None
+        try:
+            if callable(refresh_data):
+                data = await refresh_data()
+            elif callable(refresh):
                 await refresh()
-            except CatalogError:
-                # Discovery may still use the last atomically validated cache.
-                pass
-        installed = {
-            item.plugin_id
-            for item in self.store.list_installed()
-            if item.active
-        }
+        except CatalogError as exc:
+            # Only installation discovery may fall back to a validated cache.
+            error = exc
+        inventory = self.store.list_installed()
+        installed = {item.plugin_id: item.version for item in inventory if item.active}
+        return CatalogSnapshot(installed, data, error, tuple(sorted({item.plugin_id for item in inventory})))
+
+    def overview_statuses(self, snapshot):
+        rows = []
+        for key in snapshot.plugin_ids:
+            version = snapshot.installed.get(key)
+            if version is None:
+                rows.append({"plugin_id": key, "state": "absent"})
+                continue
+            process = self.supervisor.process(key)
+            if process is not None:
+                state = process.state
+            else:
+                release = self.store.active(key)
+                state = self.router.plugin_status(key)["state"] if release and release.enabled else "disabled"
+            rows.append({"plugin_id": key, "version": version, "state": state})
+        return rows
+
+    async def available_updates(self, *, snapshot: CatalogSnapshot | None = None):
+        discover = getattr(self._artifact_resolver, "available_updates", None)
+        if not callable(discover):
+            return []
+        snapshot = snapshot or await self.catalog_snapshot()
+        if snapshot.refresh_error is not None:
+            raise snapshot.refresh_error
+        if not snapshot.installed:
+            return []
+        kwargs = {"catalog_data": snapshot.data} if snapshot.data is not None else {}
+        return await discover(snapshot.installed, self.host_api_version, **kwargs)
+
+    async def available_plugins(self, *, snapshot: CatalogSnapshot | None = None):
+        discover = getattr(self._artifact_resolver, "available_plugins", None)
+        if not callable(discover):
+            return []
+        snapshot = snapshot or await self.catalog_snapshot()
+        kwargs = {"catalog_data": snapshot.data} if snapshot.data is not None else {}
         available_capabilities = set(self.router.snapshot.capabilities)
         return await discover(
-            installed,
+            set(snapshot.installed),
             self.host_api_version,
             available_capabilities=available_capabilities,
+            **kwargs,
         )
 
     def status(self, plugin_id: str) -> dict:
@@ -745,6 +839,7 @@ class PluginManager:
             return {"plugin_id": plugin_id, "state": "absent"}
         process = self.supervisor.process(plugin_id)
         route_status = self.router.plugin_status(plugin_id)
+        pending, dead = self.journal.delivery_counts(plugin_id)
         return {
             "plugin_id": plugin_id,
             "version": release.version,
@@ -757,8 +852,8 @@ class PluginManager:
             "provides": [item.name for item in release.manifest.provides],
             "requires": list(release.manifest.requires),
             "missing_capabilities": route_status.get("missing_capabilities", []),
-            "pending_events": len(self.journal.pending(plugin_id)),
-            "dead_letter_events": len(self.journal.dead_letters(plugin_id)),
+            "pending_events": pending,
+            "dead_letter_events": dead,
         }
 
     def doctor(self) -> list[dict]:
@@ -1075,7 +1170,7 @@ class PluginManager:
                 raise self._operation_error(exc, "config_reload_failed") from None
 
     async def reload_config(self, plugin_id: str) -> PluginOperationResult:
-        """Validate the current YAML on disk and restart its active Feature."""
+        """Validate YAML and reconcile changed or unavailable active Features."""
         if self.central_config_enabled:
             release = self.store.active(plugin_id)
             if release is None:

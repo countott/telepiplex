@@ -8,23 +8,25 @@ import threading
 import uuid
 
 from telepiplex_plugin_sdk import FeatureError
+from telepiplex_plugin_sdk.operation_cache import OperationCache
+from telepiplex_plugin_sdk.operation_receipts import segment_sealed
 from telepiplex_plugin_sdk.media_metadata_v2 import (
     validate_media_metadata_v2,
 )
 
 from .client import Open115Error
+from .bundled import annotate_tree, inspect_for_cleanup
 from .cleanup import (
     DownloadCleanupError,
     configured_minimum_video_size_bytes,
-    configured_minimum_video_size_mib,
-    normalize_minimum_video_size_mib,
     plan_download_cleanup,
 )
 from .context import logger
 from .failure import classify_download_failure
 from .transport_capacity import check_completion_capacity
 from .snapshot_store import scan_snapshot, store_for
-from telepiplex_plugin_sdk.storage_snapshot import build_snapshot, SnapshotError, TRANSPORT
+from .subtitle_read import SubtitleReader
+from telepiplex_plugin_sdk.storage_snapshot import build_snapshot, encoded, SnapshotError, TRANSPORT
 
 
 _MAGNET = re.compile(r"^magnet:\?xt=urn:btih:(?:[A-Fa-f0-9]{40}|[A-Za-z2-7]{32})(?:&.*)?$")
@@ -51,6 +53,7 @@ _STORAGE_METHODS = {
     "get_file_tree",
     "get_tree_snapshot_page", "acknowledge_tree_snapshot",
     "upload_subtitle_chunk",
+    "read_subtitle_chunk",
     "wait_subtitle_uploads",
 }
 
@@ -123,17 +126,21 @@ class DownloadFeature:
         self.sessions = {}
         self.session_expiry_handles = {}
         self.active_job_ids = set()
-        self.operations = {}
+        self.operations = OperationCache()
         self.jobs = jobs
         self.config_store = config_store
         self._subtitle_upload_tasks = set()
+        self._subtitle_reader = SubtitleReader(client)
 
     def bind_runtime(self, runtime):
         self.runtime = runtime
         if self.jobs:
             for job in self.jobs.resumable():
                 self._restore_downloaded_operation(job)
-                runtime.spawn(self._publish_downloaded(job), task_id=job["job_id"])
+                task = runtime.spawn(self._publish_downloaded(job), task_id=job["job_id"])
+                operation = self.operations.get(job["result"].get("operation_id"))
+                if operation and operation.get("job_id") == job["job_id"]:
+                    operation["task"] = task
 
     async def download_capability(self, request: dict) -> dict:
         if request.get("method") != "submit":
@@ -147,6 +154,10 @@ class DownloadFeature:
         if method not in _STORAGE_METHODS:
             raise FeatureError("method_not_allowed", f"storage method is not allowed: {method}")
         payload = request.get("payload") or {}
+        if method == "read_subtitle_chunk":
+            if (request.get("context") or {}).get("caller_plugin_id") != "caption":
+                raise FeatureError("method_not_allowed", "only Caption may read bundled subtitles")
+            return {"value": await self._subtitle_reader.read(payload)}
         if method == "wait_subtitle_uploads":
             # A timed-out caption RPC may still have an OSS write in a worker.
             # Drain all accepted transfers before Rename takes a new snapshot.
@@ -278,7 +289,7 @@ class DownloadFeature:
                 result["operation"] = operation
             return result
         if command == "config":
-            return self._start_config_session(request)
+            return self._message_with_session("115 配置已移至 Host，请从 /config 打开。", "close")
         if command == "auth":
             return self._start_auth_session(request)
         raise FeatureError("not_found", f"unknown download command: {command}")
@@ -293,7 +304,7 @@ class DownloadFeature:
                 result["operation"] = operation
             return result
         if payload.startswith("config:"):
-            return await self._config_callback(request, payload, key)
+            return self._message_with_session("旧配置入口已失效，请打开 /config。", "close")
         if payload == "auth:direct":
             session = self.sessions.get(key)
             if not session or session.get("stage") != "choose_mode":
@@ -327,10 +338,10 @@ class DownloadFeature:
             return {"actions": [{"kind": "send_message", "text": "会话已失效，请重新开始。"}], "session": {"state": "close"}}
         try:
             directories = self.config.get("save_directories") or []
-            index = self._bounded_index(
-                directories, payload.split(":", 1)[1]
-            )
-            directory = directories[index]
+            raw_index = payload.removeprefix("path:")
+            if not raw_index.isascii() or not raw_index.isdigit():
+                raise ValueError("invalid download directory index")
+            directory = directories[int(raw_index)]
         except (IndexError, TypeError, ValueError):
             operation = self._close_interaction(key, "保存目录不可用。")
             result = self._message_with_session("保存目录不可用。", "close")
@@ -370,27 +381,6 @@ class DownloadFeature:
             return self._message_with_session("会话已失效，请重新开始。", "close")
 
         stage = session.get("stage")
-        if stage.startswith("directory_"):
-            return self._settings_navigation(key, "directories")
-        if stage == "minimum_video_size":
-            try:
-                value = normalize_minimum_video_size_mib(
-                    request.get("text")
-                )
-            except ValueError as exc:
-                operation = self._advance_operation(
-                    session["operation_id"],
-                    state="awaiting_input",
-                    stage="minimum_video_size",
-                    status_text="最小视频体积无效，请重新输入。",
-                    control="exit",
-                )
-                return self._interaction_message(
-                    key,
-                    f"⚠️ {exc}。请重新输入。",
-                    operation=operation,
-                )
-            return await self._save_minimum_video_size(key, value)
         if stage == "access_token":
             try:
                 access_token = _single_secret(request.get("text"))
@@ -542,227 +532,22 @@ class DownloadFeature:
 
         return self._message_with_session("会话已失效，请重新开始。", "close")
 
-    def _start_config_session(self, request: dict) -> dict:
+    def _start_auth_session(self, request: dict) -> dict:
         key = self._session_key(request)
         self._clear_auth_session(key)
         operation = self._new_operation(
             request,
-            stage="config_home",
-            status_text="选择 115 配置。",
+            stage="authorization_mode",
+            status_text="选择 115 授权方式。",
             control="exit",
         )
-        self.sessions[key] = {
-            "stage": "config_home",
-            "operation_id": operation["operation_id"],
-        }
-        self._schedule_sensitive_expiry(key)
-        return self._config_home_message(key, operation=operation)
-
-    def _config_home_message(
-        self,
-        key,
-        *,
-        kind="send_message",
-        operation=None,
-        text_prefix="",
-    ):
-        current = (
-            self.config_store.read()
-            if self.config_store else dict(self.config)
-        )
-        configured = bool(
-            current.get("access_token") and current.get("refresh_token")
-        )
-        directory_count = len(current.get("save_directories") or [])
-        minimum_video_size_mib = configured_minimum_video_size_mib(current)
-        if operation is None:
-            session = self.sessions[key]
-            operation = self._operation_view(
-                self.operations[session["operation_id"]]
-            )
-        return {
-            "actions": [{
-                "kind": kind,
-                "text": (
-                    (f"{text_prefix}\n\n" if text_prefix else "") +
-                    "115 配置\n\n"
-                    f"授权：{'已配置' if configured else '未配置'}\n"
-                    f"保存目录：{directory_count} 个\n"
-                    f"最小视频体积：{minimum_video_size_mib} MiB\n\n"
-                    "选择要修改的配置。"
-                ),
-                "data": {"keyboard": [
-                    [{
-                        "text": "授权配置",
-                        "callback_data": "download:config:auth",
-                    }],
-                    [{
-                        "text": "保存目录",
-                        "callback_data": "download:config:directories",
-                    }],
-                    [{
-                        "text": "最小视频体积",
-                        "callback_data": (
-                            "download:config:minimum_video_size"
-                        ),
-                    }],
-                    [{"text":"115 服务连接","callback_data":"download:config:connection"}],
-                    self._exit_row(),
-                ]},
-            }],
-            "session": {"state": "open"},
-            "operation": operation,
-        }
-
-    async def _config_callback(self, request, payload, key):
-        session = self.sessions.get(key)
-        if not session:
-            return self._message_with_session("配置会话已失效，请重新开始。", "close")
-        stage = session.get("stage")
-        if payload == "config:auth" and stage == "config_home":
-            return self._start_auth_session(
-                request,
-                operation_id=session["operation_id"],
-                kind="edit_message",
-            )
-        if str(stage).startswith("directory_") or (payload=="config:directories" and stage=="config_home"):
-            return self._settings_navigation(key, "directories")
-        if payload=="config:connection" and stage=="config_home":
-            return self._settings_navigation(key, "download_connection")
-        if (
-            payload == "config:minimum_video_size"
-            and stage == "config_home"
-        ):
-            session["stage"] = "minimum_video_size"
-            self._schedule_sensitive_expiry(key)
-            operation = self._advance_operation(
-                session["operation_id"],
-                state="awaiting_input",
-                stage="minimum_video_size",
-                status_text="输入最小视频体积。",
-                control="exit",
-            )
-            return self._interaction_message(
-                key,
-                (
-                    "请输入最小视频体积（MiB），范围 0–10240。\n"
-                    "低于该体积的视频会在下载完成后删除；输入 0 "
-                    "表示只过滤非视频文件。"
-                ),
-                kind="edit_message",
-                operation=operation,
-            )
-        if stage == "config_home":
-            self._schedule_sensitive_expiry(key)
-            return self._config_home_message(
-                key,
-                kind="edit_message",
-                text_prefix="⚠️ 配置操作与当前步骤不匹配。",
-            )
-        return self._interaction_message(key, "请选择当前配置面板上的操作。")
-
-    @staticmethod
-    def _bounded_index(items, value):
-        index = int(value)
-        if index < 0 or index >= len(items):
-            raise IndexError("download directory index is out of range")
-        return index
-
-    def _settings_navigation(self,key,target):
-        operation = self._close_interaction(key,"已转到公共配置。")
-        result = self._message_with_session("请使用 /config 编辑基础设置。","close")
-        result["config_navigation"] = target
-        if operation:
-            result["operation"] = operation
-        return result
-
-    async def _save_minimum_video_size(self, key, value):
-        session = self.sessions[key]
-        operation_id = session["operation_id"]
-        await self._report_operation(
-            operation_id,
-            state="running",
-            stage="config_persistence",
-            status_text="正在保存最小视频体积。",
-            control="",
-        )
-        try:
-            if self.config_store:
-                updated = await asyncio.to_thread(
-                    self.config_store.write_minimum_video_size_mib,
-                    value,
-                )
-            else:
-                updated = dict(self.config)
-                updated["minimum_video_size_mib"] = value
-        except Exception as exc:
-            logger.error(
-                "download_minimum_video_size_write_failed "
-                f"error={type(exc).__name__}"
-            )
-            session["stage"] = "minimum_video_size"
-            self._schedule_sensitive_expiry(key)
-            operation = await self._report_operation(
-                operation_id,
-                state="awaiting_input",
-                stage="minimum_video_size",
-                status_text="保存失败，请重新输入。",
-                control="exit",
-            )
-            return self._interaction_message(
-                key,
-                "⚠️ 保存失败，请重新输入或退出。",
-                operation=operation,
-            )
-        self.config.clear()
-        self.config.update(updated)
-        self._clear_auth_session(key)
-        operation = await self._report_operation(
-            operation_id,
-            state="completed",
-            stage="completed",
-            status_text="最小视频体积已更新。",
-            control="",
-        )
-        result = self._message_with_session(
-            f"最小视频体积已更新为 {value} MiB。",
-            "close",
-        )
-        result["operation"] = operation
-        return result
-
-    def _start_auth_session(
-        self,
-        request: dict,
-        *,
-        operation_id=None,
-        kind="send_message",
-    ) -> dict:
-        key = self._session_key(request)
-        if operation_id is None:
-            self._clear_auth_session(key)
-            operation = self._new_operation(
-                request,
-                stage="authorization_mode",
-                status_text="选择 115 授权方式。",
-                control="exit",
-            )
-        else:
-            self._clear_auth_session(key)
-            operation = self._advance_operation(
-                operation_id,
-                state="awaiting_input",
-                stage="authorization_mode",
-                status_text="选择 115 授权方式。",
-                control="exit",
-            )
         self.sessions[key] = {
             "stage": "choose_mode",
             "operation_id": operation["operation_id"],
         }
         return {
             "actions": [{
-                "kind": kind,
+                "kind": "send_message",
                 "text": "选择 115 授权方式：",
                 "data": {"keyboard": [[
                     {
@@ -797,12 +582,7 @@ class DownloadFeature:
             self.sessions.pop(key, None)
             operation_id = expected.get("operation_id") if expected else None
             if operation_id in self.operations:
-                stage = str(expected.get("stage") or "")
-                status_text = (
-                    "目录配置已超时。"
-                    if stage.startswith("directory_") or stage == "config_home"
-                    else "授权输入已超时。"
-                )
+                status_text = "授权输入已超时。"
                 operation = self._advance_operation(
                     operation_id,
                     state="cancelled",
@@ -891,7 +671,7 @@ class DownloadFeature:
             status_text="请使用 115 App 扫码确认。",
             control="cancel",
         )
-        self.runtime.spawn(
+        operation_state["task"] = self.runtime.spawn(
             self._complete_scan_auth(
                 authorization,
                 operation_id,
@@ -1209,7 +989,7 @@ class DownloadFeature:
         try:
             if self.jobs:
                 self.jobs.update(job_id, "running")
-            self.runtime.spawn(self._download_job(job_id, payload | {
+            operation["task"] = self.runtime.spawn(self._download_job(job_id, payload | {
                 "link": link,
                 "selected_path": selected_path,
                 "operation_id": operation_id,
@@ -1407,6 +1187,13 @@ class DownloadFeature:
                 file_tree,
                 minimum_video_size_bytes=minimum_video_size_bytes,
             )
+            bindings = await inspect_for_cleanup(
+                self.host, file_tree, cleanup_plan, payload,
+                lambda: self._raise_if_cancelled(operation),
+            )
+            self._raise_if_cancelled(operation)
+            cleanup_plan = cleanup_plan.retain_subtitles(bindings)
+            file_tree = annotate_tree(file_tree, bindings)
             event_payload = {
                 "job_id": job_id,
                 "provider": "download",
@@ -1434,9 +1221,12 @@ class DownloadFeature:
             if uses_reference:
                 # Validate every pre-cleanup node fits a bounded page before
                 # deleting even rejected files, and require durable storage.
-                snapshot_store = store_for(self.jobs)
-                reference, _ = build_snapshot(file_tree, job_id=job_id,
-                    root_path=final_path, root_id=root_identity)
+                snapshot_store = await asyncio.to_thread(store_for, self.jobs)
+                reference, pages = await asyncio.to_thread(
+                    build_snapshot, file_tree, job_id=job_id, root_path=final_path, root_id=root_identity
+                )
+                if cleanup_plan.rejected_paths:
+                    pages = None
                 event_payload.update(file_tree=[], file_tree_transport=TRANSPORT,
                                      file_tree_snapshot=reference)
             # Measure the complete pre-cleanup tree as a storage response and the
@@ -1482,7 +1272,8 @@ class DownloadFeature:
             verified_plan = plan_download_cleanup(
                 file_tree,
                 minimum_video_size_bytes=minimum_video_size_bytes,
-            )
+            ).retain_subtitles(bindings)
+            file_tree = annotate_tree(file_tree, bindings)
             if verified_plan.rejected_paths:
                 raise DownloadCleanupError(
                     "115 重新读取后仍存在不合格文件"
@@ -1492,13 +1283,21 @@ class DownloadFeature:
                 f"job_id={job_id} "
                 f"minimum_video_size_bytes={minimum_video_size_bytes} "
                 f"retained_video_count={len(verified_plan.retained_video_paths)} "
+                f"retained_subtitle_count={len(bindings)} "
                 f"deleted_file_count={len(cleanup_plan.rejected_paths)}"
             )
             self._raise_if_cancelled(operation)
             if uses_reference:
-                reference, pages = build_snapshot(file_tree, job_id=job_id,
-                    root_path=final_path, root_id=root_identity)
+                # Always perform the post-cleanup read. Only the local page
+                # construction can be reused for byte-identical evidence.
+                if pages is None or reference["digest"] != await asyncio.to_thread(
+                    lambda: hashlib.sha256(encoded(file_tree)).hexdigest()
+                ):
+                    reference, pages = await asyncio.to_thread(
+                        build_snapshot, file_tree, job_id=job_id, root_path=final_path, root_id=root_identity
+                    )
                 await asyncio.to_thread(snapshot_store.put, reference, pages)
+                del pages
                 self._raise_if_cancelled(operation)
                 event_payload.update(file_tree=[], file_tree_snapshot=reference)
             else:
@@ -1506,6 +1305,12 @@ class DownloadFeature:
             check_completion_capacity(
                 event_payload, token=getattr(self.host, "token", ""),
                 frame_limit=getattr(self.host, "max_frame_bytes", 1_048_576),
+            )
+            # Persist the exact pre-seal report before sending it. Its revision
+            # is not a handoff revision and must never trigger legacy migration.
+            event_payload["download_completion_report"] = self._advance_operation(
+                operation_id, state="running", stage="downloaded",
+                status_text="下载完成", control="cancel", details={},
             )
             if self.jobs:
                 self.jobs.update(job_id, "downloaded", result=event_payload)
@@ -1522,9 +1327,10 @@ class DownloadFeature:
             })
         except Exception as exc:
             if cancel_event.is_set():
-                await self._finish_cancelled(operation_id)
+                if operation.get("state") != "cancelled":
+                    await self._finish_cancelled(operation_id)
                 return
-            if self.jobs and (self.jobs.get(job_id) or {}).get("state") == "downloaded":
+            if operation.get("delivery_pending"):
                 return
             stopped_at = str(operation.get("stage") or "download")
             failure_detail = classify_download_failure(exc, stage=stopped_at)
@@ -1640,11 +1446,26 @@ class DownloadFeature:
         payload["operation_revision"] = int(handoff["revision"])
         return handoff
 
-    async def _confirm_download_handoff(self, report):
-        response = await self.host.report_operation(report)
+    async def _retry_delivery(self, operation, call, *args, **kwargs):
+        """Retry only the same Host operation/revision, seal or event key."""
+        for attempt in range(3):
+            self._raise_if_cancelled(operation)
+            try:
+                response = await call(*args, **kwargs)
+            except Exception as exc:
+                if not _ambiguous_milestone_error(exc) or attempt == 2:
+                    raise
+                await asyncio.sleep(0.25 * (2 ** attempt))
+                continue
+            self._raise_if_cancelled(operation)
+            return response
+
+    async def _confirm_delivery_report(self, operation, report):
+        response = await self._retry_delivery(operation, self.host.report_operation, report)
         if isinstance(response, dict):
             if (
-                response.get("accepted") is False
+                report["state"] == "handed_off"
+                and response.get("accepted") is False
                 and response.get("error_code") == "handoff_target_unavailable"
                 and response.get("target_plugin_id") == "rename"
             ):
@@ -1660,43 +1481,71 @@ class DownloadFeature:
                 response.get("accepted") is True
                 and str(response.get("operation_id") or "")
                 == str(report.get("operation_id") or "")
-                and str(response.get("state") or "") == "handed_off"
+                and str(response.get("state") or "") == report["state"]
                 and response_revision == int(report.get("revision") or 0)
             ):
                 return
         raise FeatureError(
             "handoff_response_conflict",
-            "Host did not confirm the exact Download-to-Rename handoff",
+            "Host did not confirm the exact download completion or handoff",
         )
 
     async def _publish_downloaded(self, job):
+        payload = job.get("result") or {}
+        operation = self.operations.get(payload.get("operation_id"))
+        try:
+            if (
+                operation is None or operation.get("job_id") != job["job_id"]
+                or payload.get("job_id", job["job_id"]) != job["job_id"]
+            ):
+                raise FeatureError("handoff_recovery_required", "downloaded job lacks proven operation ownership")
+            operation["delivery_pending"] = True
+            await self._deliver_downloaded(job, operation)
+            operation.pop("delivery_pending", None)
+            operation["handoff_completed"] = True
+        except Exception as exc:
+            if operation and operation.get("cancel_event") and operation["cancel_event"].is_set():
+                if operation.get("state") != "cancelled":
+                    await self._finish_cancelled(operation["operation_id"])
+                return
+            # Preserve the last durable checkpoint. A delivery error must never
+            # re-submit a magnet or rerun destructive cleanup.
+            code = exc.code if isinstance(exc, FeatureError) else type(exc).__name__
+            logger.error("下载已完成，整理交接尚未确认 job_id=%s error_code=%s", job["job_id"], code)
+            if self.jobs:
+                self.jobs.record_delivery_error(job["job_id"], code)
+            if not job.get("error") and payload.get("user_id"):
+                try:
+                    await self.host.notify_user(
+                        int(payload["user_id"]),
+                        "文件已下载，自动整理交接尚未确认。请检查任务状态和保存目录，暂勿重复下载。",
+                        idempotency_key=f"{job['job_id']}:delivery-pending",
+                    )
+                except Exception as notify_error:
+                    logger.warning("下载交接提醒发送失败 error_type=%s", type(notify_error).__name__)
+            raise
+
+    async def _deliver_downloaded(self, job, current):
         payload = dict(job.get("result") or {})
         job_id = str(job["job_id"])
         operation_id = str(payload.get("operation_id") or "")
+        self._raise_if_cancelled(current)
         if operation_id:
             handoff = payload.get("download_handoff_report")
             if not isinstance(handoff, dict):
-                if (
-                    operation_id not in self.operations
-                    and int(payload.get("operation_revision") or 0) <= 0
-                ):
+                completion = payload.pop("download_completion_report", None)
+                if not isinstance(completion, dict) or completion != self._operation_view(current):
                     raise FeatureError(
                         "handoff_recovery_required",
                         "downloaded job lacks proven operation ownership",
                     )
-                await self._report_operation(
-                    operation_id,
-                    state="running",
-                    stage="downloaded",
-                    status_text="下载完成",
-                    control="cancel",
-                    details={},
-                )
+                await self._confirm_delivery_report(current, completion)
                 await self._seal_download_stage(
                     operation_id,
                     job_id,
                     payload,
                 )
+                self._raise_if_cancelled(current)
                 handoff = self._prepare_download_handoff(
                     job_id, payload, operation_id
                 )
@@ -1721,26 +1570,12 @@ class DownloadFeature:
                     "handoff_report_conflict",
                     "persisted Download-to-Rename handoff is invalid",
                 )
-            current = self.operations.get(operation_id)
-            if current is None:
-                current = {
-                    "kind": "download",
-                    "job_id": job_id,
-                    "cancel_event": threading.Event(),
-                    "info_hash": "",
-                    "offline_delete_attempted": False,
-                    "offline_task_record": "unknown",
-                    "cancel_cleanup_done": asyncio.Event(),
-                }
-                self.operations[operation_id] = current
-            current.update(deepcopy(handoff))
-            current["cleanup_deleted_paths"] = list(payload.get("cleanup_deleted_paths") or [])
+            persist_event_key = not payload.get("completion_event_idempotency_key")
             try:
                 if payload.get("download_handoff_accepted") is not True:
-                    await self._confirm_download_handoff(handoff)
+                    await self._confirm_delivery_report(current, handoff)
                     payload["download_handoff_accepted"] = True
-                    if self.jobs:
-                        self.jobs.update(job_id, "downloaded", result=payload)
+                    persist_event_key = True
             except FeatureError as exc:
                 if exc.code != "handoff_target_unavailable":
                     raise
@@ -1761,8 +1596,6 @@ class DownloadFeature:
                         job_id, "completed", result=payload
                     )
                 return
-            if self.jobs:
-                self.jobs.update(job_id, "downloaded", result=payload)
             self._raise_if_cancelled(current)
         event_key = str(
             payload.get("completion_event_idempotency_key") or ""
@@ -1770,7 +1603,7 @@ class DownloadFeature:
         if not event_key:
             event_key = f"{job_id}:completed"
         payload["completion_event_idempotency_key"] = event_key
-        if self.jobs:
+        if self.jobs and persist_event_key:
             self.jobs.update(job_id, "downloaded", result=payload)
         event_payload = {
             key: value for key, value in payload.items()
@@ -1779,9 +1612,11 @@ class DownloadFeature:
                 "completion_event_id",
                 "download_handoff_report",
                 "download_handoff_accepted",
+                "download_completion_report",
             }
         }
-        response = await self.host.publish_event(
+        response = await self._retry_delivery(
+            current, self.host.publish_event,
             "download.completed",
             event_payload,
             idempotency_key=event_key,
@@ -1801,8 +1636,6 @@ class DownloadFeature:
                 "download completion replay resolved to another event identity",
             )
         payload["completion_event_id"] = event_id
-        if self.jobs:
-            self.jobs.update(job_id, "downloaded", result=payload)
         logger.info(
             "download_download_published "
             f"job_id={job_id} event_id={event_id} "
@@ -1817,31 +1650,16 @@ class DownloadFeature:
         job_id: str,
         payload: dict,
     ) -> None:
-        for attempt in range(3):
-            try:
-                seal_response = await self.host.seal_operation_segment(
-                    operation_id,
-                    "download",
-                    deadline=45,
-                )
-            except Exception as exc:
-                if (
-                    _ambiguous_milestone_error(exc)
-                    and attempt < 2
-                ):
-                    await asyncio.sleep(0.25 * (2 ** attempt))
-                    continue
-                raise
-            if isinstance(seal_response, dict) and (
-                seal_response.get("accepted") is True
-                or seal_response.get("duplicate") is True
-                or seal_response.get("state") == "sealed"
-            ):
-                return
-            raise FeatureError(
-                "stage_seal_failed",
-                "Host did not seal the completed download stage",
-            )
+        seal_response = await self._retry_delivery(
+            self.operations.get(operation_id) or {},
+            self.host.seal_operation_segment, operation_id, "download", deadline=45,
+        )
+        if segment_sealed(seal_response):
+            return
+        raise FeatureError(
+            "stage_seal_failed",
+            "Host did not seal the completed download stage",
+        )
 
     async def operation_control(self, request: dict) -> dict:
         operation_id = str(request.get("operation_id") or "")
@@ -1898,7 +1716,7 @@ class DownloadFeature:
         if action != "cancel":
             raise FeatureError("invalid_control", "download operation control is invalid")
 
-        provisional_handoff = operation.get("state") == "handed_off"
+        provisional_handoff = operation.get("state") == "handed_off" or operation.get("delivery_pending")
         details = dict(operation.get("details") or {})
         details.update({
             "offline_task_record": operation.get("offline_task_record", "retained"),
@@ -1933,15 +1751,6 @@ class DownloadFeature:
             cancelling = self._operation_view(operation)
         if provisional_handoff:
             terminal = await self._finish_cancelled(operation_id)
-            if self.jobs and operation.get("job_id"):
-                job = self.jobs.get(operation["job_id"])
-                if job is not None:
-                    self.jobs.update(
-                        operation["job_id"],
-                        "cancelled",
-                        result=job.get("result") or {},
-                        error="cancelled before rename accepted",
-                    )
             return {"actions": [], "operation": terminal}
         return {"actions": [], "operation": cancelling}
 
@@ -2071,11 +1880,11 @@ class DownloadFeature:
 
     async def operation_snapshot(self, request: dict) -> dict:
         requested = str(request.get("operation_id") or "")
+        candidates = (self.operations.get(requested),) if requested else self.operations.values()
         operations = [
             self._operation_view(operation)
-            for operation_id, operation in self.operations.items()
-            if operation.get("state") not in OPERATION_TERMINAL_STATES
-            and (not requested or requested == operation_id)
+            for operation in candidates
+            if operation is not None and operation.get("state") not in OPERATION_TERMINAL_STATES
         ]
         return {"operations": operations}
 
@@ -2153,15 +1962,25 @@ class DownloadFeature:
         if not operation_id or operation_id in self.operations:
             return
         handoff = payload.get("download_handoff_report")
+        completion = payload.get("download_completion_report")
+        if "download_completion_report" in payload and (
+            not isinstance(completion, dict) or handoff is not None
+            or "operation_revision" in payload or "download_handoff_accepted" in payload
+            or completion.get("state") != "running" or completion.get("stage") != "downloaded"
+            or completion.get("control") != "cancel"
+            or completion.get("segment") != {"role": "download", "presentation_kind": "text"}
+            or completion.get("next_plugin_id")
+        ):
+            return
         try:
-            revision = int(payload.get("operation_revision") or 0)
+            revision = int(completion["revision"] if completion else payload.get("operation_revision") or 0)
             user_id = int(payload.get("user_id") or 0)
             chat_id = int(payload.get("chat_id") or user_id or 0)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, KeyError):
             return
         if user_id <= 0 or chat_id == 0 or revision <= 0:
             return
-        if not isinstance(handoff, dict):
+        if not completion and handoff is None:
             handoff = {
                 "operation_id": operation_id,
                 "chat_id": chat_id,
@@ -2183,23 +2002,28 @@ class DownloadFeature:
                     "downloaded",
                     result=payload,
                 )
+        if not completion and (
+            not isinstance(handoff, dict)
+            or handoff.get("state") != "handed_off"
+            or handoff.get("stage") != "handoff_rename"
+            or handoff.get("next_plugin_id") != "rename"
+        ):
+            return
+        report = completion or handoff
         try:
-            report_revision = int(handoff.get("revision") or 0)
-            report_chat_id = int(handoff.get("chat_id") or 0)
-            report_user_id = int(handoff.get("user_id") or 0)
+            report_revision = int(report.get("revision") or 0)
+            report_chat_id = int(report.get("chat_id") or 0)
+            report_user_id = int(report.get("user_id") or 0)
         except (TypeError, ValueError):
             return
         if (
-            str(handoff.get("operation_id") or "") != operation_id
+            str(report.get("operation_id") or "") != operation_id
             or report_revision != revision
             or report_chat_id != chat_id
             or report_user_id != user_id
-            or str(handoff.get("state") or "") != "handed_off"
-            or str(handoff.get("stage") or "") != "handoff_rename"
-            or str(handoff.get("next_plugin_id") or "") != "rename"
         ):
             return
-        operation = deepcopy(handoff)
+        operation = deepcopy(report)
         operation.update({
             "kind": "download",
             "job_id": str(job.get("job_id") or ""),

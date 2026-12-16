@@ -116,11 +116,12 @@ class PluginCatalog:
         )
 
     async def refresh(self) -> Path:
-        if not self.catalog_url:
-            await asyncio.to_thread(self._catalog_data)
-            return self.catalog_path
-        await asyncio.to_thread(self._refresh_remote)
+        await self.refresh_data()
         return self.catalog_path
+
+    async def refresh_data(self) -> dict:
+        """Return the same validated document used to refresh the cache."""
+        return await asyncio.to_thread(self._refresh_remote if self.catalog_url else self._catalog_data)
 
     async def resolve(self, reference: str | Path) -> ResolvedArtifact:
         raw = str(reference).strip()
@@ -188,8 +189,10 @@ class PluginCatalog:
         self,
         installed_versions: dict[str, str],
         host_api_version: str,
+        *,
+        catalog_data: dict | None = None,
     ) -> list[CatalogUpdate]:
-        data = await asyncio.to_thread(self._catalog_data)
+        data = catalog_data if catalog_data is not None else await asyncio.to_thread(self._catalog_data)
         updates = []
         for plugin_id, current_text in sorted((installed_versions or {}).items()):
             try:
@@ -226,8 +229,9 @@ class PluginCatalog:
         host_api_version: str,
         *,
         available_capabilities: set[str] | tuple[str, ...] = (),
+        catalog_data: dict | None = None,
     ) -> list[CatalogInstallCandidate]:
-        data = await asyncio.to_thread(self._catalog_data)
+        data = catalog_data if catalog_data is not None else await asyncio.to_thread(self._catalog_data)
         installed = {str(item) for item in (installed_plugin_ids or set())}
         selected: dict[str, CatalogRelease] = {}
         plugin_ids = sorted(
@@ -303,9 +307,9 @@ class PluginCatalog:
             raise CatalogError("invalid_catalog", "Feature catalog must contain plugins")
         return data
 
-    def _refresh_remote(self) -> None:
+    def _refresh_remote(self) -> dict:
         try:
-            self._with_network_retries(self._refresh_remote_once)
+            return self._with_network_retries(self._refresh_remote_once)
         except CatalogError:
             raise
         except Exception as exc:
@@ -314,7 +318,7 @@ class PluginCatalog:
                 "Feature catalog download failed",
             ) from exc
 
-    def _refresh_remote_once(self) -> None:
+    def _refresh_remote_once(self) -> dict:
         temporary_path = None
         try:
             with self._opener(
@@ -345,7 +349,7 @@ class PluginCatalog:
                         )
                     chunks.append(chunk)
             payload = b"".join(chunks)
-            self._parse_catalog(payload)
+            data = self._parse_catalog(payload)
             self.catalog_path.parent.mkdir(parents=True, exist_ok=True)
             descriptor, temporary_name = tempfile.mkstemp(
                 prefix=".catalog-",
@@ -358,6 +362,7 @@ class PluginCatalog:
                 output.flush()
                 os.fsync(output.fileno())
             os.replace(temporary_path, self.catalog_path)
+            return data
         finally:
             if temporary_path is not None:
                 temporary_path.unlink(missing_ok=True)

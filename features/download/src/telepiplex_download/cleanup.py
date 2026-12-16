@@ -30,6 +30,12 @@ class CleanupPlan:
     retained_video_paths: tuple[str, ...]
     rejected_paths: tuple[str, ...]
 
+    def retain_subtitles(self, bindings: dict[str, str]) -> CleanupPlan:
+        if not bindings:
+            return self
+        return CleanupPlan(self.retained_video_paths,
+                           tuple(path for path in self.rejected_paths if path not in bindings))
+
 
 def normalize_minimum_video_size_mib(value) -> int:
     if isinstance(value, bool):

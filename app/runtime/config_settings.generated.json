@@ -79,7 +79,7 @@
   },
   "features": {
     "download": {
-      "version": "2.5.0",
+      "version": "2.8.1",
       "config_schema_version": 1,
       "defaults": {
         "base_url": "https://proapi.115.com",
@@ -279,7 +279,7 @@
       }
     },
     "search": {
-      "version": "2.13.0",
+      "version": "2.15.0",
       "config_schema_version": 2,
       "defaults": {
         "category_folder": [
@@ -771,7 +771,7 @@
       }
     },
     "rename": {
-      "version": "2.6.0",
+      "version": "2.9.0",
       "config_schema_version": 2,
       "defaults": {
         "category_folder": [
@@ -957,7 +957,7 @@
       }
     },
     "sync": {
-      "version": "2.2.0",
+      "version": "2.2.1",
       "config_schema_version": 1,
       "defaults": {
         "category_folder": [],
@@ -1132,7 +1132,7 @@
       }
     },
     "caption": {
-      "version": "1.5.0",
+      "version": "1.9.0",
       "config_schema_version": 1,
       "defaults": {
         "enabled": true,

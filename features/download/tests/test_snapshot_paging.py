@@ -79,14 +79,14 @@ class SnapshotCompletionTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp=fixtures.DownloadFeatureTest.asyncSetUp
     asyncTearDown=fixtures.DownloadFeatureTest.asyncTearDown
 
-    async def run_tree(self,count,**extra):
+    async def run_tree(self,count,*,custom_rows=None,**extra):
         import tempfile
         self.directory=tempfile.TemporaryDirectory();self.addCleanup(self.directory.cleanup)
         self.feature.jobs=DownloadJobStore(self.directory.name+'/jobs.db')
         self.feature.config['enable_tree_snapshot_references']=True
         self.feature.config['minimum_video_size_mib']=0
         self.client.wait_for_download=lambda *a,**k:{'resource_name':'root','info_hash':'hash'}
-        rows=[node(i) for i in range(count)]
+        rows=custom_rows if custom_rows is not None else [node(i) for i in range(count)]
         self.client.get_file_info=lambda p:{'file_id':'root','file_category':'0'}
         self.scan_calls=[]
         def listing(params):
@@ -101,7 +101,10 @@ class SnapshotCompletionTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.tasks.pop('snapshot-job')
 
     async def test_provider_restart_page_replay_does_not_scan_remote(self):
-        await self.run_tree(1001)
+        from unittest.mock import patch
+        with patch("telepiplex_download.service.build_snapshot", wraps=build_snapshot) as build:
+            await self.run_tree(1001)
+        self.assertEqual(build.call_count, 1)
         event,payload,_=self.host.events[0]
         self.assertEqual(event,'download.completed');self.assertEqual(payload['file_tree_transport'],'snapshot_ref_v1')
         self.assertEqual(payload['file_tree'],[])
@@ -121,6 +124,25 @@ class SnapshotCompletionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(total,1001);self.assertEqual(len(self.scan_calls),6)
         await restarted.storage_capability({'method':'acknowledge_tree_snapshot','payload':{'args':[ref]}})
         self.assertEqual(first,await restarted.storage_capability(request))
+
+    async def test_verified_subtitle_links_survive_snapshot_restart(self):
+        from unittest.mock import AsyncMock
+        rows = [dict(node(i), fn=f"Show.S01E{i:04d}.mkv") for i in range(1, 1001)]
+        rows.append(dict(node(1001), fn="Show.S01E0002.cht.ass", sha1="a" * 40))
+        self.host.call_capability = AsyncMock(return_value={"status": "inspected", "results": [{
+            "status": "eligible", "subtitle_id": "1001", "video_id": "2", "sha1": "a" * 40,
+            "size": 1024, "format": "ass", "language": "chi", "bilingual": True, "reasons": [],
+        }]})
+        await self.run_tree(len(rows), custom_rows=rows)
+        self.host.call_capability.assert_awaited_once()
+        event, payload, _ = self.host.events[0]
+        assert event == "download.completed" and not self.client.deleted_files
+        assert payload["file_tree"] == []
+        ref = payload["file_tree_snapshot"]
+        pages = SnapshotStore(str(self.feature.jobs.path) + ".snapshots.sqlite3").get(ref)
+        last = pages[-1]["entries"][-1]
+        assert last["file_id"] == "1001" and last["bundled_video_id"] == "2"
+        assert last["language_code"] == "chi" and last["sha1"] == "a" * 40
 
     async def test_small_trees_stay_inline_when_opted_in(self):
         for count in (999,1000):

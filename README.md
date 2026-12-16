@@ -98,7 +98,13 @@ docker logs -f telepiplex
 
 依次点击安装 `download`、`search`、`rename`。只有依赖满足的 ready 候选才显示安装按钮；缺少依赖时，页面会提示先安装哪个模块。安装按钮和更新按钮都绑定该 Feature 的最新稳定兼容版本。Telepiplex 不会自动安装模块。
 
-可以先填写主配置，再安装模块；安装后直接使用对应分区。也可以发送 `/config`，选择公共配置或模块向导，确认后统一保存到主配置：
+可以先填写主配置，再安装模块。也可以发送 `/config` 选择公共配置或模块设置，确认后保存到同一份主配置。
+
+请先升级 Host 至 3.14.0，再更新对应插件。Download、Search、Rename 和 Caption 的普通设置由 Host 直接打开。`/search_config`、`/rename_config` 和 `/caption_config` 保留为快捷入口。115 授权由 Download 执行，Sync 保留原入口。
+
+进入普通配置分组后，可以连续修改多个字段。面板会标出“待保存”，显示修改摘要并隐藏敏感值。点字段可修改或撤销本项。点“确认保存”统一校验并写入，点“取消全部修改”或发送 `/q` 放弃整组。校验失败可继续修正。若其他操作改了同一字段，请重新打开分组核对。
+
+例如在 `/rename_config` 的“AI 整理”里，可以一起改地址、API Key 和模型。Search 的部分接口参数还可点“选择其他来源”跨来源暂存。共享 TMDB 凭据、目录与用途、115 授权和迁移修复各自独立操作。
 
 | 模块 | 首次配置内容 |
 | --- | --- |
@@ -108,7 +114,7 @@ docker logs -f telepiplex
 | `rename` | 按需配置用于文件映射的 AI 地址、API Key 与模型；不再配置 TVDB |
 | `sync`（可选） | 填写 Plex 地址与 Token；增强功能按需配置 Fanart.tv |
 
-115 保存目录分两步录入：先填写按钮显示名称，再填写实际路径。例如显示名称 `真人电影`，路径填写 `真人电影`；多级路径可填写 `series/live action`。在 Telegram 输入路径时不要以 `/` 开头，以免被识别为命令。
+在“115 目录与用途”中，按提示用 JSON 新建目录，例如 `{"id":"movies","name":"电影","path":"/电影"}`。再把该 ID 绑定到手动下载等用途。
 
 115 目录在 `shared.directories` 定义一次。手动下载菜单和媒体分类在 `shared.directory_roles` 分别设置顺序和显示名称；只有显式添加的目录才会出现在手动菜单。使用 Telegram `/config` 可以在安装插件前填写基础参数；高级参数仍可编辑主 YAML 后执行 `/reload`。
 
@@ -159,7 +165,7 @@ Wikipedia、Wikidata、豆瓣和 AniList 不需要 API Key。search 没有 AI �
 
 电影目录使用 `中文名 (年份) ⋯ Title`，剧集根目录使用 `中文名 (首播年份) ⋯ Title`。`Title` 为已确认的命名外文标题：日本动画优先 Romaji，真人作品及非日本动画使用英文；电影视频不增加年份，同一剧集所有季共用作品首播年份，季目录和单集文件不重复加年，继续使用现有季集编号。外挂字幕保留实际扩展名，名称中的 `.chi` 是统一标记，不代表系统检测到了中文字幕。
 
-**下载清理与存量整理的规则不同：** download 在自动交接前会删除下载内容中的非视频文件，以及低于 `minimum_video_size_mib` 的视频，默认阈值为 **100 MiB**；这包括下载包里的外挂字幕。阈值设为 `0` 仍会过滤非视频文件。如果没有合格视频，会在删除前停止。`/rename` 整理存量媒体时则保留无法匹配的文件和字幕，并报告待确认项。需要保留下载包附带文件时，应先了解这一规则，详见 [download 清理说明](features/download/README.md)。
+**下载清理与存量整理的规则不同。** Download 保留达到 `minimum_video_size_mib` 的视频（默认 **100 MiB**），以及经 Caption 确认为简中双语并能唯一关联这些视频的 SRT、ASS、SSA 字幕。其他文件继续清理。阈值为 `0` 时仍会筛选字幕和清理杂项。没有合格视频时会在删除前停止。Caption 未安装或停用时仍按原规则清理所有非视频文件。存量 `/rename` 会保留无法匹配的文件并报告待确认项。详见 [Download 清理说明](features/download/README.md)。
 
 ### 管理 Plex
 
@@ -244,6 +250,8 @@ Host 与 Feature 独立发布，镜像更新不会替你更新已安装模块。
 
 download 的 `enable_tree_snapshot_references` 默认关闭，完整树上限为 1,000 个后代节点。download 和 rename 均支持分页快照后，才可显式开启；开启后支持最多 20,000 个节点、深度 8，并在整理前校验全部页面和摘要。快照数据库当前没有自动回收，磁盘占用会随任务增长；回退前需要保留双方快照与活动任务。详细步骤见 [download](features/download/README.md) 与 [rename](features/rename/README.md)。
 
+如需减少历史快照占用，可在两端 Feature 都更新至 SDK 2.5.1 后使用[离线快照工具](docs/audits/2026-12-15-runtime-optimization.md#历史快照维护)。工具默认只预览。用过压缩模式的数据库须先恢复为普通 JSON 再回退到旧版。
+
 当前搜索到整理链路使用 `media_metadata v2`。从旧版本升级时，先阅读各模块迁移说明：例如 search 通过包内迁移删除旧 AI 配置，sync 的旧 `ai:` 段需要按模块文档处理。不要把旧版本的活动任务视为可自动迁移。
 
 ### 本地镜像
@@ -278,17 +286,19 @@ Host API 1.11 支持公共配置导航、路径语义和按包声明的超时范
 
 | 组件 | 版本 |
 | --- | --- |
-| Host | `3.12.0` |
-| SDK | `2.5.0` |
-| `download` | `2.5.0` |
-| `search` | `2.13.0` |
-| `rename` | `2.6.0` |
-| `sync` | `2.2.0` |
-| `caption` | `1.5.0` |
+| Host | `3.14.0` |
+| SDK | `2.5.1` |
+| `download` | `2.8.1` |
+| `search` | `2.15.0` |
+| `rename` | `2.9.0` |
+| `sync` | `2.2.1` |
+| `caption` | `1.9.0` |
 
-Host 3.12.0 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
+Host 保留剧集整理后 60 秒有效的静态选择卡。建议先升级 Host、Caption 和 Rename，最后升级 Download。Rename 会将保留的包内字幕和视频一起规范命名，只为缺字幕的视频发起外部检索。关闭自动补字幕仍会检查包内字幕。
 
-新包要求 Host API 1.11，随包提供 SDK 2.5.0。使用已播合集前，建议先更新 Host，再更新 Download、Rename 和已安装的 Caption、Sync，最后更新 Search。旧版 SDK 无法识别新增的 `episode_range`。
+Host 3.14.0 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
+
+新包要求 Host API 1.11，随包提供 SDK 2.5.1。使用已播合集前，建议先更新 Host，再更新 Download、Rename 和已安装的 Caption、Sync，最后更新 Search。旧版 SDK 无法识别新增的 `episode_range`。
 
 `main` 是 Core/Host 与五个 Feature 的有效源码分支。Host 使用 `telepiplex-v<semver>` tag，发布前验证提交已包含在远端 `main`；正式流水线生成 `ghcr.io/<owner>/telepiplex:<semver>` 与 `latest` 镜像，创建标题为 `Telepiplex <semver>` 的 GitHub Release 并强制设为 **Latest**。普通 `main` push 不更新正式镜像或 Latest 入口。
 

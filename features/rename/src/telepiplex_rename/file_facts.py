@@ -158,9 +158,9 @@ def build_file_facts(
         relative_path = PurePosixPath(relative)
         basename = str(node.get("name") or relative_path.name).strip()
         extension = PurePosixPath(basename).suffix.lower()
-        sha1 = str(node.get("sha1") or node.get("sha") or "").strip().lower()
+        sha1 = str(node.get("sha1") or node.get("sha") or node.get("file_sha1") or "").strip().lower()
         try:
-            size = int(node.get("size") or node.get("fs") or 0)
+            size = int(node.get("size") or node.get("fs") or node.get("file_size") or 0)
         except (TypeError, ValueError):
             size = 0
         facts.append(FileFact(

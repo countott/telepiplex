@@ -261,6 +261,21 @@ class PluginSupervisorTest(unittest.IsolatedAsyncioTestCase):
             for line in process.logs
         ))
 
+    async def test_cancelled_shadow_start_removes_instance_and_child(self):
+        supervisor = self._supervisor(startup_timeout=10)
+        task = asyncio.create_task(supervisor.start(self._release("nosocket"), shadow=True))
+        try:
+            async with asyncio.timeout(3):
+                while not any(p.child is not None for p in supervisor._instances.values()):
+                    await asyncio.sleep(0.01)
+                process, = supervisor._instances.values()
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        self.assertTrue(task.cancelled())
+        self.assertIsNotNone(process.child.returncode)
+        self.assertFalse(supervisor._instances)
+
     async def test_startup_timeout_terminates_child_and_leaves_no_registration(self):
         from app.runtime.plugin_supervisor import SupervisorError
 

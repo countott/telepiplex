@@ -19,7 +19,7 @@ except ModuleNotFoundError:  # pragma: no cover - package-imported test/runtime 
     from app import init
 from app.runtime.interaction_coordinator import TERMINAL_STATES, OperationRecord
 from app.runtime.poster_grid import build_identity_poster, build_poster_grid
-from app.runtime.search_timeouts import expire_search, interrupt_search
+from app.runtime.search_timeouts import expire_interaction, interrupt_search
 from app.runtime.telegram_text import bounded_photo_caption
 from app.utils.log_sanitizer import sanitize_log_text
 
@@ -756,7 +756,7 @@ class OperationReportSink:
             signal.set()
         record = self.coordinator.get(operation_id)
         worker = None
-        if record is not None and self._listener is not None:
+        if segment.state != "sealed" and record is not None and self._listener is not None:
             current = self._workers.get(record.operation_id)
             if current is None or current.done():
                 self._pending[record.operation_id] = record
@@ -836,7 +836,7 @@ class OperationReportSink:
         if (
             accepted
             and segment is None
-            and record.state == "handed_off"
+            and (record.state == "handed_off" or report.get("segment") is not None)
             and self.coordinator.has_message_segments(record.operation_id)
         ):
             silent = True
@@ -1124,7 +1124,7 @@ async def operation_gate(update, context):
     if coordinator is None:
         return
     record = coordinator.active(int(chat.id), int(user.id))
-    if record is not None and await expire_search(context.application, record):
+    if record is not None and await expire_interaction(context.application, record):
         # Timed-out prompts must not consume the next command, or route a late
         # text reply through an unrelated Feature session.
         if query is None and not str(getattr(update.effective_message, "text", "") or "").lstrip().startswith("/"):
@@ -1224,13 +1224,7 @@ async def operation_gate(update, context):
             return
         reply_text = getattr(message, "reply_text", None)
         if callable(reply_text):
-            if (
-                record.state == "awaiting_input"
-                and isinstance(record.details.get("keyboard"), list)
-            ):
-                await reply_text("当前任务未结束，请先完成或取消。")
-            else:
-                await reply_text("当前任务未结束，请先完成或取消。")
+            await reply_text("当前任务未结束，请先完成或取消。")
     raise ApplicationHandlerStop
 
 

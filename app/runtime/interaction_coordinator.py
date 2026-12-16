@@ -173,6 +173,7 @@ class InteractionCoordinator:
         self.database_path = Path(database_path)
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
+        self.on_rename_sealed = None
         self._callback_host_instance = uuid.uuid4().hex
         self._connection = sqlite3.connect(
             self.database_path,
@@ -502,12 +503,14 @@ class InteractionCoordinator:
         self._connection.execute(
             "INSERT OR IGNORE INTO operation_message_ownership(chat_id, message_id, operation_id) "
             "SELECT operation.chat_id, known.message_id, known.operation_id FROM ("
-            "SELECT operation_id, message_id FROM operations UNION "
-            "SELECT operation_id, message_id FROM operation_message_segments UNION "
-            "SELECT operation_id, message_id FROM operation_message_cleanups UNION "
+            "SELECT operation_id, message_id FROM operations UNION ALL "
+            "SELECT operation_id, message_id FROM operation_message_segments UNION ALL "
+            "SELECT operation_id, message_id FROM operation_message_cleanups UNION ALL "
             "SELECT operation_id, delivered_message_id AS message_id FROM operation_milestones"
             ") known JOIN operations operation USING(operation_id) "
             "WHERE typeof(known.message_id)='integer' AND known.message_id>0 "
+            "AND NOT EXISTS (SELECT 1 FROM operation_message_ownership prior "
+            "WHERE prior.chat_id=operation.chat_id AND prior.message_id=known.message_id) "
             "ORDER BY CASE WHEN operation.state NOT IN (" + placeholders + ") "
             "AND (operation.message_id=known.message_id OR EXISTS ("
             "SELECT 1 FROM operation_message_segments active "
@@ -518,7 +521,8 @@ class InteractionCoordinator:
         )
         self._connection.execute(
             "UPDATE operation_message_cleanups SET last_error='message_owner_conflict' "
-            "WHERE EXISTS (SELECT 1 FROM operation_message_ownership ownership "
+            "WHERE last_error IS NOT 'message_owner_conflict' "
+            "AND EXISTS (SELECT 1 FROM operation_message_ownership ownership "
             "JOIN operations operation ON operation.operation_id=operation_message_cleanups.operation_id "
             "WHERE ownership.chat_id=operation.chat_id "
             "AND ownership.message_id=operation_message_cleanups.message_id "
@@ -555,24 +559,26 @@ class InteractionCoordinator:
     def _restore_retired_message_cleanups(self):
         terminal = tuple(sorted(TERMINAL_STATES))
         placeholders = ",".join("?" for _ in terminal)
-        rows = self._connection.execute(
-            "SELECT segment.operation_id, segment.message_id, segment.segment_id, segment.generation "
-            "FROM operation_message_segments segment JOIN operations operation USING(operation_id) "
-            "WHERE segment.message_id IS NOT NULL AND (segment.state IN ('sealing', 'sealed') "
-            f"OR operation.state IN ({placeholders})) UNION "
-            "SELECT operation_id, message_id, '', 0 FROM operations "
-            f"WHERE message_id IS NOT NULL AND state IN ({placeholders})",
-            (*terminal, *terminal),
-        ).fetchall()
-        for row in rows:
-            existing = self._connection.execute(
-                "SELECT 1 FROM operation_message_cleanups WHERE operation_id=? AND message_id=?",
-                (row["operation_id"], row["message_id"]),
-            ).fetchone()
-            if existing is None and self.owns_message(row["operation_id"], row["message_id"]):
-                self._queue_message_cleanup(row["operation_id"], row["message_id"],
-                    reason="restart_retired", segment_id=row["segment_id"],
-                    segment_generation=row["generation"])
+        # The ownership ledger was restored above. Never reopen completed work
+        # or claim a message now owned by a different operation.
+        self._connection.execute(f"""
+            WITH retired(operation_id, chat_id, message_id, segment_id, generation) AS (
+                SELECT s.operation_id, o.chat_id, s.message_id, s.segment_id, s.generation
+                FROM operation_message_segments s JOIN operations o USING(operation_id)
+                WHERE s.message_id IS NOT NULL AND
+                      (s.state IN ('sealing', 'sealed') OR o.state IN ({placeholders}))
+                UNION ALL
+                SELECT operation_id, chat_id, message_id, '', 0 FROM operations
+                WHERE message_id IS NOT NULL AND state IN ({placeholders})
+            )
+            INSERT INTO operation_message_cleanups
+                (operation_id, message_id, segment_id, segment_generation, reason, next_retry_at)
+            SELECT r.operation_id, r.message_id, r.segment_id, r.generation, 'restart_retired', ?
+            FROM retired r JOIN operation_message_ownership m USING(chat_id, message_id, operation_id)
+            WHERE NOT EXISTS (SELECT 1 FROM operation_message_cleanups c
+                              WHERE c.operation_id=r.operation_id AND c.message_id=r.message_id)
+            ON CONFLICT(operation_id, message_id) DO NOTHING
+        """, (*terminal, *terminal, time.time()))
 
     def _retire_conflicting_legacy_message_cursors(self) -> None:
         active_states = tuple(sorted(ACTIVE_SEGMENT_STATES))
@@ -1763,6 +1769,20 @@ class InteractionCoordinator:
                 (normalized_operation,),
             ).fetchone()
             if row is None:
+                # Lost seal replies can be retried after the active cursor was
+                # retired. Only acknowledge the latest, fully rendered revision.
+                sealed = self._connection.execute("""
+                    SELECT s.* FROM operations o JOIN operation_message_segments s
+                        ON s.operation_id=o.operation_id
+                    WHERE o.operation_id=? AND o.plugin_id=? AND o.active_segment_id=''
+                      AND s.owner_plugin_id=o.plugin_id AND s.role=? AND s.role!='legacy'
+                      AND s.state='sealed' AND s.message_id IS NOT NULL
+                      AND s.business_revision=o.revision AND s.rendered_revision=o.revision
+                      AND s.sequence=(SELECT MAX(sequence) FROM operation_message_segments
+                                      WHERE operation_id=o.operation_id)
+                """, (normalized_operation, normalized_plugin, normalized_role)).fetchone()
+                if sealed is not None:
+                    return self._segment_from_row(sealed)
                 raise InteractionError(
                     "segment_not_found", "active message segment was not found"
                 )
@@ -1871,7 +1891,11 @@ class InteractionCoordinator:
             except Exception:
                 self._connection.execute("ROLLBACK")
                 raise
-        return self._segment_from_row(stored)
+        sealed = self._segment_from_row(stored)
+        listener = self.on_rename_sealed
+        if sealed.role == "rename" and listener is not None:
+            listener()
+        return sealed
 
     def claim_segment_callback(
         self,

@@ -1,11 +1,15 @@
 """Telegram screens for the finite Host settings and directory editors."""
 import json
+import math
+import re
 import secrets
 import time
 from jsonschema import Draft202012Validator
 from telegram.ext import ConversationHandler
 from app.handlers.shared_config_handler import CONFIG_SHARED, _owner, _session, _show, central_config_saved_feedback, host_draft, set_host_draft, clear_host_draft
-from app.runtime.config_settings import LABELS, RECOVERY, setting_rows
+from app.runtime.config_settings import (
+    ADDRESS_FIELDS, HOST_MODULES, LABELS, NAVIGATION, RECOVERY, SEARCH_PARAMETERS, display_address, setting_rows,
+)
 from app.runtime.directory_settings import directory_rows, ROLES
 
 HINT = {
@@ -24,12 +28,14 @@ FIELD_LABELS = {
     'api_url':'API 地址','endpoint':'接口地址','timeout':'请求超时（秒）','app_id':'应用 ID',
     'auth_mode':'授权方式','model':'模型','username':'用户名','password':'密码',
     'root':'插件安装目录','runtime_root':'运行时目录',
+    'minimum_video_size_mib':'最小视频体积（MiB）','source_profile':'字幕来源方案',
+    'languages':'语言顺序','indexer_ids':'启用站点 ID','first_wave_indexer_ids':'优先站点 ID',
 }
 
 
 def _label(row):
     parts=row.field.split('.')
-    label=FIELD_LABELS.get(parts[-1],parts[-1])
+    label=FIELD_LABELS.get(parts[-1],row.schema.get('title') or parts[-1])
     if parts[0]=='providers':
         return parts[1]+' · '+label
     if parts[0]=='provider_defaults':
@@ -48,6 +54,54 @@ def _new(update,context,target):
 
 def _button(session,text,action):
     return (text,'e:'+session['nonce']+':'+action)
+
+
+def navigation(session):
+    buttons = []
+    if session.get('edits'):
+        if session['stage'] == 'edit':
+            buttons.append(_button(session, '返回', 'back'))
+        elif session['stage'] == 'editor_confirm' and len(session['edits']) == 1 and not session.get('cross_provider'):
+            buttons.append(_button(session, '撤销本项', 'back'))
+        return buttons + [_button(session, '取消全部修改', 'cancel')]
+    if session.get('module') or session.get('target') == 'basic':
+        buttons.append(_button(session, '返回', 'back'))
+    buttons.append(_button(session, '退出', 'cancel'))
+    return buttons
+
+
+async def open_basics(update, context):
+    s = _new(update, context, 'basic')
+    s['stage'] = 'choose'
+    buttons = [[_button(s, label, 'open:' + target)] for target, label in LABELS.items()]
+    buttons += [[('迁移诊断与修复', 'go:migration')], navigation(s)]
+    await _show(update, '基础配置 · 未安装的 Feature 也可以预先配置。', buttons)
+    return CONFIG_SHARED
+
+
+async def open_module(update, context, manager, plugin, *, provider_edits=None, notice=''):
+    """Render an ordinary settings menu without binding a Feature session."""
+    context.user_data.pop('host_config_plugins', None)
+    s = _new(update, context, 'module')
+    s.update(module=plugin, stage='module')
+    text = HOST_MODULES[plugin] + '设置\n请选择配置分组。'
+    sections = NAVIGATION[plugin]
+    if provider_edits:
+        s.update(edits=provider_edits, cross_provider=True)
+        sections = SEARCH_PARAMETERS
+        text = (notice or '接口参数已暂存，可继续选择来源。') + '\n' + _summary(s)
+    buttons = [[_button(s, LABELS[target], 'open:' + target)] for target in sections]
+    if provider_edits:
+        buttons.append([_button(s, f'确认保存 {len(provider_edits)} 项', 'save_providers')])
+    if plugin == 'download':
+        buttons.insert(0, [_button(s, '115 授权', 'authorize')])
+        try:
+            current = manager.store.central_config.read().get('features', {}).get('download', {})
+            text += '\n授权：' + ('已配置' if current.get('access_token') and current.get('refresh_token') else '未配置')
+        except Exception:
+            text += '\n暂时无法读取授权状态。'
+    await _show(update, text, buttons + [navigation(s)])
+    return CONFIG_SHARED
 
 
 async def _directory_panel(update, session, text, buttons, *, fresh=False):
@@ -79,20 +133,85 @@ async def _render_directory_page(update, session, *, fresh=False):
         if index+1<total:
             controls.append(_button(session,label+'下一页',prefix+'+'))
         rows.append(controls)
-    await _show(update,text,rows+[[_button(session,'退出','cancel')]],fresh=fresh)
+    await _show(update,text,rows+[navigation(session)],fresh=fresh)
     return CONFIG_SHARED
 
 
 def _setting_buttons(session):
-    pending = session.get('repairs', {})
+    pending = session.get('repairs') or session.get('edits', {})
     rows = []
     for index, row in enumerate(session['rows']):
         suffix = '待保存' if (row.target,row.field) in pending else row.status+'（'+row.display[:54]+'）'
         rows.append([_button(session, _label(row)+' · '+suffix, 'row'+str(index))])
-    if pending:
+    if session.get('repairs'):
         rows.append([_button(session,'确认保存 '+str(len(pending))+' 项修复','save_repairs')])
         rows.append([_button(session,'修复其他分组','repair_groups')])
     return rows
+
+
+def _preview(row, value, reset):
+    if reset:
+        return '使用共享设置' if row.dependencies else '恢复默认'
+    if row.sensitive:
+        return '已修改（隐藏）' if value else '显式清空'
+    if row.field.split('.')[-1] in ADDRESS_FIELDS:
+        return display_address(value) if value else '清空地址'
+    if isinstance(value, list):
+        return ', '.join(map(str, value)) or '空'
+    return str(value) or '空'
+
+
+def _short(value):
+    text = ' '.join(value.splitlines())
+    return text[:23] + '…' if len(text) > 24 else text
+
+
+def _summary(session):
+    edits = session['edits']
+    lines = [f'待保存 {len(edits)} 项']
+    for row, value, reset in edits.values():
+        prefix = LABELS[row.target] + ' · ' if session.get('cross_provider') else ''
+        label = _short(prefix + _label(row))
+        before = _short(row.status + ' ' + row.display if row.status == '默认' else row.display)
+        after = _short(_preview(row, value, reset))
+        lines.append(f'• {label}：{before} → {after}')
+    return '\n'.join(lines)
+
+
+def _can_switch_provider(session):
+    return (session.get('module') == 'search' and session.get('edits')
+            and all(field in SEARCH_PARAMETERS.get(target, ()) for target, field in session['edits']))
+
+
+async def _settings_panel(update, session, notice='', *, fresh=False):
+    edits = session.get('edits', {})
+    session.pop('row', None)
+    session.update(stage='editor_confirm' if edits else 'rows', nonce=secrets.token_hex(5))
+    text = LABELS[session['target']]
+    buttons = []
+    if notice:
+        text += '\n' + notice
+    if edits:
+        text += '\n' + _summary(session) + '\n可继续选择字段，确认后一起保存。'
+        buttons.append([_button(session, f'确认保存 {len(edits)} 项', 'save')])
+        if _can_switch_provider(session):
+            buttons.append([_button(session, '选择其他来源', 'stage_provider')])
+    buttons.extend(_setting_buttons(session))
+    await _show(update, text, buttons + [navigation(session)], fresh=fresh)
+    return CONFIG_SHARED
+
+
+async def _stage_setting(update, session, value, *, reset=False):
+    if session['target'] in RECOVERY:
+        return await _stage_repair(update, session, value, reset=reset)
+    row = session['row']
+    edits = session.setdefault('edits', {})
+    key = (row.target, row.field)
+    if row.changed(value, reset):
+        edits[key] = (row, value, reset)
+        return await _settings_panel(update, session)
+    edits.pop(key, None)
+    return await _settings_panel(update, session, '本项与原配置一致。')
 
 
 async def _stage_repair(update, session, value, reset=False):
@@ -108,8 +227,10 @@ async def _stage_repair(update, session, value, reset=False):
     return CONFIG_SHARED
 
 
-async def open_section(update,context,manager,target, *, fresh=False):
+async def open_section(update,context,manager,target, *, fresh=False, module=None, provider_edits=None):
     s = _new(update,context,target)
+    if module:
+        s['module'] = module
     buttons = []
     try:
         if target == 'migration':
@@ -139,14 +260,23 @@ async def open_section(update,context,manager,target, *, fresh=False):
                 return await _directory_panel(update,s,text,buttons,fresh=fresh)
         else:
             rows = setting_rows(manager,target)
+            if provider_edits:
+                s.update(edits=provider_edits, cross_provider=True)
+                rows = [row for row in rows if row.field in SEARCH_PARAMETERS[target]]
             s['rows'] = rows
-            text = LABELS.get(target,'迁移修复：'+target)
-            buttons = _setting_buttons(s)
+            if target in RECOVERY:
+                text = '迁移修复：' + target
+                buttons = _setting_buttons(s)
     except Exception:
+        if provider_edits:
+            return await open_module(update, context, manager, module, provider_edits=provider_edits,
+                                     notice='该分组暂时不可用，已保留其他修改。')
         clear_host_draft(update, context)
         await _show(update,'该配置分组的契约或配置不可用；请检查安装包、内置描述或主配置。')
         return ConversationHandler.END
-    await _show(update,text,buttons+[[_button(s,'退出','cancel')]],fresh=fresh)
+    if 'rows' in s and target not in RECOVERY:
+        return await _settings_panel(update, s, fresh=fresh)
+    await _show(update,text,buttons+[navigation(s)],fresh=fresh)
     return CONFIG_SHARED
 
 
@@ -157,6 +287,37 @@ async def editor_action(update,context,manager,action):
         await _show(update,'旧配置按钮已失效。请使用当前配置面板。',fresh=True)
         return CONFIG_SHARED if s else ConversationHandler.END
     op = bits[2]
+    module = s.get('module')
+    staged = s.get('edits', {})
+    if s['stage'] == 'saving':
+        return CONFIG_SHARED
+    if s['target'] == 'basic' and s['stage'] == 'choose' and op.startswith('open:') and op[5:] in LABELS:
+        return await open_section(update, context, manager, op[5:], module='basic')
+    if op == 'back' and staged:
+        if s['stage'] == 'edit':
+            return await _settings_panel(update, s)
+        if s['stage'] == 'editor_confirm' and len(staged) == 1 and not s.get('cross_provider'):
+            staged.clear()
+            return await _settings_panel(update, s, '已撤销本项。')
+        return CONFIG_SHARED
+    if op == 'back' and (s['target'] == 'basic' or s['stage'] == 'module'):
+        from app.handlers.config_handler import _show_config_menu
+        return await _show_config_menu(update, context, edit=True)
+    if module and op == 'back':
+        if s['stage'] == 'rows':
+            if module == 'basic':
+                return await open_basics(update, context)
+            return await open_module(update, context, manager, module)
+        return await open_section(update, context, manager, s['target'], module=module)
+    if module and s['stage'] == 'module':
+        sections = SEARCH_PARAMETERS if staged else NAVIGATION[module]
+        if op.startswith('open:') and op[5:] in sections:
+            return await open_section(update, context, manager, op[5:], module=module, provider_edits=staged)
+        if op == 'save_providers' and staged:
+            s['stage'], op = 'editor_confirm', 'save'
+        if op == 'authorize' and module == 'download':
+            from app.handlers.config_handler import _dispatch_config
+            return await _dispatch_config('download', update, context, authorize=True)
     if s['target']=='directories' and 'directory_panel' in s and op in ('text+','text-','choices+','choices-'):
         panel=s['directory_panel']
         axis='text_index' if op.startswith('text') else 'choice_index'
@@ -189,9 +350,9 @@ async def editor_action(update,context,manager,action):
         if op=='save_repairs':
             s['stage']='editor_confirm'
             op='save'
-    if s['stage']=='rows' and op in ('tmdb','routes'):
+    if s['stage']=='rows' and s['target']=='shared_tmdb' and op=='tmdb':
         from app.handlers.shared_config_handler import shared_config_callback
-        s['stage']='choose'
+        s.update(stage='choose',nonce=secrets.token_hex(5))
         return await shared_config_callback(update,context,_action=op)
     if s['stage']=='rows' and op=='preview' and s['target']=='migration':
         result=manager.preview_semantic_migration()
@@ -207,10 +368,14 @@ async def editor_action(update,context,manager,action):
             await _show(update,'迁移未完成。请检查主配置和已安装包，再重新预检。')
             return ConversationHandler.END
         return await open_section(update,context,manager,'migration')
-    if s['stage']=='rows' and op.startswith('row') and op[3:].isdigit():
+    if (s['stage']=='rows' or (s['stage']=='editor_confirm' and staged)) and op.startswith('row') and op[3:].isdigit():
         i=int(op[3:])
         if i<len(s.get('rows',[])):
             row=s['rows'][i]
+            pending = staged.get((s['target'], row.field))
+            if pending:
+                # Revisiting a provider must not replace its original conflict baseline.
+                row = pending[0]
             s.update(stage='edit',row=row,nonce=secrets.token_hex(5))
             buttons=[]
             if s['target']=='directories':
@@ -239,40 +404,66 @@ async def editor_action(update,context,manager,action):
                 if row.sensitive:
                     text+='。敏感值不会回显；发送 clear 显式清空。'
                 buttons=[[_button(s,'使用共享设置' if s['target']=='caption_github' and row.field.startswith('providers.') else '恢复默认','reset')]]
-            await _show(update,text,buttons+[[_button(s,'退出','cancel')]])
+                if row.field == 'source_profile' and {'balanced','all'}.issubset(spec.get('enum',())):
+                    text += '\n精简常用按作品选择来源，全部来源尝试所有适用的已启用来源。'
+                    buttons.insert(0, [_button(s, '精简常用', 'profile:balanced'), _button(s, '全部来源', 'profile:all')])
+                elif spec.get('type') == 'boolean':
+                    buttons.insert(0, [_button(s,'启用','bool:on'),_button(s,'停用','bool:off')])
+                elif row.field.endswith('indexer_ids'):
+                    text += '\n输入正整数 ID，用逗号分隔。' + ('-2 表示全部站点。' if row.field.endswith('.indexer_ids') else 'clear 清空优先站点。')
+                elif row.field.endswith('.languages'):
+                    text += '\n可输入逗号分隔的语言代码，例如 zh,en。'
+                if pending:
+                    text += '\n待保存：' + _short(_preview(*pending))
+                    buttons.append([_button(s, '撤销本项', 'undo')])
+            await _show(update,text,buttons+[navigation(s)])
             return CONFIG_SHARED
+    if s['stage']=='edit' and s['target']!='directories':
+        row = s['row']
+        if op == 'undo' and (row.target, row.field) in staged:
+            del staged[row.target, row.field]
+            return await _settings_panel(update, s, '已撤销本项。')
+        if op in ('bool:on','bool:off') and row.schema.get('type') == 'boolean':
+            return await _stage_setting(update, s, op == 'bool:on')
+        if (op.startswith('profile:') and row.field == 'source_profile'
+                and op[8:] in row.schema.get('enum', ())):
+            return await _stage_setting(update, s, op[8:])
     if s['stage']=='entity' and op in ('path','name','delete'):
         s.pop('directory_panel',None)
         s['nonce']=secrets.token_hex(5)
         if op=='delete':
             s['value']=None
-            return await _confirm(update,s)
+            return await _confirm_directory(update,s)
         s.update(stage='edit',entity_field=op)
-        await _show(update,'请输入新的 115 路径。' if op=='path' else '请输入新的目录名称。',[[_button(s,'退出','cancel')]])
+        await _show(update,'请输入新的 115 路径。' if op=='path' else '请输入新的目录名称。',[navigation(s)])
         return CONFIG_SHARED
     if s['stage']=='edit' and s['target']=='directories' and s['row'].field in ('unorganized_inventory','standalone_subtitles'):
         if op=='unbind' and s['row'].field=='unorganized_inventory':
             s['value']=None
-            return await _confirm(update,s)
+            return await _confirm_directory(update,s)
         if op.startswith('bind') and op[4:].isdigit() and int(op[4:])<len(s['rows']):
             entry=s['rows'][int(op[4:])]
             if entry.field.startswith('entity:'):
                 s['value']={'directory_id':entry.field[7:]}
-                return await _confirm(update,s)
+                return await _confirm_directory(update,s)
     if s['stage']=='edit' and op=='reset' and (s['target']!='directories' or s['row'].field in ROLES):
-        if s['target'] in RECOVERY:
-            return await _stage_repair(update,s,None,reset=True)
+        if s['target'] != 'directories':
+            return await _stage_setting(update, s, None, reset=True)
         s['reset']=True
-        return await _confirm(update,s)
+        return await _confirm_directory(update,s)
+    if s['stage']=='editor_confirm' and op=='stage_provider' and _can_switch_provider(s):
+        return await open_module(update, context, manager, module, provider_edits=staged)
     if s['stage']=='editor_confirm' and op=='save':
         s['stage']='saving'
         try:
-            if s['target'] in RECOVERY:
+            if staged:
+                outcome = await manager.save_settings(staged.values(), search_parameters=s.get('cross_provider', False))
+            elif s['target'] in RECOVERY:
                 outcome=await manager.save_repairs(tuple(s['repairs'].values()))
             elif s['target']=='directories':
                 outcome=await manager.save_directory(s['row'],s.get('value'),reset=s.get('reset',False))
             else:
-                outcome=await manager.save_setting(s['row'],s.get('value'),reset=s.get('reset',False))
+                raise ValueError('Empty configuration draft')
             text=central_config_saved_feedback(outcome)
             if outcome.details.get('restart_host'):
                 text+='\n重启 Host 后使用新目录。'
@@ -281,7 +472,12 @@ async def editor_action(update,context,manager,action):
             text=('配置在编辑期间已变化，本次修改未保存。请重新打开配置。'
                   if getattr(exc,'code','')=='config_conflict' else '保存失败；请检查配置后重试。')
             if fields:
-                text+=' 字段：'+'、'.join(fields)
+                text+=' 字段：'+'、'.join(fields)[:240]
+            if (staged and getattr(exc, 'code', '') == 'invalid_config'
+                    and host_draft(update, context) is s):
+                if s['target'] == 'module':
+                    return await open_module(update, context, manager, module, provider_edits=staged, notice=text)
+                return await _settings_panel(update, s, text + '\n修改已保留，可修正后重试。')
             if (s['target'] in RECOVERY and getattr(exc,'code','')!='config_conflict'
                     and host_draft(update, context) is s):
                 s.update(stage='rows', nonce=secrets.token_hex(5))
@@ -296,11 +492,49 @@ async def editor_action(update,context,manager,action):
     return CONFIG_SHARED
 
 
-async def _confirm(update,s):
+async def _confirm_directory(update,s):
     s.pop('directory_panel',None)
     s.update(stage='editor_confirm',nonce=secrets.token_hex(5))
-    await _show(update,'确认将这项修改保存到主配置？', [[_button(s,'确认保存','save'),_button(s,'取消','cancel')]])
+    buttons = [_button(s,'确认保存','save'),_button(s,'取消','cancel')]
+    text = '确认将这项修改保存到主配置？'
+    if s.get('module'):
+        buttons.append(_button(s,'返回','back'))
+    await _show(update,text,[buttons])
     return CONFIG_SHARED
+
+
+def _parse_field(row, raw):
+    kind = row.schema.get('type')
+    if row.field in ('search.prowlarr.indexer_ids','search.prowlarr.first_wave_indexer_ids','metadata.wikipedia.languages'):
+        raw = raw.strip()
+        if row.field.endswith('.indexer_ids') and raw == '-2':
+            return raw
+        if row.field.endswith('.first_wave_indexer_ids') and raw.lower() in ('clear','[]'):
+            return []
+        if raw.startswith('['):
+            parts = json.loads(raw)
+            if not isinstance(parts, list):
+                raise ValueError
+        else:
+            parts = [p for p in re.split(r'[,，\s]+',raw) if p]
+        if not parts:
+            raise ValueError
+        if row.field.endswith('.languages'):
+            if not all(isinstance(p,str) and re.fullmatch(r'[a-zA-Z]{2,8}(?:-[a-zA-Z]{2,8})?',p) for p in parts):
+                raise ValueError
+            return list(dict.fromkeys(p.lower() for p in parts))
+        if not all(re.fullmatch(r'[0-9]+',str(p)) and int(p)>0 for p in parts):
+            raise ValueError
+        ids = list(dict.fromkeys(int(p) for p in parts))
+        return ids if kind == 'array' else ','.join(map(str,ids))
+    if kind == 'boolean' and raw.lower() in ('on','off','true','false'):
+        return raw.lower() in ('on','true')
+    if kind in ('boolean','integer','number','object','array'):
+        value = json.loads(raw)
+        if isinstance(value,float) and not math.isfinite(value):
+            raise ValueError
+        return int(value) if kind == 'integer' and isinstance(value, float) and value.is_integer() else value
+    return '' if raw=='clear' and row.sensitive else raw
 
 
 async def editor_message(update,s):
@@ -308,6 +542,8 @@ async def editor_message(update,s):
         await _show(update,'请选择当前面板上的操作。')
         return CONFIG_SHARED
     raw=str(update.effective_message.text or '')
+    if s['target'].startswith('search_') and raw.strip() == '-':
+        return await _settings_panel(update, s, '已保留当前值。')
     try:
         if s['target']=='directories':
             if s.get('entity_field'):
@@ -317,16 +553,13 @@ async def editor_message(update,s):
                 value=json.loads(raw)
         else:
             spec=s['row'].schema
-            if spec.get('type') in ('boolean','integer','number','object','array'):
-                value=json.loads(raw)
-            else:
-                value='' if raw=='clear' and s['row'].sensitive else raw
+            value=_parse_field(s['row'], raw)
             if not Draft202012Validator(spec).is_valid(value):
                 raise ValueError
     except (ValueError,TypeError):
-        await _show(update,'输入格式或范围无效，请重新输入。',[[_button(s,'退出','cancel')]])
+        await _show(update,'输入格式或范围无效，请重新输入。',[navigation(s)])
         return CONFIG_SHARED
-    s['value']=value
-    if s['target'] in RECOVERY:
-        return await _stage_repair(update,s,value)
-    return await _confirm(update,s)
+    if s['target'] == 'directories':
+        s['value'] = value
+        return await _confirm_directory(update,s)
+    return await _stage_setting(update, s, value)

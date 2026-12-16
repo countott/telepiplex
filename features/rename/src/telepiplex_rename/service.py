@@ -1,23 +1,29 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from copy import deepcopy
 import threading
 import uuid
 from pathlib import PurePosixPath
+from weakref import WeakValueDictionary
 
 from telepiplex_plugin_sdk import FeatureError
+from telepiplex_plugin_sdk.episode_markers import episode_coordinates
 from telepiplex_plugin_sdk.media_metadata import resolve_category_route
 from telepiplex_plugin_sdk.media_metadata_v2 import (
     attach_media_metadata_v2,
+    scope_contains_episode,
     validate_media_metadata_v2,
 )
+from telepiplex_plugin_sdk.operation_cache import OperationCache
+from telepiplex_plugin_sdk.operation_receipts import segment_sealed
 
-from .config_wizard import RenameConfigWizard
+from .config_wizard import retired_config_reply
 from .content_probe import build_metadata_probe
 from .context import runtime_context
 from .file_facts import build_file_facts, parse_file_evidence
-from .file_groups import build_provisional_groups
+from .inventory_recognition import group_inventory, inventory_query
 from .models import DownloadCompletedEvent, PostDownloadResult
 from .media_metadata_v2 import (
     naming_identity_from_v2,
@@ -26,6 +32,7 @@ from .operations import OperationCancelled, RenameOperationJournal
 from .processor import process_generic_media, process_tvdb_episode, _file_result_summary
 from .query_recovery import recover_metadata_probe
 from .snapshot_reader import read_snapshot
+from .subtitles import bundled_subtitles, restore_bundled_subtitles
 
 
 _STORAGE_METHODS = {
@@ -38,11 +45,42 @@ _STORAGE_METHODS = {
 }
 
 
+def _caption_videos(videos, metadata):
+    """Filter the entire release before the first batch can write a sidecar."""
+    if not metadata or metadata["identity"]["media_type"] != "series":
+        return videos
+    candidates = []
+    counts = Counter()
+    for node in videos:
+        basename = PurePosixPath(node["path"]).name
+        coordinate = episode_coordinates(basename)
+        if (node["name"] != basename
+                or PurePosixPath(node.get("relative_path") or basename).name != basename
+                or not scope_contains_episode(metadata["scope"], *coordinate)):
+            continue
+        candidates.append((node, coordinate))
+        counts[coordinate] += 1
+    return [node for node, coordinate in candidates if counts[coordinate] == 1]
+
+
+def _attach_recovered_context(payload, resolved):
+    # Enrichment follows the newly confirmed identity, never a previous guess.
+    context = resolved.get("subtitle_context")
+    if isinstance(context, dict):
+        payload["subtitle_context"] = deepcopy(context)
+    else:
+        payload.pop("subtitle_context", None)
+
+
 def _caption_completion_note(outcome):
     result = (outcome.get("event_payload") or {}).get("caption_result") or {}
-    if not result or result.get("status") == "disabled":
+    if not result:
         return ""
-    text = f"\n外挂字幕：新增 {int(result.get('added_count') or 0)}，已存在 {int(result.get('existing_count') or 0)}。"
+    retained = int(result.get("retained_count") or 0)
+    if result.get("status") == "disabled":
+        return f"\n沿用包内简中双语字幕 {retained} 份。" if retained else ""
+    prefix = f"沿用包内简中双语 {retained} 份，" if retained else ""
+    text = f"\n外挂字幕：{prefix}新增 {int(result.get('added_count') or 0)}，已存在 {int(result.get('existing_count') or 0)}。"
     if result.get("status") not in {"completed", "disabled"}:
         text += "部分字幕未找到、未通过检查或来源不可用。"
     for source in result.get("attribution") or []:
@@ -420,12 +458,17 @@ class RenameFeature:
         self.config = config
         self.host = host
         self.jobs = jobs
-        self.config_wizard = RenameConfigWizard(config)
         self.runtime = None
-        self.operations = {}
         self.owner_operations = {}
+        self.operations = OperationCache(on_evict=self._forget_owner)
         self.inventory_sessions = {}
-        self._finish_locks = {}
+        # A waiter holds its own strong reference, including during lock handoff.
+        self._finish_locks = WeakValueDictionary()
+
+    def _forget_owner(self, operation_id, operation):
+        owner = self._owner_key(operation)
+        if self.owner_operations.get(owner) == operation_id:
+            self.owner_operations.pop(owner)
 
     def bind_runtime(self, runtime):
         self.runtime = runtime
@@ -475,6 +518,24 @@ class RenameFeature:
                     "completed", "cancelled", "failed", "rolled_back",
                     "partially_rolled_back", "interrupted",
                 }:
+                    # A previous run may have committed the final report and
+                    # lost the seal response. Only replay that exact receipt.
+                    report = outcome.get("terminal_operation_report") or {}
+                    segment = snapshot.get("active_segment")
+                    if (
+                        job.get("state") == "processed"
+                        and owner == "rename"
+                        and operation_id == snapshot.get("operation_id") == report.get("operation_id")
+                        and state == report.get("state")
+                        and snapshot.get("revision") == report.get("revision")
+                        and (segment is None or (
+                            segment.get("owner_plugin_id") == "rename"
+                            and segment.get("role") == "rename"
+                            and segment.get("business_revision") == report.get("revision")
+                        ))
+                    ):
+                        await self._finish_operation(job["job_id"], outcome, operation_id)
+                        return
                     cancelled = {
                         **outcome,
                         "error_code": "external_operation_terminal",
@@ -597,16 +658,7 @@ class RenameFeature:
             return self._inventory_menu(request)
         if command != "rename_config":
             raise FeatureError("not_found", "unknown rename command")
-        result = self.config_wizard.start(request)
-        result["operation"] = self._new_operation(
-            request,
-            state="awaiting_input",
-            stage="config_section",
-            status_text="选择整理配置。",
-            control="exit",
-            kind="config",
-        )
-        return result
+        return retired_config_reply()
 
     async def callback(self, request: dict) -> dict:
         payload = str(request.get("payload") or "")
@@ -614,9 +666,9 @@ class RenameFeature:
             return await self._inventory_callback(request, payload)
         if payload.startswith("metadata:"):
             return await self._metadata_callback(request, payload)
-        return self._decorate_config_result(
-            request, self.config_wizard.callback(request)
-        )
+        if payload.startswith("config:"):
+            return retired_config_reply()
+        raise FeatureError("invalid_callback", "rename callback is invalid")
 
     def _inventory_roots(self) -> list[dict]:
         from .inventory_roots import inventory_roots
@@ -1051,18 +1103,7 @@ class RenameFeature:
                 node["snapshot_id"] = snapshot_id
                 node["snapshot_complete"] = True
                 node["provider"] = "inventory"
-            facts = build_file_facts(
-                file_tree,
-                root_path=root_path,
-                provider="inventory",
-                snapshot_id=snapshot_id,
-            )
-            media_facts = [
-                fact for fact in facts
-                if fact.media_kind in {"video", "subtitle"}
-            ]
-            evidence = [parse_file_evidence(fact) for fact in media_facts]
-            groups = build_provisional_groups(evidence)
+            inventory = group_inventory(file_tree, root_path, snapshot_id)
             node_by_file_id = {
                 self._inventory_item_id(node): node
                 for node in file_tree
@@ -1074,10 +1115,10 @@ class RenameFeature:
                 if not node.get("is_dir")
             }
             fact_by_source = {
-                fact.source_id: fact for fact in media_facts
+                fact.source_id: fact for fact in inventory.media
             }
             unresolved_files = 0
-            for group in groups:
+            for group in inventory.groups:
                 self._raise_if_cancelled(operation_id)
                 if group.status != "ready":
                     unresolved_files += len(group.source_ids)
@@ -1109,6 +1150,7 @@ class RenameFeature:
                     ),
                     "source_path": group_source_path,
                     "resource_name": resource_name,
+                    "inventory_year": next(iter(group.year_hints), None),
                     "file_tree": group_tree,
                     "source_file_id": root_id,
                     "snapshot_id": snapshot_id,
@@ -1122,8 +1164,8 @@ class RenameFeature:
                 "counts": counts,
                 "snapshot_id": snapshot_id,
                 "snapshot_complete": True,
-                "snapshot_file_count": len(facts),
-                "media_files_total": len(media_facts),
+                "snapshot_file_count": len(inventory.facts),
+                "media_files_total": len(inventory.media),
                 "kept_unresolved": unresolved_files,
             })
             keyboard = []
@@ -1139,7 +1181,7 @@ class RenameFeature:
             text = _inventory_ready_text(
                 root_name=str(root.get("name") or "所选目录"),
                 ready_groups=counts["pending"],
-                media_files=len(media_facts),
+                media_files=len(inventory.media),
                 kept_unresolved=unresolved_files,
             )
             await self._report_if_active(
@@ -1189,6 +1231,7 @@ class RenameFeature:
             "download_root": str(item.get("source_path") or ""),
             "final_path": str(item.get("source_path") or ""),
             "resource_name": str(item.get("resource_name") or ""),
+            "inventory_year": item.get("inventory_year"),
             "file_tree": list(item.get("file_tree") or []),
             "snapshot_id": str(item.get("snapshot_id") or ""),
             "snapshot_complete": True,
@@ -1531,6 +1574,7 @@ class RenameFeature:
                     "confirmed metadata candidate could not be resolved",
                 )
             event_payload["media_metadata"] = resolved["media_metadata"]
+            _attach_recovered_context(event_payload, resolved)
             if isinstance(resolved.get("naming_metadata"), dict):
                 event_payload["naming_metadata"] = resolved[
                     "naming_metadata"
@@ -1786,10 +1830,6 @@ class RenameFeature:
         )
 
     async def message(self, request: dict) -> dict:
-        if self.config_wizard.has_session(request):
-            return self._decorate_config_result(
-                request, self.config_wizard.message(request)
-            )
         owner = self._owner_key(request)
         text = str(request.get("text") or "").strip()
         if text.isdigit() and 1 <= int(text) <= 5 and self.jobs:
@@ -1801,18 +1841,7 @@ class RenameFeature:
                 if candidate and candidate.get("state") == "awaiting_metadata":
                     waiting = candidate
             if waiting is None:
-                matches = []
-                for candidate in self.jobs.resumable():
-                    if candidate.get("state") != "awaiting_metadata":
-                        continue
-                    payload = (
-                        (candidate.get("result") or {}).get("event_payload")
-                        or {}
-                    )
-                    if self._owner_key(payload) == owner:
-                        matches.append(candidate)
-                if len(matches) == 1:
-                    waiting = matches[0]
+                waiting = self.jobs.awaiting_metadata_for_owner(*owner)
             if waiting is not None:
                 result = waiting.get("result") or {}
                 token = str(
@@ -2010,13 +2039,32 @@ class RenameFeature:
     async def _prepare_caption(self, payload, event, operation_id):
         """Finish optional sidecar discovery before any Rename file mutation."""
         from .inventory import VIDEO_EXTENSIONS
+        links = bundled_subtitles(event.file_tree)
+        covered = set(links.values())
+        result = {"status": "completed", "added_count": 0, "existing_count": 0, "processed_count": 0, "warnings": [], "needs_rescan": False, "attribution": []}
+
+        def remember_result():
+            payload["caption_result"] = {key: deepcopy(result[key]) for key in ("status", "added_count", "existing_count", "warnings", "attribution")}
+            if links:
+                payload["caption_result"]["retained_count"] = len(links)
+            operation = self.operations.get(operation_id)
+            if operation is not None:
+                operation["caption_result"] = deepcopy(payload["caption_result"])
+
         videos = [
             {key: deepcopy(node[key]) for key in ("path", "name", "relative_path", "file_id", "size", "sha1") if key in node}
             for node in event.file_tree or []
             if isinstance(node, dict) and not node.get("is_dir")
             and PurePosixPath(str(node.get("path") or node.get("relative_path") or node.get("name") or "")).suffix.lower() in VIDEO_EXTENSIONS
         ]
-        if not videos:
+        if links:
+            video_ids = {node.get("file_id") for node in videos}
+            if not covered.issubset(video_ids):
+                raise FeatureError("download_tree_incomplete", "包内字幕对应的视频已变化。")
+            remember_result()
+            if covered == video_ids:
+                return
+        if not videos or not self.config.get("caption_enabled", True):
             return
         source_root = PurePosixPath(str(event.download_root or event.final_path))
         for node in videos:
@@ -2029,17 +2077,16 @@ class RenameFeature:
             fact.absolute_path for fact in build_file_facts(videos, root_path=str(source_root), provider="download", snapshot_id="")
             if parse_file_evidence(fact).content_role == "main"
         }
-        videos = [node for node in videos if node["path"] in main_paths]
+        videos = _caption_videos(
+            [node for node in videos if node["path"] in main_paths],
+            payload.get("media_metadata"),
+        )
+        # Count duplicate episode coordinates before subtracting covered videos.
+        # A duplicate must not become uniquely eligible by removing its sibling.
+        if covered:
+            videos = [node for node in videos if node.get("file_id") not in covered]
         if not videos:
             return
-        result = {"status": "completed", "added_count": 0, "existing_count": 0, "processed_count": 0, "warnings": [], "needs_rescan": False, "attribution": []}
-
-        def remember_result():
-            payload["caption_result"] = {key: deepcopy(result[key]) for key in ("status", "added_count", "existing_count", "warnings", "attribution")}
-            operation = self.operations.get(operation_id)
-            if operation is not None:
-                operation["caption_result"] = deepcopy(payload["caption_result"])
-
         try:
             await self._report_if_active(
                 operation_id, state="running", stage="caption",
@@ -2083,6 +2130,9 @@ class RenameFeature:
             raise
         except FeatureError as exc:
             if exc.code in {"capability_unavailable", "dependent_capability_lost", "not_found", "method_not_allowed"} and not (result["added_count"] or result["existing_count"] or result["processed_count"]):
+                if links:
+                    result["status"] = "disabled"
+                    remember_result()
                 await self._report_if_active(operation_id, state="running", stage="organizing", status_text="正在整理", control="cancel", details={})
                 return
             # A failed request may have uploaded some files before it stopped.
@@ -2103,19 +2153,28 @@ class RenameFeature:
             info = await self._storage_value("get_file_info", root)
             if info and not self._inventory_item_is_dir(info):
                 source = PurePosixPath(root)
-                paths = [root] + [str(source.with_name(f"{source.stem}.{language}.{extension}")) for language in ("chi", "cht") for extension in ("srt", "ass", "vtt", "ssa")]
+                paths = [str(source.with_name(f"{source.stem}.{language}.{extension}")) for language in ("chi", "cht") for extension in ("srt", "ass", "vtt", "ssa")]
+                try:
+                    sidecars = await self._storage_value("get_file_info_batch", paths)
+                except (AttributeError, NotImplementedError, FeatureError) as exc:
+                    if isinstance(exc, FeatureError) and exc.code not in {"method_not_allowed", "not_found", "unimplemented"}:
+                        raise
+                    sidecars = {path: await self._storage_value("get_file_info", path) for path in paths}
+                if not isinstance(sidecars, dict) or any(path not in sidecars for path in paths):
+                    raise FeatureError("invalid_response", "subtitle refresh batch is missing requested paths")
                 tree = []
-                for path in paths:
-                    item = await self._storage_value("get_file_info", path)
+                for path in [root, *paths]:
+                    item = info if path == root else sidecars[path]
                     if item and not self._inventory_item_is_dir(item):
                         tree.append({**item, "name": PurePosixPath(path).name, "relative_path": PurePosixPath(path).name, "path": path, "is_dir": False, "file_id": self._inventory_item_id(item), "size": self._inventory_item_size(item)})
             else:
                 tree = await self._inventory_file_tree(info or {}, root, max_nodes=20000)
             # An old immutable download snapshot cannot describe the new sidecars.
             # This strict scan provides the replacement evidence for this run.
-            event.file_tree = tree
             from .processor import validate_inline_tree
             validate_inline_tree(tree, root_path=root, max_nodes=20000)
+            restore_bundled_subtitles(event.file_tree, tree, links)
+            event.file_tree = tree
             event.caption_tree_verified = True
             event.snapshot_verified = False
             event.file_tree_transport = "inline_v1"
@@ -2201,11 +2260,14 @@ class RenameFeature:
                             "file tree did not provide an evidence-bound "
                             "metadata query",
                         )
+                    query = probe["identity_query"]
+                    if payload.get("provider") == "inventory":
+                        query = inventory_query(query, payload.get("inventory_year"))
                     resolved = await self.host.call_capability(
                         "media.search",
                         "resolve_metadata",
                         {
-                            "query": probe["identity_query"],
+                            "query": query,
                             "probe": probe,
                         },
                         deadline=float(self.config.get("metadata_timeout") or 120),
@@ -2236,6 +2298,7 @@ class RenameFeature:
                         )
                     public_contract = recovered_contract
                     payload["media_metadata"] = deepcopy(public_contract)
+                    _attach_recovered_context(payload, resolved)
                     payload.pop("naming_metadata", None)
                     metadata = attach_media_metadata_v2({}, public_contract)
                     naming_metadata = naming_identity_from_v2(public_contract)
@@ -2329,7 +2392,9 @@ class RenameFeature:
             event.file_tree = await asyncio.to_thread(_event_file_tree, event)
             payload["file_tree"] = event.file_tree
             payload["snapshot_complete"] = True
-            if metadata and not is_inventory and self.config.get("caption_enabled", True):
+            if metadata and not is_inventory and (
+                self.config.get("caption_enabled", True) or any("bundled_video_id" in item for item in event.file_tree)
+            ):
                 await self._prepare_caption(payload, event, operation_id)
             if operation_id:
                 operation_state["thread_started"] = True
@@ -2792,89 +2857,9 @@ class RenameFeature:
                 return self._quarantine_legacy_processed(job_id, outcome)
             self._prepare_terminal_outcome(job_id, outcome, operation_id)
         facts = self._terminal_facts(job_id, outcome)
-        cleanup_complete = facts["cleanup_complete"]
-        organized = facts["organized"]
         complete = facts["complete"]
-        partial_completed = facts["partial_completed"]
-        terminal_job_state = facts["terminal_job_state"]
         if operation_id:
-            stored_terminal = outcome.get("terminal_operation_report")
-            if stored_terminal is not None and not isinstance(stored_terminal, dict):
-                raise FeatureError(
-                    "invalid_terminal_report",
-                    "persisted rename terminal report is invalid",
-                )
-            if not outcome.get("terminal_report_delivered"):
-                terminal_response = await self.host.report_operation(
-                    stored_terminal
-                )
-                if not (
-                    isinstance(terminal_response, dict)
-                    and terminal_response.get("accepted") is True
-                    and str(terminal_response.get("operation_id") or "")
-                    == operation_id
-                    and int(terminal_response.get("revision") or 0)
-                    == int(stored_terminal.get("revision") or 0)
-                ):
-                    raise FeatureError(
-                        "terminal_response_conflict",
-                        "Host did not confirm the exact rename terminal receipt",
-                    )
-                outcome["terminal_report_delivered"] = True
-                if self.jobs:
-                    self.jobs.update(job_id, "processed", outcome)
-            if not bool(outcome.get("terminal_stage_sealed")):
-                if not organized:
-                    stage_text = outcome.get("message") or "媒体整理未满足完整成功条件。"
-                elif cleanup_complete:
-                    file_results = dict(outcome.get("file_results") or {})
-                    stage_text = _organization_status_text(
-                        int(file_results.get("media_files_total") or 0),
-                        completed=True,
-                        folder_name=_organization_folder_name(
-                            str(outcome.get("final_path") or "")
-                        ),
-                        kept_unresolved=int(
-                            file_results.get("kept_unresolved") or 0
-                        ),
-                    )
-                else:
-                    stage_text = (
-                        "已整理，但源目录清理未完成。\n"
-                        f"目标目录：{outcome.get('final_path') or ''}"
-                    )
-                if organized and outcome.get("file_results"):
-                    stage_text += "\n" + _file_result_summary(outcome["file_results"])
-                stage_text += _caption_completion_note(outcome)
-                for attempt in range(3):
-                    try:
-                        seal_response = await self.host.seal_operation_segment(
-                            operation_id,
-                            "rename",
-                            deadline=45,
-                        )
-                    except Exception as exc:
-                        if (
-                            _ambiguous_milestone_error(exc)
-                            and attempt < 2
-                        ):
-                            await asyncio.sleep(0.25 * (2 ** attempt))
-                            continue
-                        raise
-                    if isinstance(seal_response, dict) and (
-                        seal_response.get("accepted") is True
-                        or seal_response.get("duplicate") is True
-                        or seal_response.get("state") == "sealed"
-                    ):
-                        break
-                    raise FeatureError(
-                        "stage_seal_failed",
-                        "Host did not seal the completed rename stage",
-                    )
-                outcome["terminal_stage_sealed"] = True
-                if self.jobs:
-                    self.jobs.update(job_id, "processed", outcome)
-            terminal_report = deepcopy(stored_terminal)
+            terminal_report = outcome["terminal_operation_report"]
             terminal_details = terminal_report.get("details")
             if not isinstance(terminal_details, dict):
                 terminal_details = {}
@@ -2894,53 +2879,48 @@ class RenameFeature:
                     "terminal_report_conflict",
                     "persisted rename terminal report conflicts with the job result",
                 )
+            if not outcome.get("terminal_report_delivered"):
+                response = await self.host.report_operation(deepcopy(terminal_report))
+                if not (
+                    isinstance(response, dict)
+                    and response.get("accepted") is True
+                    and response.get("operation_id") == operation_id
+                    and response.get("revision") == terminal_revision
+                    and response.get("state") == terminal_report["state"]
+                ):
+                    raise FeatureError(
+                        "terminal_response_conflict",
+                        "Host did not confirm the exact rename terminal receipt",
+                    )
+                outcome["terminal_report_delivered"] = True
+                if self.jobs:
+                    self.jobs.update(job_id, "processed", outcome)
+            if not outcome.get("terminal_stage_sealed"):
+                for attempt in range(3):
+                    try:
+                        seal_response = await self.host.seal_operation_segment(
+                            operation_id,
+                            "rename",
+                            deadline=45,
+                        )
+                    except Exception as exc:
+                        if (
+                            _ambiguous_milestone_error(exc)
+                            and attempt < 2
+                        ):
+                            await asyncio.sleep(0.25 * (2 ** attempt))
+                            continue
+                        raise
+                    if segment_sealed(seal_response):
+                        break
+                    raise FeatureError(
+                        "stage_seal_failed",
+                        "Host did not seal the completed rename stage",
+                    )
+                outcome["terminal_stage_sealed"] = True
             operation = self.operations.get(operation_id)
-            if operation is None:
-                operation = {
-                    "kind": "organization",
-                    "job_id": str(job_id),
-                    "cancel_event": threading.Event(),
-                    "journal": RenameOperationJournal(),
-                }
-                self.operations[operation_id] = operation
-            operation.update(deepcopy(terminal_report))
-            response = {
-                "accepted": True,
-                "operation_id": operation_id,
-                "state": terminal_report.get("state"),
-                "revision": terminal_revision,
-            }
-            response_matches = False
-            if isinstance(response, dict) and response.get("accepted") is True:
-                try:
-                    response_revision = int(response.get("revision") or 0)
-                except (TypeError, ValueError):
-                    response_revision = 0
-                response_matches = (
-                    str(response.get("operation_id") or "") == operation_id
-                    and str(response.get("state") or "")
-                    == str(terminal_report.get("state") or "")
-                    and response_revision == terminal_revision
-                )
-            if not response_matches:
-                operation = self.operations.get(operation_id)
-                if operation is not None:
-                    operation.update({
-                        "state": "interrupted",
-                        "status_text": "Host 未接受当前 Feature 的任务所有权。",
-                        "control": "",
-                        "next_plugin_id": "",
-                    })
-                raise FeatureError(
-                    "terminal_response_conflict",
-                    "Host did not confirm the exact rename terminal receipt",
-                )
-        if self.jobs:
-            self.jobs.update(
-                job_id,
-                terminal_job_state,
-                outcome,
-            )
+            if operation is not None:
+                operation.update(deepcopy(terminal_report))
         return await self._complete_published_job(job_id, outcome)
 
     async def _complete_published_job(self, job_id, outcome):
@@ -3203,7 +3183,6 @@ class RenameFeature:
 
         owner = (operation["chat_id"], operation["user_id"])
         if action == "exit" and operation.get("state") == "awaiting_input":
-            self.config_wizard.sessions.pop(owner, None)
             inventory_session = self.inventory_sessions.pop(owner, None)
             if inventory_session:
                 cancel_event = operation.get("cancel_event")
@@ -3331,46 +3310,12 @@ class RenameFeature:
             "completed", "cancelled", "rolled_back",
             "partially_rolled_back", "failed", "handed_off",
         }
+        operations = (self.operations.get(requested),) if requested else self.operations.values()
         return {"operations": [
             self._operation_view(operation)
-            for operation_id, operation in self.operations.items()
-            if operation.get("state") not in terminal
-            and (not requested or requested == operation_id)
+            for operation in operations
+            if operation and operation.get("state") not in terminal
         ]}
-
-    def _decorate_config_result(self, request, result):
-        owner = self._owner_key(request)
-        operation = self._operation_for_owner(owner)
-        if operation is None:
-            return result
-        session = result.get("session") if isinstance(result, dict) else None
-        if "config_patch" in result:
-            view = self._advance_operation(
-                operation["operation_id"],
-                state="running",
-                stage="config_apply",
-                status_text="正在保存整理配置。",
-                control="cancel",
-            )
-        elif isinstance(session, dict) and session.get("state") == "open":
-            wizard_session = self.config_wizard.sessions.get(owner) or {}
-            view = self._advance_operation(
-                operation["operation_id"],
-                state="awaiting_input",
-                stage=f"config_{wizard_session.get('stage') or 'input'}",
-                status_text="输入整理配置。",
-                control="exit",
-            )
-        else:
-            view = self._advance_operation(
-                operation["operation_id"],
-                state="cancelled",
-                stage="config_cancelled",
-                status_text="已退出整理配置。",
-                control="",
-            )
-        result["operation"] = view
-        return result
 
     def _new_operation(
         self, request, *, state, stage, status_text, control, kind

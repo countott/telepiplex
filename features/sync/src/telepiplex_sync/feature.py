@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import threading
+import time
 import uuid
 from pathlib import Path
 
 from telepiplex_plugin_sdk import FeatureError
+from telepiplex_plugin_sdk.operation_cache import OperationCache
 
 from .adapters.fanart import FanartAdapter
 from .adapters.plex import PlexAdapter
@@ -52,7 +54,7 @@ class SyncFeature:
         self.runtime = None
         self.loop = None
         self._service_lock = asyncio.Lock()
-        self.operations = {}
+        self.operations = OperationCache(on_evict=self._forget_operation)
         self.owner_operations = {}
         self.job_operation_ids = {}
         self.interrupted_job_ids = self.jobs.mark_incomplete_interrupted()
@@ -361,6 +363,7 @@ class SyncFeature:
 
         selected = payload.split(":", 1)[1]
         libraries = await asyncio.to_thread(service.list_libraries)
+        validated_at = time.monotonic()
         libraries = [
             dict(library)
             for library in libraries
@@ -403,7 +406,7 @@ class SyncFeature:
         operation_id = operation["operation_id"]
         task_id = f"plex-scan-{operation_id}"
         task = self.runtime.spawn(
-            self._run_manual_scan(operation_id, library_ids),
+            self._run_manual_scan(operation_id, library_ids, service, libraries, validated_at),
             task_id=task_id,
         )
         self.operations[operation_id].update({
@@ -418,14 +421,25 @@ class SyncFeature:
             "operation": operation,
         }
 
-    async def _run_manual_scan(self, operation_id, library_ids):
+    async def _run_manual_scan(self, operation_id, library_ids, validated_service, libraries, validated_at):
         try:
             service = await self._ensure_service()
-            result = await asyncio.to_thread(
-                service.scan_libraries,
-                library_ids,
-                should_cancel=lambda: self._is_cancelled(operation_id),
-            )
+            def scan():
+                def cancelled():
+                    return self._is_cancelled(operation_id)
+
+                # Only the click-time snapshot can be reused. A delayed worker
+                # revalidates without expanding the set the user confirmed.
+                if isinstance(service, LibrarySyncService):
+                    if service is not validated_service:
+                        raise PlexOperationCancelled("Plex service changed")
+                    ids = library_ids if library_ids is not None else [lib["id"] for lib in libraries]
+                    if time.monotonic() - validated_at <= 1:
+                        return service.scan_validated_libraries(libraries, ids, should_cancel=cancelled)
+                    return service.scan_libraries(ids, should_cancel=cancelled)
+                return service.scan_libraries(library_ids, should_cancel=cancelled)
+
+            result = await asyncio.to_thread(scan)
             self._raise_if_cancelled(operation_id)
             failed = list(result.get("failed") or [])
             succeeded = list(result.get("succeeded") or [])
@@ -1210,13 +1224,13 @@ class SyncFeature:
 
     async def operation_snapshot(self, request: dict) -> dict:
         requested = str(request.get("operation_id") or "")
+        operations = [self.operations.get(requested)] if requested else self.operations.values()
         return {"operations": [
             self._operation_view(operation)
-            for operation_id, operation in self.operations.items()
-            if operation.get("state") not in {
+            for operation in operations
+            if operation and operation.get("state") not in {
                 "completed", "cancelled", "failed", "interrupted"
             }
-            and (not requested or requested == operation_id)
         ]}
 
     async def _cancel_owner_interaction(self, request, action):
@@ -1299,6 +1313,14 @@ class SyncFeature:
         self.operations[operation_id] = operation
         self.owner_operations[owner] = operation_id
         return self._operation_view(operation)
+
+    def _forget_operation(self, operation_id, operation):
+        owner = (operation["chat_id"], operation["user_id"])
+        if self.owner_operations.get(owner) == operation_id:
+            self.owner_operations.pop(owner)
+        for job_id, current in tuple(self.job_operation_ids.items()):
+            if current == operation_id:
+                self.job_operation_ids.pop(job_id)
 
     def _operation_for_owner(self, owner):
         operation_id = self.owner_operations.get(owner)

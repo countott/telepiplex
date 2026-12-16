@@ -680,10 +680,12 @@ def _deterministic_episode_plan(media_metadata: dict, file_tree: list[dict]):
             (item["season_number"], item["episode_number"]): item["source"]
             for item in observed["episode_map"]
         }
+        by_video_id = {node["file_id"]: key for key, node in mapped.items() if node.get("file_id")}
         subtitle_map = []
         subtitle_mapping_incomplete = False
         for item in collect_subtitle_evidence(file_tree):
-            marker = item.get("episode_key")
+            marker = (by_video_id.get(item["bundled_video_id"]) if item.get("bundled_video_id")
+                      else item.get("episode_key"))
             if marker is None or marker not in mapped:
                 subtitle_mapping_incomplete = True
                 continue
@@ -1101,6 +1103,7 @@ def _attempt_media_auto_rename(event: DownloadCompletedEvent, naming_metadata):
         target_dir=target_path,
         target_stem=Path(plan.file_name).stem,
         file_tree=file_tree,
+        main_video_id=(main_video or {}).get("file_id"),
     )
     operations.extend(subtitle_plan["operations"])
     file_first = process_file_first_media(

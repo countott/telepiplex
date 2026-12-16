@@ -153,6 +153,10 @@ class PluginSupervisor:
         self._instances[instance_id] = process
         try:
             await self._launch_once(process)
+        except asyncio.CancelledError:
+            await self._terminate_child(process)
+            self._instances.pop(instance_id, None)
+            raise
         except Exception as exc:
             await self._terminate_child(process)
             self._instances.pop(instance_id, None)

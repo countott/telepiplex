@@ -1,9 +1,37 @@
 from __future__ import annotations
 
+from copy import deepcopy
 import json
 import sqlite3
 import time
 from pathlib import Path
+
+
+def _stored_result(result):
+    """Store shared details on the organization receipt, preserving both API views."""
+    summary = result.get("file_results")
+    payload = result.get("event_payload")
+    receipt = payload.get("organization_result") if isinstance(payload, dict) else None
+    if (isinstance(summary, dict) and isinstance(receipt, dict)
+            and isinstance(summary.get("files"), list) and summary["files"]
+            and "_files_from_receipt" not in summary
+            and summary["files"] == receipt.get("files")):
+        compact = dict(summary)
+        del compact["files"]
+        compact["_files_from_receipt"] = True
+        return {**result, "file_results": compact}
+    return result
+
+
+def _decode_job(row):
+    if row is None:
+        return None
+    result = json.loads(row["result_json"])
+    summary = result.get("file_results")
+    if isinstance(summary, dict) and summary.get("_files_from_receipt") is True:
+        summary["files"] = deepcopy(result["event_payload"]["organization_result"]["files"])
+        del summary["_files_from_receipt"]
+    return {"job_id": row["job_id"], "state": row["state"], "result": result}
 
 
 class RenameJobStore:
@@ -15,13 +43,14 @@ class RenameJobStore:
                 job_id TEXT PRIMARY KEY, state TEXT NOT NULL,
                 result_json TEXT NOT NULL DEFAULT '{}', updated_at REAL NOT NULL
             )""")
+            db.execute("CREATE INDEX IF NOT EXISTS rename_jobs_state_updated ON rename_jobs(state, updated_at)")
             db.execute("UPDATE rename_jobs SET state='failed' WHERE state='processing'")
 
     def get(self, job_id):
         with sqlite3.connect(self.path) as db:
             db.row_factory = sqlite3.Row
             row = db.execute("SELECT * FROM rename_jobs WHERE job_id=?", (str(job_id),)).fetchone()
-        return None if not row else {"job_id": row["job_id"], "state": row["state"], "result": json.loads(row["result_json"])}
+        return _decode_job(row)
 
     def claim(self, job_id):
         with sqlite3.connect(self.path) as db:
@@ -51,39 +80,50 @@ class RenameJobStore:
             return cursor.rowcount == 1
 
     def update(self, job_id, state, result):
+        encoded = json.dumps(_stored_result(result or {}), ensure_ascii=False, sort_keys=True)
         with sqlite3.connect(self.path) as db:
-            db.execute("UPDATE rename_jobs SET state=?, result_json=?, updated_at=? WHERE job_id=?", (str(state), json.dumps(result or {}, ensure_ascii=False, sort_keys=True), time.time(), str(job_id)))
-        return self.get(job_id)
+            cursor = db.execute("UPDATE rename_jobs SET state=?, result_json=?, updated_at=? WHERE job_id=?",
+                                (str(state), encoded, time.time(), str(job_id)))
+        if not cursor.rowcount:
+            return None
+        return {"job_id": str(job_id), "state": str(state), "result": result or {}}
 
     def find_awaiting_metadata(self, selector):
         """Resolve either a legacy job id or a durable short callback token."""
         selector = str(selector or "")
-        exact = self.get(selector)
-        if exact and exact.get("state") == "awaiting_metadata":
-            return exact
+        if not selector:
+            return None
         with sqlite3.connect(self.path) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute(
-                "SELECT job_id FROM rename_jobs "
-                "WHERE state='awaiting_metadata' ORDER BY updated_at"
+                "SELECT * FROM rename_jobs WHERE state='awaiting_metadata' "
+                "AND (job_id=? OR json_extract(result_json, '$.metadata_callback_token')=?) "
+                "ORDER BY job_id=? DESC LIMIT 2", (selector, selector, selector)
             ).fetchall()
-        matches = []
-        for row in rows:
-            job = self.get(row["job_id"])
-            result = (job or {}).get("result") or {}
-            if str(result.get("metadata_callback_token") or "") == selector:
-                matches.append(job)
-        return matches[0] if len(matches) == 1 else None
+        if rows and (len(rows) == 1 or rows[0]["job_id"] == selector):
+            return _decode_job(rows[0])
+        return None
+
+    def awaiting_metadata_for_owner(self, chat_id, user_id):
+        with sqlite3.connect(self.path) as db:
+            db.row_factory = sqlite3.Row
+            rows = db.execute(
+                "SELECT * FROM rename_jobs WHERE state='awaiting_metadata' "
+                "AND CAST(json_extract(result_json,'$.event_payload.chat_id') AS INTEGER)=? "
+                "AND CAST(json_extract(result_json,'$.event_payload.user_id') AS INTEGER)=? LIMIT 2",
+                (chat_id, user_id),
+            ).fetchall()
+        return _decode_job(rows[0]) if len(rows) == 1 else None
 
     def resumable(self):
         with sqlite3.connect(self.path) as db:
             db.row_factory = sqlite3.Row
             rows = db.execute(
-                "SELECT job_id FROM rename_jobs "
+                "SELECT * FROM rename_jobs "
                 "WHERE state IN ("
                 "'awaiting_metadata', 'resolving_metadata', 'ready_metadata', "
                 "'processed', 'published'"
                 ") "
                 "ORDER BY updated_at"
             ).fetchall()
-        return [self.get(row["job_id"]) for row in rows]
+        return [_decode_job(row) for row in rows]

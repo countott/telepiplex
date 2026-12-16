@@ -1670,6 +1670,14 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             )
 
         self.feature.indexer_search = search_indexer
+        ranked_sizes = []
+        original_update = self.feature._update_release_results
+
+        def observe_update(plan, items, contract):
+            ranked_sizes.append(len(items))
+            return original_update(plan, items, contract)
+
+        self.feature._update_release_results = observe_update
         self.feature.release_rank = lambda items, limit: sorted(
             items,
             key=lambda item: int(item.get("seeders") or 0),
@@ -1699,6 +1707,8 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         first_release_id = first_callback.rsplit(":", 1)[-1]
 
         result = await task
+        self.assertEqual(ranked_sizes, sorted(set(ranked_sizes)))
+        self.assertEqual(ranked_sizes[-1], 2)
 
         self.assertEqual(
             [item["indexer"] for item in stored["results"]],
@@ -2669,9 +2679,8 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("先完成或退出", result["actions"][0]["text"])
         self.assertIn(owner, self.feature.awaiting_queries)
-        self.assertFalse(self.feature.config_wizard.has_session({
-            "chat_id": owner[0], "user_id": owner[1],
-        }))
+        self.assertNotIn("operation", result)
+        self.assertNotIn("config_patch", result)
 
     def test_legacy_query_accepts_a_confirmed_numeric_title(self):
         plan = search_plan()
@@ -3114,6 +3123,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         stored["deferred_contract"] = deferred
         stored["deferred_enrichment_task"] = completed
 
+        stored["private_confirmed_contract"]["identity"]["original_language"] = "en"
         selected_title = stored["release_by_id"][release_id]["title"]
         await self.feature._submit_release(
             plan_id,
@@ -3125,6 +3135,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         payload = self.host.calls[-1][2]
         self.assertEqual(payload["media_metadata"], frozen)
         self.assertEqual(payload["release"]["title"], selected_title)
+        self.assertEqual(payload["subtitle_context"]["original_language"], "en")
 
     async def test_submit_release_never_waits_for_running_deferred_contract(self):
         plan_id = await self._prepare_search()
@@ -6822,6 +6833,9 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
                     "payload": {"query": "黑暗荣耀", "probe": probe},
                 })
                 decision = resolved["media_metadata"]["scope"]
+                self.assertEqual(sorted(resolved["matched_episodes"]), sorted(
+                    [item["season_number"], item["episode_number"]] for item in probe["observed_episodes"]
+                ))
                 self.assertEqual(
                     (
                         decision["kind"],
@@ -6830,6 +6844,14 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
                     ),
                     expected,
                 )
+
+        probe = {"content_shape": "season_pack", "observed_episodes": [
+            {"season_number": 2, "episode_number": n} for n in (3, 99)
+        ]}
+        result = await self.feature.metadata_capability({
+            "method": "resolve_metadata", "payload": {"query": "黑暗荣耀", "probe": probe},
+        })
+        self.assertEqual(result["matched_episodes"], [[2, 3]])
 
     async def test_metadata_capability_freezes_one_hundred_years_s02_titles(self):
         from telepiplex_search.adapters import douban
@@ -7115,12 +7137,12 @@ class FeatureSourceContractTest(unittest.TestCase):
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(manifest["version"], "2.13.0")
+        self.assertEqual(manifest["version"], "2.15.0")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
-        self.assertEqual(project["project"]["version"], "2.13.0")
+        self.assertEqual(project["project"]["version"], "2.15.0")
         self.assertEqual(
             project["project"]["dependencies"][0],
-            "telepiplex-plugin-sdk==2.5.0",
+            "telepiplex-plugin-sdk==2.5.1",
         )
 
     def test_default_config_enables_free_and_configured_sources(self):
@@ -7151,14 +7173,14 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/search-2.13.0.tpx", source)
+        self.assertIn("/tmp/search-2.15.0.tpx", source)
         self.assertIn("豆瓣", source)
         self.assertIn("用户确认", source)
         self.assertIn("不调用 AI", source)
         self.assertIn("Wikipedia", source)
         self.assertIn("TVDB", source)
         self.assertIn("Rename", source)
-        self.assertNotIn("dist/search-2.13.0.tpx", source)
+        self.assertNotIn("dist/search-2.15.0.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

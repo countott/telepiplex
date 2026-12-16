@@ -307,21 +307,30 @@ async def plugin_command(update, context):
 
 
 async def _show_feature_overview(message, manager):
-    statuses = manager.doctor()
+    statuses = []
     rows = []
     updates = []
     candidates = []
     catalog_errors = []
-    if statuses:
-        try:
-            updates = await manager.available_updates()
-        except Exception as exc:
-            catalog_errors.append(str(
-                getattr(exc, "code", "catalog_unavailable")
-            ))
     try:
-        candidates = await manager.available_plugins()
+        options = {}
+        if callable(getattr(manager, "overview_statuses", None)):
+            snapshot = await manager.catalog_snapshot()
+            statuses = manager.overview_statuses(snapshot)
+            options["snapshot"] = snapshot
+        else:
+            statuses = manager.doctor()
+        if statuses:
+            try:
+                updates = await manager.available_updates(**options)
+            except Exception as exc:
+                catalog_errors.append(str(
+                    getattr(exc, "code", "catalog_unavailable")
+                ))
+        candidates = await manager.available_plugins(**options)
     except Exception as exc:
+        if not statuses:
+            statuses = manager.doctor()
         catalog_errors.append(str(
             getattr(exc, "code", "catalog_unavailable")
         ))
@@ -556,6 +565,13 @@ async def dynamic_command_gateway(update, context):
         return
     router = context.application.bot_data.get(ROUTER_KEY)
     route = router.command_route(command) if router is not None else None
+    from app.runtime.config_settings import SHORTCUTS
+    plugin = SHORTCUTS.get(command)
+    if plugin and (route is None or route.plugin_id == plugin):
+        manager = context.application.bot_data.get(MANAGER_KEY)
+        if getattr(manager, "central_config_enabled", False) is True:
+            from app.handlers.settings_editor import open_module
+            return await open_module(update, context, manager, plugin)
     if route is None:
         return
     settings_dispatch = False
@@ -665,6 +681,15 @@ async def dynamic_callback_gateway(update, context):
         namespace, separator, payload = data.partition(":")
         if not separator:
             return
+        if payload.startswith("config:"):
+            from app.runtime.config_settings import HOST_MODULES
+            manager = context.application.bot_data.get(MANAGER_KEY)
+            if namespace in HOST_MODULES and getattr(manager, "central_config_enabled", False) is True:
+                if data == encoded_data:
+                    await query.answer(text="旧配置按钮已失效，请打开 /config。")
+                else:
+                    await release_claim()
+                return
         if data != encoded_data and (data == "search:exit" or data.startswith("search:cancel:")):
             # Only an authenticated, currently claimed button can end a search.
             exit_record = coordinator.active(update.effective_chat.id, update.effective_user.id)

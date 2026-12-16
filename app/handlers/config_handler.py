@@ -17,6 +17,7 @@ from app.handlers.shared_config_handler import (
     CONFIG_SHARED, clear_host_draft, host_draft, shared_config_callback, shared_config_message,
 )
 from app.runtime.command_catalog import HOST_RESERVED_COMMANDS
+from app.runtime.config_settings import HOST_MODULES, SHORTCUTS
 
 
 CONFIG_SELECT_PLUGIN = 80
@@ -67,6 +68,7 @@ async def _show_config_menu(update, context, *, edit: bool):
             await update.effective_message.reply_text(text)
         return ConversationHandler.END
 
+    central = getattr(manager, "central_config_enabled", False) is True
     plugin_ids = []
     lines = []
     for status in manager.doctor():
@@ -85,7 +87,8 @@ async def _show_config_menu(update, context, *, edit: bool):
             }
         version = str(state.get("version") or status.get("version") or "-")
         lines.append(f"• {plugin_id} {version}（{_state_label(state)}）")
-        if state.get("configurable"):
+        if state.get("configurable") or (central and plugin_id in HOST_MODULES and
+                                         state.get("state") in {"route_unavailable", "invalid_config"}):
             plugin_ids.append(plugin_id)
 
     clear_config_session(update, context)
@@ -99,11 +102,12 @@ async def _show_config_menu(update, context, *, edit: bool):
     rows = [
         [InlineKeyboardButton(
             f"配置 {plugin_id}",
-            callback_data=f"host-config-plugin:{index}",
+            callback_data=(f"host-config-direct:{plugin_id}" if central and plugin_id in HOST_MODULES
+                           else f"host-config-plugin:{index}"),
         )]
         for index, plugin_id in enumerate(plugin_ids)
     ]
-    if getattr(manager, "central_config_enabled", False) is True:
+    if central:
         rows.insert(0, [InlineKeyboardButton(
             "基础配置、目录与迁移诊断", callback_data="host-config-shared:open",
         )])
@@ -143,16 +147,26 @@ def _callback_index(data: str) -> int:
     return index
 
 
-async def _dispatch_config(plugin_id: str, update, context):
+async def _dispatch_config(plugin_id: str, update, context, *, authorize=False):
     manager = context.application.bot_data.get(MANAGER_KEY)
     router = context.application.bot_data.get(ROUTER_KEY)
+    if not authorize and plugin_id in HOST_MODULES and getattr(manager, "central_config_enabled", False) is True:
+        from app.handlers.settings_editor import open_module
+        return await open_module(update, context, manager, plugin_id)
     clear_config_session(update, context)
     try:
-        state = manager.config_state(plugin_id)
         route = router.plugin_route(plugin_id) if router is not None else None
-        command = str(state.get("command") or "")
-        if not state.get("configurable") or route is None or not command:
-            raise RuntimeError(state.get("error_code") or "config_unavailable")
+        if authorize:
+            if plugin_id != "download" or route is None or not any(
+                item.name == "auth" for item in route.manifest.commands
+            ):
+                raise RuntimeError("authorization_unavailable")
+            command = "auth"
+        else:
+            state = manager.config_state(plugin_id)
+            command = str(state.get("command") or "")
+            if not state.get("configurable") or route is None or not command:
+                raise RuntimeError(state.get("error_code") or "config_unavailable")
         start_feature_settings(update, context, plugin_id)
         epoch = settings_epoch(context, update)
         result = await route.client.request(
@@ -160,7 +174,7 @@ async def _dispatch_config(plugin_id: str, update, context):
             {
                 "command": command,
                 "args": [],
-                "text": "/config",
+                "text": "/auth" if authorize else "/config",
                 "user_id": update.effective_user.id,
                 "chat_id": update.effective_chat.id,
                 "update_id": getattr(update, "update_id", None),
@@ -171,7 +185,7 @@ async def _dispatch_config(plugin_id: str, update, context):
         await deliver_feature_result(update, context, route, result, epoch, settings_dispatch=True)
     except Exception:
         await update.callback_query.edit_message_text(
-            "配置向导暂时不可用。"
+            "115 授权暂时不可用，请确认 Download 正在运行。" if authorize else "配置向导暂时不可用。"
         )
     if host_draft(update, context):
         return CONFIG_SHARED
@@ -239,6 +253,7 @@ def register_feature_config_handlers(application):
         handler = ConversationHandler(
             entry_points=[
                 CommandHandler("config", config_command),
+                CommandHandler(tuple(SHORTCUTS), switch_to_feature),
                 CallbackQueryHandler(shared_config_callback, pattern=r"^host-config-shared:(?:go:|e:|open$)"),
                 CallbackQueryHandler(config_open_callback, pattern=r"^host-config-open$"),
                 CallbackQueryHandler(

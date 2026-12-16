@@ -7,6 +7,8 @@ from pathlib import PurePosixPath
 import re
 import unicodedata
 
+from telepiplex_plugin_sdk import FeatureError
+
 from .media_naming import parse_episode_marker, sanitize_target_name
 
 
@@ -19,6 +21,42 @@ _BARE_EPISODE = re.compile(
     r"(?i)^(?:E|EP|Episode[ ._-]*)?(\d{1,4})(?=$|[ ._\-])"
 )
 SUBTITLE_FILENAME_LANGUAGE = "chi"
+
+
+def bundled_subtitles(tree):
+    """Return only Download's verified links, never infer coverage from filename tags."""
+    links = {}
+    for item in tree or ():
+        if "bundled_video_id" not in item:
+            continue
+        video_id = item["bundled_video_id"]
+        if (item.get("is_dir") or not item.get("file_id") or not isinstance(video_id, str)
+                or item.get("language_code") != "chi" or not video_id
+                or PurePosixPath(item.get("path") or "").suffix.lower() not in {".srt", ".ssa", ".ass"}
+                or not re.fullmatch(r"[a-fA-F0-9]{40}", str(item.get("sha1") or ""))):
+            raise FeatureError("download_tree_incomplete", "包内字幕缺少有效文件证据。")
+        links[item["file_id"]] = video_id
+    return links
+
+
+def restore_bundled_subtitles(original, refreshed, links):
+    """Rebind retained subtitles only if both sides survived a post-upload scan."""
+    if not links:
+        return
+    by_id = {node["file_id"]: node for node in refreshed}
+    watched = set(links) | set(links.values())
+    for node in original:
+        identity = node.get("file_id")
+        if identity not in watched:
+            continue
+        current = by_id.get(identity)
+        if (not current or current["is_dir"] or current["path"] != node["path"]
+                or str(current.get("size")) != str(node.get("size"))
+                or str(current.get("sha1") or current.get("sha") or current.get("file_sha1") or "").lower()
+                != str(node.get("sha1") or "").lower()):
+            raise FeatureError("download_tree_incomplete", "补字幕后包内字幕或对应视频发生变化，已停止整理。")
+        if identity in links:
+            current.update(bundled_video_id=links[identity], language_code="chi", sha1=node["sha1"])
 
 
 def subtitle_language(node: dict) -> str:
@@ -154,22 +192,14 @@ def _plan_subtitles(
     *,
     grouping_key,
 ) -> tuple[list[tuple[dict, int]], list[str]]:
-    kept = [
-        item["relative_path"]
-        for item in evidence
-        if grouping_key(item) is None
-    ]
-    eligible = [
-        item for item in evidence
-        if grouping_key(item) is not None
-    ]
+    kept = []
     grouped = defaultdict(list)
-    for item in eligible:
-        grouped[(
-            grouping_key(item),
-            item["extension"],
-            _filename_language(item),
-        )].append(item)
+    for item in evidence:
+        key = grouping_key(item)
+        if key is None:
+            kept.append(item["relative_path"])
+        else:
+            grouped[(key, item["extension"], _filename_language(item))].append(item)
 
     planned = []
     for key in sorted(grouped, key=lambda value: str(value)):
@@ -186,12 +216,17 @@ def build_series_subtitle_plan(
     file_tree: list[dict],
     allowed_targets: set[tuple[int, int]] | None = None,
     episode_assignments: dict[str, tuple[int, int]] | None = None,
+    video_targets: dict[str, tuple[int, int]] | None = None,
 ) -> dict:
     assignments = episode_assignments or {}
     evidence = collect_subtitle_evidence(file_tree)
     for item in evidence:
         assigned = assignments.get(item["relative_path"])
-        if assigned is not None:
+        if item.get("bundled_video_id"):
+            # Follow the final video assignment, including corrections to a
+            # release's episode numbering. Never remap by subtitle name alone.
+            item["episode_key"] = (video_targets or {}).get(item["bundled_video_id"])
+        elif assigned is not None:
             item["episode_key"] = assigned
         if (
             item["episode_key"] is not None
@@ -244,11 +279,12 @@ def build_movie_subtitle_plan(
     target_dir: str,
     target_stem: str,
     file_tree: list[dict],
+    main_video_id: str | None = None,
 ) -> dict:
     evidence = collect_subtitle_evidence(file_tree)
     selected, kept = _plan_subtitles(
         evidence,
-        grouping_key=lambda _item: "movie",
+        grouping_key=lambda item: "movie" if item.get("bundled_video_id", main_video_id) == main_video_id else None,
     )
     operations = [
         _operation(

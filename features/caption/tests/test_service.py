@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -185,6 +186,41 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any(c[0] == "media.search" for c in self.host.calls))
         self.assertEqual(self.engine.queries[0].video_path, "/Downloads/Test.mkv")
 
+    async def test_automatic_filters_duplicate_and_out_of_scope_before_lookup(self):
+        payload = {"media_metadata": metadata(series=True), "file_tree": [
+            {"path": f"/TV/{name}.mkv"} for name in ("S01E01.A", "S01E01.B", "S02E01", "S01E02-E03")
+        ]}
+        result = await self.feature.prepare_download(payload)
+        self.assertEqual(result["added_count"], 0)
+        self.assertEqual(self.host.calls, [])
+        self.assertEqual(self.engine.queries, [])
+        payload["file_tree"].append({"path": "/TV/S01E04.mkv"})
+        payload["subtitle_context"] = {"original_language": "en"}
+        await self.feature.prepare_download(payload)
+        self.assertEqual([(q.season, q.episode) for q in self.engine.queries], [(1, 4)])
+        self.assertEqual([call[1] for call in self.host.calls], ["place_subtitle"])
+
+    async def test_fallback_enrichment_keeps_existing_movie_duration(self):
+        await self.feature.prepare_download({"media_metadata": metadata(),
+            "file_tree": [{"path": "/Movie/Test.mkv"}],
+            "subtitle_context": {"expected_duration_seconds": 5600}})
+        query, = self.engine.queries
+        self.assertEqual((query.original_language, query.expected_duration_seconds), ("en", 5600))
+
+    async def test_successful_enrichment_reused_only_in_same_job_and_identity(self):
+        payload = {"media_metadata": metadata(), "file_tree": [{"path": "/Movie/Test.mkv"}]}
+        for job in ("a", "a", "b"):
+            await self.feature.prepare_download({**payload, "job_id": job})
+        self.assertEqual(sum(call[0] == "media.search" for call in self.host.calls), 2)
+        self.assertEqual(len(self.engine.queries), 3)
+
+    async def test_expired_menu_does_not_block_next_command(self):
+        previous = await self.menu()
+        previous["session"]["expires"] = 0
+        current = await self.run_command(["New"])
+        self.assertNotEqual(previous["operation_id"], current["operation_id"])
+        self.assertEqual(previous["state"], "cancelled")
+
     async def test_unknown_language_never_guessed_from_english_title(self):
         self.host.resolved["subtitle_context"] = {}
         operation = await self.run_command(["Test", "Work"])
@@ -230,31 +266,23 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("待补充授权", operation["status_text"])
         self.assertNotIn("未找到通过", operation["status_text"])
 
-    async def test_basic_settings_handoff_and_reject_stale_messages(self):
-        for action,target in [('output_path','directories'),('assrt','caption_credentials'),('opensubtitles','caption_credentials'),('subdl','caption_credentials'),('subsource','caption_credentials'),('github','caption_github')]:
-            await self.feature.command({**self.owner,'command':'caption_config'})
-            result=await self.feature.callback({**self.owner,'payload':'config:'+action})
-            self.assertEqual(result['config_navigation'],target)
-            self.assertEqual(result['session']['state'],'close')
-            response=await self.feature.message({**self.owner,'text':'private-test-value'})
-            self.assertNotIn('config_patch',response)
-            self.assertNotIn('private-test-value',repr(response))
+    async def test_configuration_is_host_owned_and_stale_buttons_cannot_write(self):
+        menu = await self.feature.command({**self.owner, "command": "caption_config"})
+        self.assertIn("/config", menu["actions"][0]["text"])
+        self.assertEqual(menu["session"], {"state": "close"})
+        for action in ("output_path","automatic","assrt","opensubtitles","subdl","subsource","github",
+                       "source_profile","profile-balanced","profile-all","cancel"):
+            response = await self.feature.callback({**self.owner, "payload": "config:" + action})
+            self.assertEqual(response["session"], {"state": "close"})
+            self.assertFalse({"config_navigation", "config_patch", "operation"} & response.keys())
+        message = await self.feature.message({**self.owner, "text": "private-test-value"})
+        self.assertNotIn("private-test-value", repr(message))
+        self.assertFalse(self.host.calls)
 
     async def test_output_config_requires_absolute_safe_paths(self):
         for value in ("字幕", "/a//b", "/a/./b", "/a/../b", "/a\\b", "/a\n", "/a\x7f", None):
             with self.subTest(value=value), self.assertRaises(FeatureError):
                 await self.feature.validate_config({"config": {"output_path": value}})
-
-    async def test_source_profile_menu_selects_a_reviewable_config_patch(self):
-        for profile in ("all", "balanced"):
-            menu = await self.feature.command({**self.owner, "command": "caption_config"})
-            self.assertIn("精简常用", str(menu))
-            choices = await self.feature.callback({**self.owner, "payload": "config:source_profile"})
-            self.assertIn("全部来源", str(choices))
-            self.assertNotIn("config_patch", choices)
-            response = await self.feature.callback({**self.owner, "payload": "config:profile-" + profile})
-            self.assertEqual(response["config_patch"], {"source_profile": profile})
-            self.assertEqual(response["session"], {"state": "close"})
 
     async def test_profile_validation_and_status_remain_compatible(self):
         self.assertTrue((await self.feature.validate_config({"config": {}}))["valid"])
@@ -326,13 +354,6 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         result = await self.feature.command({**self.owner, 'command': 'caption', 'args': ['Example']})
         self.assertNotIn('operation', result)
         self.assertEqual(self.host.calls, [])
-
-    async def test_automatic_editor_hands_off_to_host_without_local_toggle(self):
-        await self.feature.command({**self.owner, "command": "caption_config"})
-        result = await self.feature.callback({**self.owner, "payload": "config:automatic"})
-        self.assertEqual(result["config_navigation"], "caption_policy")
-        self.assertEqual(result["session"]["state"], "close")
-        self.assertNotIn("config_patch", result)
 
     async def test_projected_legacy_gate_pairs_retain_actual_capability_outcome(self):
         import sys
@@ -477,6 +498,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_scan_ambiguity_pauses_and_number_reply_resumes_current_batch(self):
         self.host.pages[0]['media'].append({'path': '/Movies/Second.mkv', 'name': 'Second.mkv'})
+        self.host.pages[0]['total'] = 2
         self.host.resolved = {'status': 'confirmation_required', 'resolution_id': 'choice-1',
                               'candidates': [{'ref': 'tmdb:42', 'title': '测试作品', 'original_title': 'Test Work',
                                               'year': 2020, 'countries': ['美国'], 'media_type': 'movie'}]}
@@ -499,6 +521,73 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([q.video_path for q in self.engine.queries], ['/Movies/Test Work 2020.mkv', '/Movies/Second.mkv'])
         self.assertEqual(sum(c[1] == 'confirm_metadata' for c in self.host.calls), 1)
         self.assertNotIn('inventory', self.feature.store.get(operation['operation_id']))
+
+    async def test_scan_confirms_one_work_across_pages_then_checks_24_episodes(self):
+        rows = [dict(work_id="a", identity_query="Test Work 2020", file_id=str(n),
+                     path=f"/TV/S01E{n:02}.mkv", name=f"S01E{n:02}.mkv", season=1, episode=n)
+                for n in range(1, 25)]
+        self.host.pages = [dict(snapshot_complete=True, media=rows[:12], total=24, next_cursor="page2"),
+                           dict(snapshot_complete=True, media=rows[12:], total=24, next_cursor="")]
+        self.host.resolved = {"status": "confirmation_required", "resolution_id": "r",
+                              "candidates": [{"ref": "a", "title": "Test Work", "media_type": "series"}]}
+        operation = await self.run_command(["scan", "/TV"])
+        self.assertEqual([c[1] for c in self.host.calls], ["scan_library", "scan_library"])
+        await self.click_menu(operation, "confirm")
+        await operation["task"]
+        self.assertEqual(operation["stage"], "metadata_choice")
+        self.host.resolved = dict(status="resolved", media_metadata=metadata(series=True), subtitle_context={},
+                                  matched_episodes=[[1, n] for n in range(1, 25)])
+        await self.feature.message({**self.owner, "text": "1"})
+        await operation["task"]
+        self.assertEqual(operation["stage"], "original_language")
+        self.assertFalse(self.engine.queries)
+        await self.feature.callback({**self.owner, "payload": f"language:{operation['operation_id'][:12]}:en"})
+        await operation["task"]
+        searches = [c for c in self.host.calls if c[0] == "media.search"]
+        self.assertEqual([c[1] for c in searches], ["resolve_metadata", "confirm_metadata"])
+        self.assertEqual(len(searches[0][2]["probe"]["observed_episodes"]), 24)
+        self.assertEqual([q.episode for q in self.engine.queries], list(range(1, 25)))
+        self.assertEqual([c[2]["video_file_id"] for c in self.host.calls if c[1] == "place_subtitle"],
+                         [str(n) for n in range(1, 25)])
+        self.assertEqual(operation["result"]["added_count"], 24)
+
+    async def test_scan_checks_existing_content_and_excludes_unconfirmed_coordinates(self):
+        from test_quality import make_srt
+        data = {"s1": make_srt(bilingual=True).content, "s2": b"broken", "s3": b"changed"}
+        rows = []
+        for n in range(1, 5):
+            path = f"/TV/Test Work.S01E{n:02}"
+            row = dict(work_id="a", identity_query="Test Work", file_id=str(n),
+                       name=path.split("/")[-1]+".mkv", path=path+".mkv", season=1, episode=n)
+            if n <= 3:
+                body = data[f"s{n}"]
+                row["sidecars"] = [dict(file_id=f"s{n}", path=path+".chi.srt", size=len(body),
+                                        sha1=hashlib.sha1(body).hexdigest() if n != 3 else "f"*40)]
+            rows.append(row)
+        self.host.pages = [dict(snapshot_complete=True, media=rows, total=4)]
+        self.host.resolved = dict(status="resolved", media_metadata=metadata(series=True),
+                                  subtitle_context={"original_language": "en"}, matched_episodes=[[1,1],[1,2],[1,3]])
+        original = self.host.call_capability
+        async def read(capability, method, payload, **kwargs):
+            if method == "read_subtitle_chunk":
+                return {"value": dict(chunk_index=0, transfer_id="t",
+                                      chunk_base64=base64.b64encode(data[payload["file_id"]]).decode())}
+            return await original(capability, method, payload, **kwargs)
+        self.host.call_capability = read
+        operation = await self.run_command(["scan", "/TV"])
+        await self.click_menu(operation, "confirm")
+        await operation["task"]
+        result = operation["result"]
+        self.assertEqual([q.episode for q in self.engine.queries], [2])
+        self.assertEqual((result["existing_count"], result["added_count"], result["unmatched_count"]), (1, 1, 2))
+        self.assertEqual([r["reason"] for r in result["results"][2:]], ["subtitle_read_failed", "episode_not_confirmed"])
+        self.assertEqual(len(self.host.chunks), 1)
+
+    async def test_scan_total_mismatch_does_not_start_a_partial_batch(self):
+        self.host.pages[0]["total"] = 2
+        operation = await self.run_command(["scan", "/Movies"])
+        self.assertEqual(operation["details"]["reason"], "inventory_incomplete")
+        self.assertFalse(self.engine.queries)
 
     async def test_scan_missing_language_waits_before_write_then_resumes(self):
         self.host.resolved['subtitle_context'] = {}

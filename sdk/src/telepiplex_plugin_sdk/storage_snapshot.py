@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import sqlite3
 import uuid
+import zlib
 
 VERSION = 1
 TRANSPORT = 'snapshot_ref_v1'
@@ -19,6 +20,22 @@ MAX_PAGES = MAX_NODES
 
 class SnapshotError(RuntimeError):
     pass
+
+
+def decode_stored_page(value):
+    """Read legacy JSON or a lossless local archive. Wire pages stay JSON."""
+    if isinstance(value, bytes) and value.startswith(b"TPZ1"):
+        try:
+            stream = zlib.decompressobj()
+            value = stream.decompress(value[4:], 1_048_576)
+            if not stream.eof or stream.unused_data:
+                raise SnapshotError("invalid compressed snapshot page")
+        except zlib.error as exc:
+            raise SnapshotError("corrupt compressed snapshot page") from exc
+    try:
+        return json.loads(value)
+    except (ValueError, TypeError) as exc:
+        raise SnapshotError("invalid stored snapshot page") from exc
 
 
 def encoded(value):
@@ -111,7 +128,10 @@ def verify_snapshot(ref,pages):
 
 def build_snapshot(rows,*,job_id,root_path,root_id):
     # Own the input so later mutations of a caller's list cannot alter a snapshot.
-    rows=json.loads(encoded(rows))
+    canonical = encoded(rows)
+    rows = json.loads(canonical)
+    digest = hashlib.sha256(canonical).hexdigest()
+    del canonical
     batches=[];batch=[];size=2
     for row in rows:
         node_size=len(encoded(row))
@@ -124,7 +144,7 @@ def build_snapshot(rows,*,job_id,root_path,root_id):
          'root_path':str(root_path),'root_id':str(root_id),'node_count':len(rows),
          'file_count':sum(row.get('is_dir') is False for row in rows),
          'directory_count':sum(row.get('is_dir') is True for row in rows),
-         'digest':hashlib.sha256(encoded(rows)).hexdigest(),'page_count':len(batches)}
+         'digest':digest,'page_count':len(batches)}
     pages=[];start=0
     for index,batch in enumerate(batches):
         pages.append({'reference':ref,'index':index,'start':start,'entries':batch,
@@ -149,7 +169,7 @@ class SnapshotStore:
             db.execute('BEGIN IMMEDIATE')
             row=db.execute('SELECT reference_json FROM snapshots_v1 WHERE snapshot_id=?',(ref['snapshot_id'],)).fetchone()
             if row:
-                stored=[json.loads(r[0]) for r in db.execute('SELECT page_json FROM snapshot_pages_v1 WHERE snapshot_id=? ORDER BY page_index',(ref['snapshot_id'],))]
+                stored=[decode_stored_page(r[0]) for r in db.execute('SELECT page_json FROM snapshot_pages_v1 WHERE snapshot_id=? ORDER BY page_index',(ref['snapshot_id'],))]
                 if json.loads(row[0])!=ref or stored!=pages:raise SnapshotError('snapshot is immutable')
                 return
             bound=db.execute('SELECT snapshot_id FROM snapshots_v1 WHERE job_id=?',(ref['job_id'],)).fetchone()
@@ -163,7 +183,7 @@ class SnapshotStore:
     def get(self,ref):
         with self._connect() as db:
             self._reference(db,ref)
-            pages=[json.loads(r[0]) for r in db.execute('SELECT page_json FROM snapshot_pages_v1 WHERE snapshot_id=? ORDER BY page_index',(ref['snapshot_id'],))]
+            pages=[decode_stored_page(r[0]) for r in db.execute('SELECT page_json FROM snapshot_pages_v1 WHERE snapshot_id=? ORDER BY page_index',(ref['snapshot_id'],))]
         verify_snapshot(ref,pages)
         return pages
     def contains(self,ref):
@@ -186,7 +206,7 @@ class SnapshotStore:
             self._reference(db,ref)
             row=db.execute('SELECT page_json FROM snapshot_pages_v1 WHERE snapshot_id=? AND page_index=?',(ref['snapshot_id'],index)).fetchone()
         if not row:raise SnapshotError('snapshot page missing')
-        page=json.loads(row[0]);validate_page(ref,page,index,page.get('start'))
+        page=decode_stored_page(row[0]);validate_page(ref,page,index,page.get('start'))
         return page
     def acknowledge(self,ref):
         with self._connect() as db:

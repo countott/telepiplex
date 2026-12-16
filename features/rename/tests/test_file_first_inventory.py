@@ -124,6 +124,8 @@ class FileFirstInventoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(session["pending"]), 2)
         by_name = {item["resource_name"]: item for item in session["pending"]}
         self.assertEqual(set(by_name), {"Honey and Clover", "Veep"})
+        self.assertEqual(by_name["Veep"]["inventory_year"], 2012)
+        self.assertIsNone(by_name["Honey and Clover"]["inventory_year"])
         self.assertEqual({
             node["file_id"] for node in by_name["Veep"]["file_tree"]
         }, {"veep-video", "veep-subtitle"})

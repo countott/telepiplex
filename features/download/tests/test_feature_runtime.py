@@ -101,7 +101,7 @@ class Open115AdaptivePollingTest(unittest.TestCase):
             [self._task(provider_timestamp=index, unrelated={"revision": index})]
             for index in range(4)
         ] + [[self._task(status=2, progress=100, provider_timestamp=5)]])
-        client.get_offline_tasks = lambda: next(snapshots)
+        client._iter_offline_tasks = lambda **_: next(snapshots)
         clock = _PollingClock()
         cancel_event = _AdvancingCancelEvent(clock)
 
@@ -157,7 +157,7 @@ class Open115AdaptivePollingTest(unittest.TestCase):
             [],
             [self._task(status=2, progress=100)],
         ])
-        client.get_offline_tasks = lambda: next(snapshots)
+        client._iter_offline_tasks = lambda **_: next(snapshots)
         clock = _PollingClock()
         cancel_event = _AdvancingCancelEvent(clock)
 
@@ -194,7 +194,7 @@ class Open115AdaptivePollingTest(unittest.TestCase):
         from telepiplex_download.client import Open115Client
 
         client = Open115Client({})
-        client.get_offline_tasks = lambda: [self._task(status=2, progress=100)]
+        client._iter_offline_tasks = lambda **_: [self._task(status=2, progress=100)]
         clock = _PollingClock()
         cancel_event = _AdvancingCancelEvent(clock)
 
@@ -216,12 +216,12 @@ class Open115AdaptivePollingTest(unittest.TestCase):
         client = Open115Client({})
         calls = 0
 
-        def tasks():
+        def tasks(**_):
             nonlocal calls
             calls += 1
             return [self._task()]
 
-        client.get_offline_tasks = tasks
+        client._iter_offline_tasks = tasks
         clock = _PollingClock()
         cancel_event = _AdvancingCancelEvent(clock)
 
@@ -247,7 +247,7 @@ class Open115AdaptivePollingTest(unittest.TestCase):
         from telepiplex_download.client import Open115Client, Open115Error
 
         client = Open115Client({})
-        client.get_offline_tasks = lambda: [self._task()]
+        client._iter_offline_tasks = lambda **_: [self._task()]
         cancel_event = threading.Event()
         setter = threading.Timer(0.03, cancel_event.set)
         setter.start()
@@ -276,6 +276,10 @@ class FakeHost:
         self.reports = []
         self.milestones = []
         self.timeline = []
+
+    async def call_capability(self, capability, method, payload, **kwargs):
+        from telepiplex_plugin_sdk import FeatureError
+        raise FeatureError("capability_unavailable", "optional Caption is not installed")
 
     async def publish_event(self, event_type, payload, **kwargs):
         if self.fail_publish:
@@ -485,14 +489,6 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         for task in self.runtime.tasks.values():
             if asyncio.iscoroutine(task):
                 task.close()
-
-    async def _open_directory_config(self):
-        await self.feature.command({
-            "command": "config", "user_id": 1, "chat_id": 10,
-        })
-        return await self.feature.callback({
-            "payload": "config:directories", "user_id": 1, "chat_id": 10,
-        })
 
     async def test_submit_returns_job_and_background_publishes_completion(self):
         result = await self.feature.download_capability({
@@ -978,7 +974,7 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
                 "percentDone": 100,
             }],
         ])
-        client.get_offline_tasks = lambda: next(snapshots)
+        client._iter_offline_tasks = lambda **_: next(snapshots)
         progress = []
 
         completed = client.wait_for_download(
@@ -2199,7 +2195,8 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
                 key = kwargs["idempotency_key"]
                 self.publish_attempts.append(key)
                 event_id = self.logical_events.setdefault(key, "stable-event-1")
-                if len(self.publish_attempts) == 1:
+                # Exhaust the live retry budget before simulating restart.
+                if len(self.publish_attempts) <= 3:
                     raise RuntimeError("Host committed event before response loss")
                 return {"event_id": event_id}
 
@@ -2252,10 +2249,7 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
             completed["result"]["completion_event_id"],
             "stable-event-1",
         )
-        self.assertEqual(host.publish_attempts, [
-            "committed-response-loss:completed",
-            "committed-response-loss:completed",
-        ])
+        self.assertEqual(host.publish_attempts, ["committed-response-loss:completed"] * 4)
         self.assertEqual(host.logical_events, {
             "committed-response-loss:completed": "stable-event-1",
         })
@@ -2345,33 +2339,12 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         await self.runtime.tasks.pop(task_id)
         self.assertEqual(self.client.added[0][1], "/series/live action")
 
-    async def test_config_opens_home_while_auth_opens_authorization_directly(self):
-        config = await self.feature.command({
-            "command": "config", "user_id": 1, "chat_id": 10,
-        })
-        config_buttons = [
-            button["callback_data"]
-            for row in config["actions"][0]["data"]["keyboard"]
-            for button in row
-        ]
-        self.assertEqual(config_buttons, [
-            "download:config:auth",
-            "download:config:directories",
-            "download:config:minimum_video_size",
-            "download:config:connection",
-            "download:exit",
-        ])
-        self.assertIn("保存目录：0 个", config["actions"][0]["text"])
-        self.assertIn("最小视频体积：100 MiB", config["actions"][0]["text"])
-
-        from_config = await self.feature.callback({
-            "payload": "config:auth", "user_id": 1, "chat_id": 10,
-        })
-        self.assertIn(
-            "download:auth:direct",
-            str(from_config["actions"][0]["data"]["keyboard"]),
-        )
-
+    async def test_config_is_host_owned_while_auth_still_opens_authorization(self):
+        config = await self.feature.command({"command": "config", "user_id": 1, "chat_id": 10})
+        self.assertEqual(config["session"], {"state": "close"})
+        self.assertIn("/config", config["actions"][0]["text"])
+        self.assertNotIn("operation", config)
+        self.assertFalse(self.feature.sessions)
         auth = await self.feature.command({
             "command": "auth", "user_id": 1, "chat_id": 10,
         })
@@ -2384,91 +2357,41 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
             "download:auth:direct", "download:auth:scan", "download:exit",
         ])
 
-    async def test_config_updates_minimum_video_size_and_rejects_out_of_range_input(self):
-        await self.feature.command({
-            "command": "config", "user_id": 1, "chat_id": 10,
-        })
-        prompt = await self.feature.callback({
-            "payload": "config:minimum_video_size",
-            "user_id": 1,
-            "chat_id": 10,
-        })
-
-        self.assertIn("0–10240", prompt["actions"][0]["text"])
-        self.assertEqual(
-            self.feature.sessions[(10, 1)]["stage"],
-            "minimum_video_size",
-        )
-
-        invalid = await self.feature.message({
-            "text": "10241", "user_id": 1, "chat_id": 10,
-        })
-        self.assertIn("0–10240", invalid["actions"][0]["text"])
+    async def test_stale_config_buttons_cannot_change_directories_limits_or_authorization(self):
+        owner = {"user_id": 1, "chat_id": 10}
+        for action in ("auth", "directories", "minimum_video_size", "connection", "save"):
+            result = await self.feature.callback({**owner, "payload": "config:" + action})
+            self.assertEqual(result["session"], {"state": "close"})
+            self.assertNotIn("operation", result)
+            self.assertNotIn("config_patch", result)
+        await self.feature.message({**owner, "text": "500"})
         self.assertEqual(self.feature.config_store.minimum_video_size_writes, [])
+        self.assertEqual(self.feature.config_store.directory_writes, [])
+        self.assertFalse(self.feature.sessions)
 
-        saved = await self.feature.message({
-            "text": "256", "user_id": 1, "chat_id": 10,
-        })
-
-        self.assertEqual(saved["session"]["state"], "close")
-        self.assertEqual(saved["operation"]["state"], "completed")
-        self.assertEqual(
-            self.feature.config_store.minimum_video_size_writes,
-            [256],
-        )
-        self.assertEqual(self.feature.config["minimum_video_size_mib"], 256)
-
-    async def test_manual_directories_handoff_and_stale_save_cannot_write(self):
-        result=await self._open_directory_config()
-        self.assertEqual(result['config_navigation'],'directories')
-        self.assertEqual(result['operation']['state'],'cancelled')
-        stale=await self.feature.callback({'user_id':1,'chat_id':10,'payload':'config:save'})
-        self.assertNotIn('config_patch',stale)
-        self.assertEqual(self.feature.config_store.directory_writes,[])
-
-    async def test_config_out_of_order_callback_keeps_home_navigation(self):
-        await self.feature.command({
-            "command": "config", "user_id": 1, "chat_id": 10,
-        })
-
-        response = await self.feature.callback({
-            "payload": "config:save", "user_id": 1, "chat_id": 10,
-        })
-
-        keyboard = response["actions"][0]["data"]["keyboard"]
-        self.assertIn("download:config:auth", str(keyboard))
-        self.assertIn("download:config:directories", str(keyboard))
-        self.assertNotIn("download:config:back", str(keyboard))
-        self.assertEqual(self.feature.sessions[(10, 1)]["stage"], "config_home")
-
-    async def test_magnet_rejects_negative_directory_index(self):
+    async def test_magnet_rejects_invalid_directory_indices(self):
         self.feature.config["save_directories"] = [
             {"name": "A", "path": "A"},
             {"name": "B", "path": "B"},
         ]
-        await self.feature.command({
-            "command": "magnet",
-            "args": ["magnet:?xt=urn:btih:" + "5" * 40],
-            "user_id": 1,
-            "chat_id": 10,
-        })
+        for index in ("-1", "2", "", "+1", "0:1", "bad"):
+            with self.subTest(index=index):
+                await self.feature.command({
+                    "command": "magnet",
+                    "args": ["magnet:?xt=urn:btih:" + "5" * 40],
+                    "user_id": 1,
+                    "chat_id": 10,
+                })
 
-        response = await self.feature.callback({
-            "payload": "path:-1", "user_id": 1, "chat_id": 10,
-        })
+                response = await self.feature.callback({
+                    "payload": f"path:{index}", "user_id": 1, "chat_id": 10,
+                })
 
-        self.assertIn("不可用", response["actions"][0]["text"])
-        self.assertEqual(response["session"]["state"], "close")
-        self.assertEqual(response["operation"]["state"], "cancelled")
-        self.assertNotIn((10, 1), self.feature.sessions)
-        self.assertEqual(self.runtime.tasks, {})
-
-    async def test_stale_private_directory_draft_is_discarded(self):
-        await self.feature.command({'command':'config','user_id':1,'chat_id':10})
-        self.feature.sessions[(10,1)].update(stage='directory_list',working_directories=[{'name':'obsolete','path':'old'}])
-        result=await self.feature.callback({'user_id':1,'chat_id':10,'payload':'config:save'})
-        self.assertEqual(result['config_navigation'],'directories')
-        self.assertEqual(self.feature.config_store.directory_writes,[])
+                self.assertIn("不可用", response["actions"][0]["text"])
+                self.assertEqual(response["session"]["state"], "close")
+                self.assertEqual(response["operation"]["state"], "cancelled")
+                self.assertNotIn((10, 1), self.feature.sessions)
+                self.assertEqual(self.runtime.tasks, {})
 
     async def test_direct_token_wizard_writes_only_after_refresh_and_activates_client(self):
         await self.feature.command({
@@ -3152,17 +3075,18 @@ class FeatureSourceContractTest(unittest.TestCase):
         commands = [item["name"] for item in manifest["commands"]]
         self.assertNotIn("config", commands)
         self.assertIn("auth", commands)
-        self.assertEqual(manifest["version"], "2.5.0")
+        self.assertEqual(manifest["version"], "2.8.1")
+        self.assertEqual(manifest["optional_requires"], ["subtitle.caption"])
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertEqual(manifest["config_schema_version"], 1)
         self.assertEqual(manifest["state_schema_version"], 1)
-        self.assertEqual(project["project"]["version"], "2.5.0")
+        self.assertEqual(project["project"]["version"], "2.8.1")
         self.assertEqual(
             project["project"]["dependencies"][0],
-            "telepiplex-plugin-sdk==2.5.0",
+            "telepiplex-plugin-sdk==2.5.1",
         )
-        self.assertIn("/tmp/download-2.5.0.tpx", readme)
-        self.assertNotIn("dist/download-2.5.0.tpx", readme)
+        self.assertIn("/tmp/download-2.8.1.tpx", readme)
+        self.assertNotIn("dist/download-2.8.1.tpx", readme)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []
