@@ -524,6 +524,17 @@ plugins:
           branch: main
           commit: 8a15083bbb99a4f307ca64d207db5df5842e7287
         url: https://github.com/countott/telepiplex/releases/download/download-v2.5.0/download-2.5.0.tpx
+      2.8.1:
+        host_api: '>=1.11,<2.0'
+        provides:
+        - download.provider
+        - storage.provider
+        requires: []
+        sha256: 0693ed9791e8614ae8c102490063b2e33423ae3df6f8f76b25c1f63b9600c75f
+        source:
+          branch: main
+          commit: 746034c0b16130920128932d11a778a7e26df987
+        url: https://github.com/countott/telepiplex/releases/download/download-v2.8.1/download-2.8.1.tpx
   rename:
     versions:
       1.0.0:
@@ -1884,5 +1895,5 @@ plugins:
           branch: main
           commit: 8a15083bbb99a4f307ca64d207db5df5842e7287
         url: https://github.com/countott/telepiplex/releases/download/sync-v2.2.0/sync-2.2.0.tpx
-release: search-v2.13.0
+release: download-v2.8.1
 schema_version: 1
