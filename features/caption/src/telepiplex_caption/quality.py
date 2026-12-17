@@ -337,28 +337,16 @@ def inspect_subtitle(document: SubtitleDocument, query: MediaQuery | None = None
 
 
 def subtitle_priority(query: MediaQuery, report: QualityReport) -> int:
-    """Higher wins; zero means outside the user's accepted language policy."""
-    if not report.accepted or report.language not in {"chi", "cht"} or not query.original_language:
+    from telepiplex_plugin_sdk.sidecars import subtitle_priority as preference
+    if not report.accepted:
         return 0
-    english = query.original_language.casefold() in {"en", "eng", "english"}
-    if english:
-        if report.language == "chi":
-            if report.bilingual and report.format in {"ass", "ssa"}:
-                return 400
-            if report.bilingual and report.format == "srt":
-                return 300
-            if not report.bilingual and report.format == "srt":
-                return 200
-            return 0
-        return 100
-    if report.bilingual:
-        return 0
-    return 200 if report.language == "chi" else 100
+    return preference(query.original_language, report.language, report.bilingual, report.format)
 
 
 def rank_subtitle(query: MediaQuery, candidate: SubtitleCandidate, document: SubtitleDocument,
-                  report: QualityReport) -> tuple[int, ...] | None:
-    match = match_document(query, candidate, document)
+                  report: QualityReport, *, match=None) -> tuple[int, ...] | None:
+    if match is None:
+        match = match_document(query, candidate, document)
     priority = subtitle_priority(query, report)
     if not match.accepted or not priority:
         return None

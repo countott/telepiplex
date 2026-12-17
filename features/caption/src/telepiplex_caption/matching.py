@@ -151,13 +151,6 @@ def _source(text: str) -> str:
     return ""
 
 
-def _cut(text: str) -> str:
-    for kind, expression in (("extended", r"extended|加长|加長"), ("director", r"director.?s?[ ._-]*cut|导演剪辑|導演剪輯"), ("theatrical", r"theatrical|院线|院線"), ("encore", r"\bencore\b")):
-        if re.search(expression, text, re.I):
-            return kind
-    return ""
-
-
 def _media_type(value: str) -> str:
     return {"tv": "series", "television": "series", "film": "movie"}.get(value.casefold(), value.casefold())
 
@@ -283,9 +276,6 @@ def match_candidate(query: MediaQuery, candidate: SubtitleCandidate) -> MatchRes
             score += 15
     elif requested_release:
         warnings.append("release_unverified")
-    wanted_cut, found_cut = _cut(requested_release), _cut(candidate_release)
-    if wanted_cut != found_cut and (wanted_cut or found_cut):
-        reasons.append("edition_unverified" if not (wanted_cut and found_cut) else "edition_mismatch")
     candidate_fps = candidate.metadata.get("fps")
     if query.fps and candidate_fps:
         try:
@@ -343,9 +333,6 @@ def match_document(query: MediaQuery, candidate: SubtitleCandidate, document: Su
     wanted_source, found_source = _source(requested_release), _source(document.filename)
     if wanted_source and found_source and wanted_source != found_source:
         reasons.append("document_source_mismatch")
-    wanted_cut, found_cut = _cut(requested_release), _cut(document.filename)
-    if found_cut and wanted_cut != found_cut:
-        reasons.append("document_edition_mismatch")
     # A package may include several films. A descriptive member must identify the
     # requested film; short names such as "chs.srt" inherit package identity.
     stem = PurePosixPath(document.filename.replace("\\", "/")).stem

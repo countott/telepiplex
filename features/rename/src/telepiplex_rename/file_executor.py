@@ -301,6 +301,16 @@ def _matches_legacy_copy_target(
     return _matches_fingerprint(expected, observed)
 
 
+def _rename_bound(storage, path, name, resolution):
+    verified = getattr(storage, "rename_verified", None)
+    if callable(verified):
+        return verified(path, name, resolution.source_id)
+    # Local adapters without the RPC interface must still check the source.
+    if not _matches_resolution_identity(resolution, _get_info(storage, path)):
+        return False
+    return storage.rename(path, name)
+
+
 def _get_info(storage, path: str):
     method = getattr(storage, "get_file_info", None)
     if not callable(method) or not path:
@@ -696,7 +706,7 @@ def _execute_one(
         current_path = PurePosixPath(current)
         if current_path.name != target_path.name:
             _transition(journal, resolution, "before_rename", current)
-            renamed = storage.rename(current, target_path.name)
+            renamed = _rename_bound(storage, current, target_path.name, resolution)
             if renamed is not True:
                 _transition(
                     journal, resolution, "failed", current, reason="rename_failed"
@@ -1082,7 +1092,7 @@ def _prepare_native_move(
         )
         inverse_count = len(journal.inverses) if bound_journal else 0
         try:
-            renamed = storage.rename(current, target_path.name)
+            renamed = _rename_bound(storage, current, target_path.name, resolution)
         except Exception:
             renamed = False
         if renamed is not True:

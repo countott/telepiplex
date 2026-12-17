@@ -1,5 +1,7 @@
 # download Feature
 
+2.10.0 配套 Host 3.16.0、Caption 1.11.0 和 Rename 2.11.0。下载完成后对同片或同集的多个正片逐组询问，全部确认前保留文件。按完整文件树验证选择后再清理，重放交接只使用已保存的结果。
+
 2.8.1 配套 Host 3.14.0，修复 `/magnet` 选择保存目录时的回调错误。使用 `/config` 中的 Download 设置管理目录、最小视频体积和 115 服务连接。选择“115 授权”或发送 `/auth` 后，由 Download 处理扫码和 Token 授权。请先更新 Host。
 
 2.7.0 在清理前可选调用 Caption 检查包内字幕。建议先更新 Caption 1.7.0 和 Rename 2.7.0，再更新 Download。
@@ -20,7 +22,7 @@
 
 2.2.4 撤回 2.2.3 为矛盾分页和清理后文件树复核增加的自动读重试：现有日志不足以证明这是暂态问题，重复读取不能作为根因修复。保留当前目录与稳定排序查询、严格完整性检查、具体 Storage 错误码及不含文件名的分页诊断。清理后仍进行一次必要的完整复核；不一致时停止后续文件变更。下载已完成而复核失败会明确提示已有文件尚未整理。115 分页异常的根因仍待实际响应证据确认，本版本不宣称已修复该根因。
 
-当前版本：`2.8.1`；SDK：`2.5.1`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.14.0`。
+当前版本：`2.10.0`；SDK：`2.7.0`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.16.0`。
 
 2.2.2 区分路径查询返回的明确不存在与服务错误，使 Rename 能继续创建尚不存在的规范目录。批量查询失败直接上报，避免把查询失败当作不存在；身份不明时仍停止文件变更。
 
@@ -32,18 +34,18 @@
 
 集中模式下，`features.download.minimum_video_size_mib` 控制交给 Rename 的最小视频体积，默认 100 MiB；设为 0 可仅按扩展名过滤。通过 Telegram 的公共目录编辑器创建 115 目录（如 `/series/live action`），再将目录引用加入手动下载菜单；显示名称和顺序只影响这个菜单。目录路径用绝对路径，手动菜单不自动继承四分类。发送 `/auth` 可录入 Access/Refresh Token 或扫码授权；两种方式及后续自动刷新都更新主文件，Token 不进入消息与日志。
 
-下载完成后先筛选达到 `minimum_video_size_mib` 的视频。没有合格视频时会在删除前停止并发布 `download.failed`。有候选字幕才调用 Caption，检查最多 8 MiB 的 SRT、ASS、SSA。每批最多 32 份字幕，同时传入可能对应的全部视频，检查完整批次后才开始删除。
+下载完成后先筛选达到 `minimum_video_size_mib` 的视频。没有合格视频时会在删除前停止并发布 `download.failed`。收到多版本选择卡后，各组选一个要保留的视频。每组有 30 分钟确认时间。取消、超时或文件变化时停止后续清理。样片、预告、花絮和片头片尾不参与版本竞争。有候选字幕才调用 Caption，检查最多 8 MiB 的 SRT、ASS、SSA。每批最多 32 份字幕，同时传入可能对应的全部视频，检查完整批次后才开始删除。
 
-只有通过正文质量检查、确认为简中双语且能唯一匹配合格视频的字幕才会随视频保留。其余文件沿用原清理规则，包括小视频、单语或繁中字幕、无法匹配的字幕及杂项。Caption 未安装、已停用或不支持检查方法时沿用原清理规则。检查过程中遇到读取失败、超时、缺少校验信息、结果不完整或服务中断，停止清理并报告原因，原文件留在下载目录。
+字幕需唯一关联视频并通过正文质量检查。英语作品接受简中双语 ASS、SSA、SRT，简中单语 SRT 及合格繁中字幕。非英语作品只接受中文单语，简中优先，繁中次之。需要作品信息才能判断时暂存字幕，复用 Rename 后续确认的作品信息检查。归属不清的字幕保留原位，读取或指纹核验失败时停止清理。Caption 未安装或已停用时仍按原规则清理非视频文件。
 
-清理后从 115 重新读取文件树，核对路径、类型、ID、大小与 SHA1。通过后才发布 `download.completed`。保留的字幕节点携带 `bundled_video_id` 和 `language_code=chi`，内联文件树与分页快照使用相同字段。Rename 负责命名、移动和目标冲突处理。
+清理后从 115 重新读取文件树，核对路径、类型、ID、大小与 SHA1。通过后才发布 `download.completed`。保留的字幕节点携带 `bundled_video_id` 和 `language_code`（`chi` 或 `cht`），内联文件树与分页快照使用相同字段。Rename 负责命名、移动和目标冲突处理。
 
 如果 Host 在交接前确认 rename 未安装或未启用，download 会把下载本身收敛为成功终态，明确通知保存目录和“已跳过自动整理”，且不会发布无人消费的 `download.completed`。
 
 纯本地验证构建（不读取 Git 元数据）：
 
 ```bash
-python tools/build_feature.py features/download /tmp/download-2.8.1.tpx \
+python tools/build_feature.py features/download /tmp/download-2.10.0.tpx \
   --repository local/telepiplex --branch main \
   --commit 0000000000000000000000000000000000000000
 ```
@@ -67,4 +69,8 @@ storage.provider 的 `upload_subtitle_chunk` 接收 Rename 已确定的绝对目
 
 接口依据：[115 上传调度](https://www.yuque.com/115yun/open/ul4mrauo5i2uza0q)、[115 上传令牌](https://www.yuque.com/115yun/open/kzacvzl0g7aiyyn4)、[OpenList 115 SDK 上传结构](https://github.com/OpenListTeam/115-sdk-go/blob/main/upload.go)。
 
-取消正在上传的 RPC 会停止后续分块，但已经开始的云端写入必须完成或失败；`wait_subtitle_uploads` 等待已接受上传的工作线程结束，超时返回 subtitle_upload_busy。Rename 在字幕请求异常或超时后，先等待这一屏障，再刷新文件树；屏障无法确认时停止媒体整理，防止上传与视频移动并发。已完成传输再次收到分块时重新核对目标 SHA1，目标删除后不会返回过期的成功回执。
+取消正在上传的 RPC 会停止后续分块，但已经开始的云端写入必须完成或失败；`wait_subtitle_uploads` 等待已接受上传的工作线程结束，超时返回 subtitle_upload_busy。Rename 在无法排除写入的异常或超时后，先等待这一屏障，再刷新文件树；屏障无法确认时停止媒体整理，防止上传与视频移动并发。已完成传输再次收到分块时重新核对目标 SHA1，目标删除后不会返回过期的成功回执。
+
+## 恢复下载交接
+
+下载完成后，文件树与交接进度分别持久化。Host 暂时不可用时先进行短重试，再按 30、120、300、900 秒有限重试。在原会话点击“取消后续处理”可停止重试并释放会话，已下载文件保留。只重发已记录的状态、封存请求或事件，保留原幂等键。不会重新提交磁力链接或执行清理。Host 已确认 Rename 不可用时在原消息内显示保存位置。

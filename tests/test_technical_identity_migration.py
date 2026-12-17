@@ -13,11 +13,11 @@ from telepiplex_plugin_sdk import FeatureRuntime
 
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = {
-    "search": ("telepiplex_search", "2.15.0", "2.5.1"),
-    "download": ("telepiplex_download", "2.8.1", "2.5.1"),
-    "rename": ("telepiplex_rename", "2.9.0", "2.5.1"),
-    "sync": ("telepiplex_sync", "2.2.1", "2.5.1"),
-    "caption": ("telepiplex_caption", "1.9.0", "2.5.1"),
+    "search": ("telepiplex_search", "2.17.0", "2.7.0"),
+    "download": ("telepiplex_download", "2.10.0", "2.7.0"),
+    "rename": ("telepiplex_rename", "2.11.0", "2.7.0"),
+    "sync": ("telepiplex_sync", "2.2.1", "2.7.0"),
+    "caption": ("telepiplex_caption", "1.11.0", "2.7.0"),
 }
 LEGACY_FEATURE_DIRS = (
     "media-search",

@@ -854,6 +854,15 @@ class OperationReportSink:
             "state": record.state,
             "revision": record.revision,
         }
+        # Piggyback routing hints on an already required ownership receipt.
+        # A positive hint never authorizes a later handoff or provider call.
+        if accepted and self.router is not None and record.state == "running":
+            if plugin_id == "download" and record.stage == "downloaded":
+                response["rename_available"] = self.router.plugin_route("rename") is not None
+            if plugin_id == "rename" and record.stage == "organizing":
+                capabilities = getattr(getattr(self.router, "snapshot", None), "capabilities", None)
+                if isinstance(capabilities, Mapping):
+                    response["caption_available"] = "subtitle.caption" in capabilities
         if segment is not None:
             response["segment"] = {
                 "segment_id": segment.segment_id,
@@ -1228,6 +1237,27 @@ async def operation_gate(update, context):
     raise ApplicationHandlerStop
 
 
+_PENDING_DOWNLOAD = "telepiplex_download_pending"
+
+
+async def show_pending_delivery(application, operation_id, user_id, text):
+    """Make the provisional owner's cancel control reachable after segment sealing."""
+    async with operation_render_lock(application, operation_id):
+        record = application.bot_data[COORDINATOR_KEY].get(operation_id)
+        if (not record or record.user_id != user_id or record.plugin_id != "download"
+                or record.control != "cancel" or record.state in TERMINAL_STATES
+                or record.stage not in {"handoff_rename", "downloaded", "cleaning_files"}):
+            return False
+        pending = application.bot_data.setdefault(_PENDING_DOWNLOAD, {})
+        if operation_id in pending:
+            return True
+        button = InlineKeyboardButton("取消后续处理", callback_data=f"host-operation:cancel:{operation_id}")
+        message = await application.bot.send_message(chat_id=record.chat_id, text=text,
+            reply_markup=InlineKeyboardMarkup([[button]]))
+        pending[operation_id] = message.message_id
+        return True
+
+
 async def operation_control_callback(update, context):
     """Claim native controls against the exact card before any asynchronous work."""
     query = update.callback_query
@@ -1244,6 +1274,16 @@ async def operation_control_callback(update, context):
     segment = coordinator.get_active_segment(record.operation_id)
     native = coordinator.has_nonlegacy_message_segments(record.operation_id)
     message_id = getattr(getattr(query, "message", None), "message_id", None)
+    if (message_id is not None and match.group("action") == "cancel"
+            and match.group("segment_generation") is None and record.plugin_id == "download"
+            and record.control == "cancel" and record.stage in {"handoff_rename", "downloaded", "cleaning_files"}
+            and context.application.bot_data.get(_PENDING_DOWNLOAD, {}).get(record.operation_id) == message_id):
+        await _dispatch_operation_control(update, context)
+        return
+    if (record.operation_id in context.application.bot_data.get(_PENDING_DOWNLOAD, {})
+            and match.group("segment_generation") is None):
+        await repair_rejected_callback(update, context)
+        return
     if not native:
         if record.message_id is not None and (
             message_id != record.message_id
@@ -1859,6 +1899,16 @@ async def render_operation(application, _router, record: OperationRecord):
         coordinator = application.bot_data.get(COORDINATOR_KEY)
         if coordinator is None:
             return None
+        if record.plugin_id != "download" or record.state in TERMINAL_STATES:
+            pending = application.bot_data.get(_PENDING_DOWNLOAD, {}).pop(record.operation_id, None)
+            if pending is not None:
+                try:
+                    await application.bot.edit_message_text(
+                        chat_id=record.chat_id, message_id=pending,
+                        text=record.status_text if record.plugin_id == "download" else "文件已下载，整理已接管。",
+                        reply_markup=None)
+                except Exception:
+                    pass  # A stale callback cannot regain ownership.
         segment_id = str(record.active_segment_id or "")
         segment = (
             coordinator.get_segment(segment_id)

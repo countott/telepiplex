@@ -21,6 +21,7 @@ class DownloadCompletedEvent:
     snapshot_verified: bool = False
     caption_tree_verified: bool = False
     storage: Any = None
+    movie_targets: dict[str, str] | None = None
 
 
 @dataclass

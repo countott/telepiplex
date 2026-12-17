@@ -47,7 +47,7 @@ class FeatureBuilderTest(unittest.TestCase):
             pyproject = source / "pyproject.toml"
             pyproject.write_text(
                 pyproject.read_text(encoding="utf-8").replace(
-                    "telepiplex-plugin-sdk==2.5.1",
+                    "telepiplex-plugin-sdk==2.7.0",
                     "telepiplex-plugin-sdk==1.1.0",
                 ),
                 encoding="utf-8",

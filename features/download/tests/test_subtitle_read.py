@@ -49,7 +49,7 @@ def test_read_once_without_forwarding_api_credentials_and_expire_on_completion(t
                 await reader.read(bad)
         end = await reader.read(last)
         assert base64.b64decode(part["chunk_base64"]) + base64.b64decode(end["chunk_base64"]) == content
-        assert reader._transfer is None and reader._timer is None
+        assert not reader._transfers
         with pytest.raises(FeatureError):
             await reader.read(last)
 
@@ -133,4 +133,18 @@ def test_never_release_unverified_bytes_or_url(transfer, fault):
     with pytest.raises(FeatureError) as caught:
         asyncio.run(reader.read(first))
     assert caught.value.code == "subtitle_read_failed"
-    assert "private" not in str(caught.value) and reader._transfer is None
+    assert "private" not in str(caught.value) and not reader._transfers
+
+def test_interleaved_transfers_have_independent_cursors(transfer):
+    reader, first, _, _, body, *_ = transfer
+    reader.client.read_subtitle = Mock(side_effect=[body, body[:-3] + b"two"])
+
+    async def exercise():
+        a = await reader.read(first)
+        b = await reader.read({**first, "file_id": "13"})
+        for part, end in [(a, b"end"), (b, b"two")]:
+            last = await reader.read({"transfer_id": part["transfer_id"], "chunk_index": 1})
+            assert base64.b64decode(last["chunk_base64"]) == end
+        assert not reader._transfers
+
+    asyncio.run(exercise())

@@ -116,6 +116,7 @@ def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch
             async with asyncio.timeout(60):
                 while runtime._background_tasks:
                     await asyncio.gather(*tuple(runtime._background_tasks.values()))
+                    await asyncio.sleep(0)  # gather() on a completed task can finish synchronously.
             await harness.operation_sink.drain()
 
         async def click(payload):

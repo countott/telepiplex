@@ -43,6 +43,7 @@ class NextActions:
         self._task = None
         self._wake = asyncio.Event()
         self.coordinator.on_rename_sealed = self.wake
+        self.coordinator.on_operation_started = self.wake
         self._locks = WeakValueDictionary()
 
     def wake(self):
@@ -56,6 +57,8 @@ class NextActions:
             self._task = asyncio.create_task(self.run(), name="telepiplex-next-actions")
 
     async def close(self):
+        if self.coordinator.on_operation_started == self.wake:
+            self.coordinator.on_operation_started = None
         if self.coordinator.on_rename_sealed == self.wake:
             self.coordinator.on_rename_sealed = None
         if self._task is not None:
@@ -155,6 +158,7 @@ class NextActions:
         except Exception as exc:
             if not (isinstance(exc, BadRequest) and "message to delete not found" in str(exc).casefold()):
                 delay = min(300, 5 * 2 ** min(6, card["delete_attempts"]))
+                self.wake()
                 self.db.execute("UPDATE next_action_cards SET next_delete=?,delete_attempts=delete_attempts+1 WHERE token=?",
                                 (self.clock() + delay, card["token"]))
                 return
@@ -264,7 +268,7 @@ class NextActions:
         # The wake notification is an optimization. Recheck durable state on
         # startup and periodically even if a notification was lost.
         due = self.db.execute(
-            "SELECT MIN(CASE WHEN state='open' THEN 0 ELSE next_delete END) "
+            "SELECT MIN(CASE WHEN state='open' THEN expires ELSE next_delete END) "
             "FROM next_action_cards WHERE state='open' OR delete_pending=1"
         ).fetchone()[0]
         return 15 if due is None else max(1, min(15, due - self.clock()))

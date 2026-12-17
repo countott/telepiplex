@@ -63,10 +63,10 @@ def test_wrong_work_coordinates_rejected(field, value, reason):
 
 
 @pytest.mark.parametrize("release", ["Example.2020.BluRay", "Example.2020.WEB-DL.Extended"])
-def test_source_or_cut_conflict_rejected(release):
+def test_source_checked_independently_of_edition(release):
     query = MediaQuery("Example", year=2020, release_name="Example.2020.WEB-DL")
     candidate = SubtitleCandidate("fixture", "1", "Example 2020", release_name=release)
-    assert not match_candidate(query, candidate).accepted
+    assert match_candidate(query, candidate).accepted == release.endswith("Extended")
 
 
 def test_whole_season_archive_selects_only_correct_episode():
@@ -155,11 +155,11 @@ def test_anime_absolute_episode_suffix_is_not_treated_as_movie_fragment():
     assert "likely_split_subtitle" not in result.reasons
 
 
-def test_encore_requires_explicit_matching_video_edition():
+def test_encore_has_no_automatic_edition_gate():
     query = MediaQuery("Example", media_type="series", season=1, episode=1)
     candidate = SubtitleCandidate("fixture", "1", "Example", season=1, episode=1)
     document = SubtitleDocument("Example.S01E01.Encore.SC.ass", "ass", b"")
-    assert "document_edition_mismatch" in match_document(query, candidate, document).reasons
+    assert match_document(query, candidate, document).accepted
     assert match_document(replace(query, release_name="Example.S01E01.Encore.mkv"), replace(candidate, release_name="Example.Encore"), document).accepted
 
 

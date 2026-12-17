@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from telepiplex_plugin_sdk.magnet import magnet_info_hash, normalize_info_hash
 from .pacing import EndpointPacer
 from .storage_listing import ListingIntegrityError, TreeScanStorage, parse_listing_page, validate_status
 from telepiplex_plugin_sdk.storage_tree import TreeIntegrityError, collect_complete_tree
@@ -28,11 +29,6 @@ class Open115Error(RuntimeError):
 
 class Open115Client:
     TOKEN_EXPIRED_CODES = {40140125, 40140126}
-    _MAGNET_HASH = re.compile(
-        r"(?:^|[?&])xt=urn:btih:([^&]+)",
-        re.IGNORECASE,
-    )
-
     _ENDPOINT_CLASSES = {
         ("GET", "/open/offline/get_task_list"): "offline.poll",
         ("POST", "/open/offline/add_task_urls"): "offline.mutation",
@@ -654,8 +650,8 @@ class Open115Client:
                 return True
         return False
 
-    def get_file_info(self, path: str):
-        return self._read_path_info(path, strict=True)
+    def get_file_info(self, path: str, *, fresh=False):
+        return self._fresh_file_info(path) if fresh else self._read_path_info(path, strict=True)
 
     def read_subtitle(self, path, file_id, sha1, size):
         """Read a validated subtitle snapshot. Signed URLs stay inside Download."""
@@ -765,7 +761,7 @@ class Open115Client:
             return None
         return value
 
-    def get_file_info_batch(self, paths: list[str]):
+    def get_file_info_batch(self, paths: list[str], *, fresh=False):
         if not isinstance(paths, list) or len(paths) > 32:
             raise ValueError("file info batch exceeds 32 paths")
         normalized = []
@@ -779,7 +775,7 @@ class Open115Client:
         with self._cache_condition:
             self._wait_for_storage_mutation()
             for path in normalized:
-                if path in self._file_cache:
+                if not fresh and path in self._file_cache:
                     values[path] = self._file_cache[path]
         missing = [path for path in normalized if path not in values]
 
@@ -789,7 +785,8 @@ class Open115Client:
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
                 # A failed query is not proof that a target is absent. Let it
                 # fail the batch while retaining successful reads in cache.
-                pending = [(path, executor.submit(self.get_file_info, path)) for path in missing]
+                read = self._fresh_file_info if fresh else self.get_file_info
+                pending = [(path, executor.submit(read, path)) for path in missing]
                 for path, future in pending:
                     try:
                         values[path] = future.result()
@@ -903,24 +900,8 @@ class Open115Client:
                         yield task
             page += 1
 
-    @staticmethod
-    def _normalize_info_hash(value):
-        value = str(value or "").strip()
-        if re.fullmatch(r"[A-Fa-f0-9]{40}", value):
-            return value.lower()
-        if re.fullmatch(r"[A-Za-z2-7]{32}", value):
-            try:
-                return base64.b32decode(value.upper()).hex()
-            except ValueError:
-                return ""
-        return ""
-
-    @classmethod
-    def _magnet_info_hash(cls, link):
-        matched = cls._MAGNET_HASH.search(str(link or "").strip())
-        if not matched:
-            return ""
-        return cls._normalize_info_hash(matched.group(1))
+    _normalize_info_hash = staticmethod(normalize_info_hash)
+    _magnet_info_hash = staticmethod(magnet_info_hash)
 
     @classmethod
     def _offline_task_matches(cls, task, link):
@@ -1108,18 +1089,26 @@ class Open115Client:
         )
         return self._successful(result)
 
-    def rename(self, source_path: str, new_name: str):
-        info = self.get_file_info(source_path)
-        if not info:
+    def rename(self, source_path: str, new_name: str, *, expected_file_id=None, return_receipt=False):
+        if return_receipt and not expected_file_id:
+            return False
+        info = self._fresh_file_info(source_path)
+        if not info or (expected_file_id is not None and (
+                not str(expected_file_id).strip() or isinstance(expected_file_id, bool)
+                or self._move_provider_id(info) != str(expected_file_id).strip())):
             return False
         result = self._request(
             "POST",
             "/open/ufile/update",
-            data={"file_id": info["file_id"], "file_name": new_name},
+            data={"file_id": self._move_provider_id(info), "file_name": new_name},
         )
-        if self._successful(result):
-            return True
-        return False
+        if not self._successful(result):
+            return False
+        if return_receipt:
+            target = str(PurePosixPath(source_path).with_name(new_name))
+            return {"source_id": self._move_provider_id(info), "target_path": target,
+                    "target_info": self._fresh_file_info(target)}
+        return True
 
     def copy_file(self, source_path: str, target_path: str):
         source = self.get_file_info(source_path)
@@ -1139,13 +1128,23 @@ class Open115Client:
             return True
         return False
 
-    def delete_single_file(self, path: str, *, expected_file_id=None):
+    def remove_reviewed_subtitle(self, path, file_id, sha1, size):
+        info = self._fresh_file_info(path)
+        if (self._file_fingerprint(info) != (file_id, sha1, size)
+                or str(info.get("file_category")) != "1" or info.get("file_name") != PurePosixPath(path).name):
+            return False
+        return self.delete_single_file(path, expected_file_id=file_id) and self._fresh_file_info(path) is None
+
+    def delete_single_file(self, path: str, *, expected_file_id=None, expected_sha1=None, expected_size=None):
         if expected_file_id is not None:
             if isinstance(expected_file_id, bool) or not isinstance(expected_file_id, (str, int)) or not str(expected_file_id).strip():
                 return False
             captured_id = str(expected_file_id).strip()
             info = self._fresh_file_info(path)
             if self._move_provider_id(info) != captured_id:
+                return False
+            if expected_sha1 is not None and self._file_fingerprint(info) != (
+                    captured_id, expected_sha1.lower(), expected_size):
                 return False
         else:
             info = self.get_file_info(path)

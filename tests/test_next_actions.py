@@ -169,7 +169,9 @@ class NextActionsTest(unittest.IsolatedAsyncioTestCase):
     async def test_idle_worker_wakes_and_pending_deletes_back_off(self):
         self.assertGreater(await self.worker.run_once(), 5)
         card = await self.offer()
-        self.assertEqual(await self.worker.run_once(), 1)
+        self.assertEqual(await self.worker.run_once(), 15)
+        self.now = card["expires"] - 3
+        self.assertEqual(await self.worker.run_once(), 3)
         self.bot.delete_message.side_effect = RuntimeError("offline")
         await self.worker.callback(self.update(card, "exit"))
         self.assertEqual(await self.worker.run_once(), 5)

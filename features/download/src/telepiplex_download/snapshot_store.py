@@ -8,7 +8,11 @@ from .storage_listing import TreeScanStorage
 def store_for(jobs):
     if jobs is None or not getattr(jobs,'path',None):
         raise SnapshotError('durable download job store is required for snapshots')
-    return SnapshotStore(str(jobs.path)+'.snapshots.sqlite3')
+    path = str(jobs.path) + '.snapshots.sqlite3'
+    store = getattr(jobs, '_snapshot_store', None)
+    if store is None or store.path != path:
+        store = jobs._snapshot_store = SnapshotStore(path)
+    return store
 
 
 def scan_snapshot(client,path):

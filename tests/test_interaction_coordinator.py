@@ -34,6 +34,18 @@ class InteractionCoordinatorTest(unittest.TestCase):
         report.update(overrides)
         return report
 
+    def test_reopening_avoids_rewriting_delivered_milestones(self):
+        from app.runtime.interaction_coordinator import InteractionCoordinator
+        self.coordinator.report("search", self.report())
+        db = self.coordinator._connection
+        db.execute("INSERT INTO operation_milestones(operation_id, milestone_id, plugin_id, "
+                   "delivered, delivery_state, created_at, updated_at) "
+                   "VALUES ('op-1', 'done', 'search', 1, 'delivered', 1, 1)")
+        db.execute("CREATE TRIGGER prevent_rewrite BEFORE UPDATE ON operation_milestones "
+                   "WHEN OLD.delivered=1 BEGIN SELECT RAISE(ABORT,'rewritten'); END")
+        second = InteractionCoordinator(self.database_path)
+        second.close()
+
     def test_report_creates_active_record_and_terminal_state_releases_gate(self):
         record = self.coordinator.report("search", self.report())
 

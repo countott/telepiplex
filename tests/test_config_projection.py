@@ -196,7 +196,8 @@ def test_caption_storage_target_matches_v2_projection_migration_and_export(tmp_p
 
     class Host:
         async def call_capability(self, capability, method, payload, **kwargs):
-            assert (capability, method) == ('media.rename', 'place_subtitle')
+            assert capability == 'media.rename'
+            assert method == ('place_verified_subtitle' if payload.get('video_path') else 'place_subtitle')
             return {'status': 'placed', **name_subtitle(payload)}
 
     def placed(snapshot, video=''):
@@ -205,7 +206,7 @@ def test_caption_storage_target_matches_v2_projection_migration_and_export(tmp_p
         selection = SimpleNamespace(quality=SimpleNamespace(normalized_text='sample', language='chi'),
                                     query=SimpleNamespace(video_path=video, season=None, episode=None),
                                     document=SimpleNamespace(format='srt'))
-        return asyncio.run(feature._place(_metadata(), selection))['path']
+        return asyncio.run(feature._place(_metadata(), selection, scan_video={"file_id": "v"} if video else None))['path']
 
     raw = {'output_path': '/after '}
     assert placed(raw).startswith('/after /')

@@ -510,3 +510,16 @@ def test_deadline_retains_already_checked_members_of_one_season_archive(monkeypa
         await asyncio.sleep(0.1)
         assert not engine._workers
     asyncio.run(run())
+
+
+def test_episode_index_avoids_repeated_matching_and_keeps_opaque_members(monkeypatch):
+    from telepiplex_caption import engine
+    from unittest.mock import Mock
+    documents = [replace(make_srt(), filename=f"Example.S01E{i:02}.srt") for i in range(1,51)]
+    provider = FixtureProvider(candidates=[_candidate(season=1)], downloads={"1": (_zip(*documents), "Example.S01.zip")})
+    match = Mock(wraps=engine.match_document)
+    monkeypatch.setattr(engine, "match_document", match)
+    choices, _ = retrieve(provider, MediaQuery("Example", year=2020, media_type="series", season=1, episode=37, original_language="zh"))
+    assert choices[0].document.filename.endswith("E37.srt")
+    choices[0].summary()
+    assert match.call_count == 1

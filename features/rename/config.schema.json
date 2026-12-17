@@ -28,11 +28,11 @@
     "selection": {
       "type": "object",
       "properties": {
-        "movie_size_fallback_ratio": {"type": "number", "minimum": 1},
+        "movie_size_fallback_ratio": {"type": "number", "minimum": 1, "deprecated": true},
         "unmatched_large_ratio": {"type": "number", "minimum": 0, "maximum": 1},
         "unmatched_large_min_bytes": {"type": "integer", "minimum": 0}
       },
-      "required": ["movie_size_fallback_ratio", "unmatched_large_ratio", "unmatched_large_min_bytes"],
+      "required": ["unmatched_large_ratio", "unmatched_large_min_bytes"],
       "additionalProperties": false
     },
     "ai": {

@@ -3,24 +3,18 @@ from __future__ import annotations
 
 from pathlib import PurePosixPath
 import math
-import re
 
-from telepiplex_plugin_sdk.episode_markers import episode_coordinates, has_multiple_episode_markers
+from telepiplex_plugin_sdk.episode_markers import episode_coordinates as episode_coordinates, has_multiple_episode_markers
 from telepiplex_plugin_sdk.media_metadata_v2 import scope_contains_episode, validate_media_metadata_v2
 
 from .models import MediaQuery
 
-VIDEO_EXTENSIONS = frozenset({".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".wmv", ".webm"})
-_EXTRA_DIRECTORIES = frozenset({"sample", "samples", "extras", "trailers", "featurettes", "behind the scenes", "deleted scenes", "花絮", "预告片", "样片"})
+from telepiplex_plugin_sdk.media_formats import VIDEO_EXTENSIONS
+from telepiplex_plugin_sdk.media_files import video_role, scoped_episode
 
 
 def _is_extra(item: dict) -> bool:
-    path = PurePosixPath(str(item.get("path") or item.get("name") or "").replace("\\", "/"))
-    if any(part.casefold() in _EXTRA_DIRECTORIES for part in path.parts[:-1]):
-        return True
-    stem = PurePosixPath(str(item.get("name") or path.name)).stem.casefold()
-    return bool(re.fullmatch(r"(?:sample|trailer|preview)(?:[ ._-]*\d{1,2})?", stem)
-                or re.search(r"[._-](?:sample|trailer|preview)$", stem))
+    return video_role(item.get("relative_path") or item.get("path") or item.get("name") or "") != "main"
 
 
 def same_work(left: dict, right: dict) -> bool:
@@ -53,7 +47,7 @@ def make_query(metadata: dict, context: dict | None = None, item: dict | None = 
     name = str(item.get("name") or PurePosixPath(path).name)
     if path and _is_extra(item):
         raise ValueError("non_feature_video")
-    season, episode = episode_coordinates(name)
+    season, episode = scoped_episode(path or name)
     if identity["media_type"] == "series" and path and season is None and has_multiple_episode_markers(name):
         raise ValueError("multi_episode_video_unsupported")
     if season is None:

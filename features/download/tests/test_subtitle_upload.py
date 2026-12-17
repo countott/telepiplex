@@ -180,3 +180,57 @@ def test_cancelled_request_barrier_waits_for_accepted_cloud_write(tmp_path):
         assert not feature._subtitle_upload_tasks
     with patch('telepiplex_download.subtitle_upload.receive_chunk', side_effect=slow_upload):
         asyncio.run(scenario())
+
+def test_changed_media_blocks_upload_at_commit(tmp_path):
+    jobs = SimpleNamespace(path=str(tmp_path / "jobs.db"))
+    content = b"a" * (CHUNK_BYTES + 1)
+    client = Open115Client({})
+    video = dict(path="/media/Movie.mkv", file_id="100", size=123, sha1="a"*40)
+    with patch.object(client, "_fresh_file_info", return_value=dict(video, file_id="999")), \
+         patch("telepiplex_download.subtitle_upload.upload", return_value={"status": "placed"}) as uploader:
+        receive_chunk(jobs, client, dict(part(content), video=video))
+        with pytest.raises(FeatureError) as changed:
+            receive_chunk(jobs, client, dict(part(content, 1), video=video))
+        assert changed.value.code == "media_changed"
+        uploader.assert_not_called()
+
+
+def test_rename_never_updates_replacement_at_same_path():
+    client = Open115Client({})
+    client._file_cache["/old.mkv"] = {"file_id": "100"}
+    with patch.object(client, "_fresh_file_info", return_value={"file_id": "999"}), \
+         patch.object(client, "_request") as send:
+        assert not client.rename("/old.mkv", "new.mkv", expected_file_id="100")
+        send.assert_not_called()
+
+def test_reviewed_history_requires_matching_path_identity_and_content():
+    client = Open115Client({})
+    old = {"file_id":"s1", "file_category":"1", "file_name":"Film.chi.ass", "size":123, "sha1":"a"*40}
+    with patch.object(client, "_fresh_file_info", return_value=dict(old, sha1="b"*40)), \
+         patch.object(client, "_request") as request:
+        assert not client.remove_reviewed_subtitle("/Film.chi.ass", "s1", "a"*40, 123)
+        request.assert_not_called()
+    with patch.object(client, "_fresh_file_info", side_effect=[old, dict(old, file_id="s2")]), \
+         patch.object(client, "_request") as request:
+        assert not client.remove_reviewed_subtitle("/Film.chi.ass", "s1", "a"*40, 123)
+        request.assert_not_called()
+
+def test_upload_barrier_ignores_settled_task_before_discard_callback():
+    import asyncio
+    from telepiplex_download.service import DownloadFeature
+    async def settled():
+        return True
+    async def scenario():
+        feature = DownloadFeature(config={}, host=object(), client=object())
+        task = asyncio.create_task(settled())
+        feature._subtitle_upload_tasks.add(task)
+        task.add_done_callback(feature._subtitle_upload_tasks.discard)
+        await asyncio.sleep(0)
+        assert task.done() and task in feature._subtitle_upload_tasks
+        # A loop gathering a completed task can starve its removal callback.
+        with patch.object(asyncio, "gather", side_effect=AssertionError("already finished")):
+            response = await feature.storage_capability({"method":"wait_subtitle_uploads"})
+        assert response["value"]["settled"]
+        await asyncio.sleep(0)
+        assert not feature._subtitle_upload_tasks
+    asyncio.run(scenario())

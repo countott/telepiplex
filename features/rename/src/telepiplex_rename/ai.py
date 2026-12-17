@@ -69,25 +69,6 @@ JSON结构：
 输入事实如下：
 """
 
-MOVIE_CLEANUP_PLAN_PROMPT = """你是媒体库电影文件映射助手。根据已确认条目、多源证据、Prowlarr片源标题和完整文件树，选择唯一主视频。
-
-硬性规则：
-1. 只返回JSON，不要返回Markdown或解释。
-2. main_video 必须精确等于 file_tree 中一个视频的 relative_path；不能编造文件名。
-3. 结合片源标题、分辨率、版本、语言、时长/大小线索判断；大小不能单独作为结论。
-4. 其余视频保持未映射；禁止决定删除、丢弃或移动它们。不确定时 main_video 为空。
-5. evidence 只能引用输入事实，不输出虚构ID或自评置信分。
-
-JSON结构：
-{
-  "main_video": "relative/path/movie.mkv",
-  "reason": "string",
-  "evidence": ["string"]
-}
-
-输入事实如下：
-"""
-
 SEARCH_QUERY_NORMALIZATION_PROMPT = """你是影视搜索请求清洗器。只返回JSON，不要返回Markdown、解释或额外文字。
 
 任务：把用户输入拆解成可用于豆瓣/TVDB回查的候选查询。
@@ -243,18 +224,18 @@ def check_ai_api_available():
     url = ai_api_url(ai_config)
     if not url:
         if runtime_context.logger:
-            runtime_context.logger.warn("AI API URL 未定义.")
+            runtime_context.logger.warning("AI API URL 未定义.")
         return False
     model = ai_config.get("model", "")
     if not model:
         if runtime_context.logger:
-            runtime_context.logger.warn("AI 模型未定义.")
+            runtime_context.logger.warning("AI 模型未定义.")
         return False
     
     api_key = ai_config.get("api_key", "")
     if not api_key:
         if runtime_context.logger:
-            runtime_context.logger.warn("AI API Key 未定义.")
+            runtime_context.logger.warning("AI API Key 未定义.")
         return False
     return True
 
@@ -317,7 +298,7 @@ def chat_completion(tip_words, max_tokens=8192):
     try:
         response = requests.post(url, json=payload, headers=headers, timeout=_ai_request_timeout())
         if response.status_code != 200:
-            runtime_context.logger.warn(
+            runtime_context.logger.warning(
                 f"AI API请求失败: status_code={response.status_code}"
             )
             return None
@@ -530,23 +511,6 @@ def explain_unresolved_episode_files_with_ai(context: dict):
         "possible_causes": _bounded_text_list(plan.get("possible_causes")),
         "user_checks": _bounded_text_list(plan.get("user_checks")),
     }
-
-
-def infer_movie_cleanup_plan_with_ai(context: dict):
-    if not check_ai_api_available():
-        return None
-    prompt = MOVIE_CLEANUP_PLAN_PROMPT + json.dumps(
-        context or {}, ensure_ascii=False, indent=2
-    )
-    _log_ai_info(f"AI电影清理输入 context={_compact_json_for_log(context)}")
-    plan = request_structured_json(
-        prompt,
-        max_tokens=2048,
-        task="movie_selection",
-    ).value
-    if not isinstance(plan, dict):
-        return None
-    return plan
 
 
 def _without_prowlarr_query(value):

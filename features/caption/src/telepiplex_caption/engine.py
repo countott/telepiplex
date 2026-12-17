@@ -29,6 +29,7 @@ class Selection:
     document: SubtitleDocument
     quality: QualityReport
     rank: tuple
+    match_warnings: tuple | None = None
 
     def summary(self) -> dict:
         return {
@@ -41,7 +42,7 @@ class Selection:
             "bilingual": self.quality.bilingual,
             "cue_count": self.quality.cue_count,
             "timing_verified": self.quality.timing_verified,
-            "warnings": list(dict.fromkeys((*self.quality.warnings, *match_document(self.query, self.candidate, self.document).warnings))),
+            "warnings": list(dict.fromkeys((*self.quality.warnings, *(self.match_warnings if self.match_warnings is not None else match_document(self.query, self.candidate, self.document).warnings)))),
             "season": self.query.season,
             "episode": self.query.episode,
         }
@@ -192,6 +193,25 @@ class CaptionEngine:
         # Preserve the decoder's default call signature for existing integrations.
         args = (filename, content) if limits is None else (filename, content, limits)
         return await self._cached_cpu(key, extract_subtitles, *args)
+
+    def _members(self, documents, filename, content, candidate, query):
+        # Cache positions only. Decoded bodies remain subject to the original CPU byte budget.
+        if (len(documents) < 2 or query.episode is None or query.season is None
+                or candidate.metadata.get("episode_mapping") or query.media_type not in {"tv", "series"}):
+            return enumerate(documents)
+        key = ("members", hashlib.sha256(content).digest(), filename)
+        index = self._cpu_cache.get(key)
+        if index is None:
+            index = {None: []}
+            for pos, member in enumerate(documents):
+                season, numbers = episode_coordinates(member.filename)
+                if len(numbers) == 1 and season is not None:
+                    index.setdefault((season, next(iter(numbers))), []).append(pos)
+                else:
+                    index[None].append(pos)
+            self._cpu_cache.put(key, index)
+        positions = sorted(index[None] + index.get((query.season, query.episode), []))
+        return ((pos, documents[pos]) for pos in positions)
 
     async def _inspect_subtitle(self, document, query):
         context = json.dumps(query.to_dict() if query else None, sort_keys=True, ensure_ascii=False,
@@ -399,7 +419,7 @@ class CaptionEngine:
                 content, filename = await self._download(provider, candidate)
                 documents = await self._extract_subtitles(filename, content)
                 documents_seen.add(candidate.provider)
-                for member_index, document in enumerate(documents):
+                for member_index, document in self._members(documents, filename, content, candidate, query):
                     scoped = query
                     if query.media_type in {"series", "tv"} and query.episode is None:
                         season, episodes = episode_coordinates(document.filename)
@@ -430,9 +450,9 @@ class CaptionEngine:
                         reject(candidate, ",".join(match.reasons), document.filename)
                         continue
                     quality = await self._inspect_subtitle(document, scoped)
-                    rank = rank_subtitle(scoped, candidate, document, quality)
+                    rank = rank_subtitle(scoped, candidate, document, quality, match=match)
                     if rank is not None:
-                        remember(Selection(scoped, candidate, document, quality, rank), (*tie_order, member_index))
+                        remember(Selection(scoped, candidate, document, quality, rank, match.warnings), (*tie_order, member_index))
                     else:
                         reject(candidate, ",".join(quality.reasons) or "outside_language_priority", document.filename)
                 return []

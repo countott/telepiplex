@@ -70,6 +70,7 @@ from app.handlers.interaction_handler import (
     operation_control_callback,
     operation_gate,
     operation_render_lock,
+    show_pending_delivery,
     reconcile_deferred_operations,
     recover_active_operations,
     render_operation,
@@ -104,7 +105,7 @@ DEFAULT_PLUGIN_CATALOG_URL = PLUGIN_DEFAULTS["catalog"]
 
 
 def get_version(md_format=False):
-    version = "v3.14.0-host"
+    version = "v3.16.0-host"
     if md_format:
         return escape_markdown(version, version=2)
     return version
@@ -734,6 +735,9 @@ def configure_application(application, manager):
     if coordinator is not None:
         application.bot_data[COORDINATOR_KEY] = coordinator
         broker = getattr(manager, "broker", None)
+        sink = getattr(broker, "operation_sink", None)
+        if isinstance(sink, OperationReportSink):
+            sink.pending_delivery = lambda op, user, text: show_pending_delivery(application, op, user, text)
         operation_delivery = lambda record: render_operation(
             application,
             manager.router,

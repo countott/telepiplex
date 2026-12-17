@@ -12,7 +12,7 @@ from telepiplex_plugin_sdk import FeatureError
 from .media_naming import parse_episode_marker, sanitize_target_name
 
 
-SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".sup", ".vtt"}
+from telepiplex_plugin_sdk.media_formats import SUBTITLE_EXTENSIONS, TEXT_SUBTITLES
 
 _SEASON = re.compile(
     r"(?i)(?:^|[ ._\-/])(?:S|Season[ ._-]*)(\d{1,2})(?:$|[ ._\-/])"
@@ -31,12 +31,32 @@ def bundled_subtitles(tree):
             continue
         video_id = item["bundled_video_id"]
         if (item.get("is_dir") or not item.get("file_id") or not isinstance(video_id, str)
-                or item.get("language_code") != "chi" or not video_id
-                or PurePosixPath(item.get("path") or "").suffix.lower() not in {".srt", ".ssa", ".ass"}
+                or item.get("language_code") not in {"chi", "cht"} or not video_id
+                or PurePosixPath(item.get("path") or "").suffix.lower() not in TEXT_SUBTITLES
                 or not re.fullmatch(r"[a-fA-F0-9]{40}", str(item.get("sha1") or ""))):
             raise FeatureError("download_tree_incomplete", "包内字幕缺少有效文件证据。")
         links[item["file_id"]] = video_id
     return links
+
+
+def frozen_caption_tree(original, refreshed, placed):
+    """A fresh listing is evidence, never permission to organize new neighbours."""
+    by_id = {node["file_id"]: node for node in refreshed}
+    allowed = set()
+    for old in original:
+        identity = old.get("file_id")
+        current = by_id.get(identity)
+        if not current or current.get("is_dir") != old.get("is_dir", False):
+            raise FeatureError("media_changed", "原始文件已变化，已停止整理。")
+        sha = current.get("sha1") or current.get("sha") or current.get("file_sha1") or ""
+        if ((old.get("path") and current["path"] != old["path"])
+                or (old.get("relative_path") and current["relative_path"] != old["relative_path"])
+                or (not old.get("is_dir") and (
+                    (old.get("size") is not None and str(current.get("size")) != str(old["size"]))
+                    or (old.get("sha1") and sha.lower() != old["sha1"].lower())))):
+            raise FeatureError("media_changed", "原始文件指纹已变化，已停止整理。")
+        allowed.add(identity)
+    return [node for node in refreshed if node["file_id"] in allowed or node.get("path") in placed]
 
 
 def restore_bundled_subtitles(original, refreshed, links):
@@ -56,7 +76,7 @@ def restore_bundled_subtitles(original, refreshed, links):
                 != str(node.get("sha1") or "").lower()):
             raise FeatureError("download_tree_incomplete", "补字幕后包内字幕或对应视频发生变化，已停止整理。")
         if identity in links:
-            current.update(bundled_video_id=links[identity], language_code="chi", sha1=node["sha1"])
+            current.update(bundled_video_id=links[identity], language_code=node["language_code"], sha1=node["sha1"])
 
 
 def subtitle_language(node: dict) -> str:

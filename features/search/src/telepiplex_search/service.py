@@ -113,7 +113,7 @@ from .prowlarr_query import (
 from .prowlarr_waves import plan_prowlarr_waves
 from .source_schedule import SourceRequestKey, SourceScheduler
 from .release_gate import gate_releases
-from .release_identity import deduplicate_releases, stable_release_id
+from .release_identity import confirmed_releases, stable_release_id, IncrementalReleases
 from .release_report import circled_number, format_release_report, release_keyboard, release_confirmation
 from .release_score import rank_releases
 from .raw_search import RawSearch
@@ -4324,12 +4324,14 @@ class SearchFeature:
         contract: dict,
     ):
         stored["release_search_phase"] = "release_processing"
-        deduplicated = deduplicate_releases(raw_items)
-        gate = gate_releases(deduplicated, contract)
-        results = self.release_rank(
-            list(gate.eligible),
-            self._release_limit(),
-        )
+        window = stored.get("_release_window")
+        if window is not None and self.release_rank is rank_releases and window.contract is contract:
+            gate, results = window.update(raw_items, self._release_limit())
+            conflicts = window.conflicts
+        else:
+            deduplicated, conflicts = confirmed_releases(raw_items, contract)
+            gate = gate_releases(deduplicated, contract)
+            results = self.release_rank(list(gate.eligible), self._release_limit())
         if runtime_context.logger:
             log_search_event(
                 runtime_context.logger,
@@ -4343,11 +4345,13 @@ class SearchFeature:
                 ),
                 scope=(contract.get("retrieval") or {}).get("scope"),
                 raw_count=len(raw_items or []),
-                deduplicated_count=len(deduplicated),
+                deduplicated_count=gate.raw_count,
                 eligible_count=len(gate.eligible),
                 rejections=gate.rejection_counts,
             )
         release_by_id = stored.setdefault("release_by_id", {})
+        for identity in conflicts:
+            release_by_id.pop(identity, None)
         for item in results:
             release_by_id[stable_release_id(item)] = item
         stored["results"] = results
@@ -4433,6 +4437,8 @@ class SearchFeature:
         }
         completed_wave_indexer_ids = {"first": set(), "tail": set()}
         raw_items = []
+        if self.release_rank is rank_releases:
+            stored["_release_window"] = IncrementalReleases(contract)
         ranked = None
         ranked_count = -1
         down_indexers = []
@@ -4751,6 +4757,7 @@ class SearchFeature:
                 if delay > 0:
                     await asyncio.sleep(delay)
         finally:
+            stored.pop("_release_window", None)
             await cancel_wave_timer()
             for task in pending:
                 task.cancel()

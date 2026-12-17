@@ -93,11 +93,24 @@ class FeatureSdkRuntimeTest(unittest.IsolatedAsyncioTestCase):
             )
         self.assertEqual(raised.exception.code, "busy")
 
+        reopened = await client.request("resume", {}, deadline=1)
+        self.assertEqual(reopened, {"state":"healthy", "active_tasks":1})
         release.set()
         self.assertEqual((await active_call)["value"], 1)
         self.assertEqual(runtime.active_tasks, 0)
         resumed = await client.request("resume", {}, deadline=1)
         self.assertEqual(resumed["state"], "healthy")
+
+    async def test_oversized_response_is_a_typed_error(self):
+        from app.runtime.plugin_contract import ContractError
+        from app.runtime.plugin_rpc import RpcClient
+        async def large(request):
+            return {"body": "字"*400000}
+        await self._start(large)
+        client = RpcClient(self.socket_path, "token")
+        with self.assertRaises(ContractError) as error:
+            await client.request("capability.call", {"capability":"demo.echo", "method":"run"}, deadline=1)
+        self.assertEqual(error.exception.code, "response_too_large")
 
     async def test_shutdown_closes_server_and_removes_socket(self):
         from app.runtime.plugin_rpc import RpcClient

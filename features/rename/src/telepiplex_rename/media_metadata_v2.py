@@ -2,18 +2,14 @@
 
 from __future__ import annotations
 
-import re
 from copy import deepcopy
 from pathlib import PurePosixPath
 
-from telepiplex_plugin_sdk.episode_markers import has_multiple_episode_markers
+from telepiplex_plugin_sdk.media_files import scoped_episode, video_role
 from telepiplex_plugin_sdk.media_metadata_v2 import scope_contains_episode, validate_media_metadata_v2
 
 
-_EPISODE = re.compile(
-    r"(?i)(?<![A-Z0-9])S(?P<season>\d{1,3})E(?P<episode>\d{1,4})(?!\d)"
-)
-_VIDEO_SUFFIXES = {".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".wmv"}
+from telepiplex_plugin_sdk.media_formats import VIDEO_EXTENSIONS
 
 
 def naming_identity_from_v2(contract: dict) -> dict:
@@ -60,18 +56,18 @@ def observed_episode_plan(contract: dict, file_tree: list[dict]) -> dict:
         if not isinstance(raw, dict) or raw.get("is_dir"):
             continue
         path = str(raw.get("relative_path") or raw.get("path") or raw.get("name") or "")
-        if PurePosixPath(path).suffix.casefold() not in _VIDEO_SUFFIXES:
+        if PurePosixPath(path).suffix.casefold() not in VIDEO_EXTENSIONS:
             continue
         name = PurePosixPath(path).name
-        match = _EPISODE.search(name)
-        if match is None or has_multiple_episode_markers(name):
+        if video_role(path) != "main":
+            continue
+        season, episode = scoped_episode(path)
+        if season is None:
             unresolved.append({
                 "relative_path": path,
                 "reason_code": "coordinate_unparseable",
             })
             continue
-        season = int(match.group("season"))
-        episode = int(match.group("episode"))
         if not scope_contains_episode(scope, season, episode):
             unresolved.append({
                 "relative_path": path,

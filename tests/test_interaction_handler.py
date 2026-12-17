@@ -61,6 +61,21 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
         )
         return SimpleNamespace(application=application, bot=bot)
 
+    async def test_pending_download_cancel_uses_current_owner_and_bound_message(self):
+        from app.handlers import interaction_handler as handler
+        context = self.context()
+        self.coordinator.report("download", self.report(stage="downloaded", segment={
+            "role":"download", "presentation_kind":"text"}))
+        self.assertFalse(await handler.show_pending_delivery(context.application, "op-1", 2, "交接中"))
+        self.assertTrue(await handler.show_pending_delivery(context.application, "op-1", 1, "交接中"))
+        button = context.bot.send_message.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        with patch.object(handler, "_dispatch_operation_control", new_callable=AsyncMock) as dispatch, \
+                patch.object(handler, "repair_rejected_callback", new_callable=AsyncMock):
+            await handler.operation_control_callback(self.callback_update(button.callback_data, message_id=91), context)
+            dispatch.assert_not_called()
+            await handler.operation_control_callback(self.callback_update(button.callback_data, message_id=90), context)
+            dispatch.assert_awaited_once()
+
     def test_operation_render_lock_registry_drops_unused_operations(self):
         from app.handlers.interaction_handler import (
             OPERATION_RENDER_LOCKS_KEY,
@@ -350,6 +365,17 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(response["accepted"])
         self.assertEqual(response["state"], "cancelled")
+
+    async def test_running_reports_include_only_relevant_optional_routes(self):
+        from app.handlers.interaction_handler import OperationReportSink
+        from app.runtime.capability_router import CapabilityRouter
+        sink = OperationReportSink(self.coordinator, router=CapabilityRouter())
+        receipt = await sink("download", self.report(stage="downloaded"))
+        self.assertFalse(receipt["rename_available"])
+        self.assertNotIn("caption_available", receipt)
+        receipt = await sink("rename", self.report(operation_id="op-2", user_id=2, stage="organizing"))
+        self.assertFalse(receipt["caption_available"])
+        self.assertNotIn("rename_available", receipt)
 
     async def test_operation_sink_rejects_handoff_to_inactive_feature_without_mutation(self):
         from app.handlers.interaction_handler import OperationReportSink

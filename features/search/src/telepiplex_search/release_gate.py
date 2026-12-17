@@ -6,7 +6,7 @@ from collections import Counter
 from dataclasses import dataclass
 import re
 import unicodedata
-from urllib.parse import parse_qs, urlparse
+from telepiplex_plugin_sdk.magnet import magnet_info_hash
 
 
 _TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
@@ -586,16 +586,16 @@ def _download_key(item: dict) -> tuple[str, str]:
         or ""
     ).strip()
     if magnet:
-        query = parse_qs(urlparse(magnet).query)
-        xt = next(iter(query.get("xt") or []), "")
-        if xt.casefold().startswith("urn:btih:"):
-            return "infohash", xt.rsplit(":", 1)[-1].upper()
+        if digest := magnet_info_hash(magnet):
+            return "infohash", digest.upper()
         return "magnet", magnet
     download = str(
         item.get("download_url")
         or item.get("downloadUrl")
         or ""
     ).strip()
+    if digest := magnet_info_hash(download):
+        return "infohash", digest.upper()
     if download:
         return "download", download
     return "", ""

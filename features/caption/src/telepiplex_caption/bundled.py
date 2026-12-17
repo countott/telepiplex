@@ -3,11 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import defaultdict
 import hashlib
 from pathlib import PurePosixPath
 import re
-import unicodedata
+from telepiplex_plugin_sdk.sidecars import video_index, match_sidecar, sidecar_stem as _stem
 
 from telepiplex_plugin_sdk import FeatureError
 from telepiplex_plugin_sdk.episode_markers import episode_coordinates, has_multiple_episode_markers
@@ -20,23 +19,8 @@ from .quality import inspect_subtitle, subtitle_priority
 
 CHUNK_BYTES = 192 * 1024
 _MAX_BYTES = 8 * 1024 * 1024
-_SUPPORTED = {".srt", ".ass", ".ssa"}
+from telepiplex_plugin_sdk.media_formats import TEXT_SUBTITLES as _SUPPORTED
 _SIDECARS = _SUPPORTED | {".vtt", ".sup", ".idx", ".sub"}
-_SUBDIRS = {"sub", "subs", "subtitle", "subtitles", "字幕"}
-# Suffixes only establish a filename relationship. They never decide language.
-_LANGUAGE = re.compile(
-    r"[ ._+&\-\[【(]+(?:zh[-_](?:hans|hant|cn|tw)|chi|chs|cht|zho|zh|eng|en|english|"
-    r"简中|简体|繁中|繁体|中英|简英|繁英|双语|简中双语|简英双语|中英双语|chseng|chteng)[\]】)]*$"
-)
-_RESOLUTION = re.compile(r"[ ._-](?:480|576|720|1080|2160)p(?:[ ._-]|$)")
-
-
-def _stem(path, *, subtitle=False):
-    stem = unicodedata.normalize("NFKC", path.stem).casefold()
-    if subtitle:
-        while match := _LANGUAGE.search(stem):
-            stem = stem[:match.start()]
-    return re.sub(r"[ ._-]+", " ", stem).strip()
 
 
 def _index(tree):
@@ -64,51 +48,29 @@ def _index(tree):
             subtitles.append(item)
     if len(subtitles) > 32:
         raise FeatureError("invalid_request", "at most 32 subtitles per inspection")
-    videos = defaultdict(list)
-    for video in video_items(tree):
-        path = PurePosixPath(video["path"])
-        if has_multiple_episode_markers(path.name):
-            continue
-        full = _stem(path)
-        primary = _RESOLUTION.split(full, maxsplit=1)[0]
-        for key in {full, primary}:
-            if key:
-                videos[path.parent, key].append(video)
-        coordinate = episode_coordinates(path.name)
-        if coordinate[0] is not None:
-            videos[path.parent, coordinate].append(video)
-    return videos, subtitles
+    return video_index(video_items(tree)), subtitles
 
 
 def _match(videos, path, metadata, context):
-    if has_multiple_episode_markers(path.name):
-        raise ValueError("multi_episode_subtitle")
-    stem = _stem(path, subtitle=True)
-    parents = [path.parent]
-    if path.parent.name.casefold() in _SUBDIRS:
-        parents.append(path.parent.parent)
-    # A subtitle labelled only S01E02 has no title of its own. Require a
-    # confirmed series and exactly one video with that coordinate, then
-    # check the video title against the confirmed identity below.
-    coordinate_only = bool(metadata is not None and re.fullmatch(r"s\d{1,3} *e\d{1,4}|\d{1,2}x\d{1,4}", stem))
-    key = episode_coordinates(path.name) if coordinate_only else stem
-    matches = [item for folder in parents for item in videos.get((folder, key), ())]
-    if len(matches) != 1:
-        raise ValueError("ambiguous_video" if matches else "no_matching_video")
-    video = matches[0]
+    video, stem, coordinate_only = match_sidecar(videos, path, confirmed=metadata is not None)
     name = PurePosixPath(video["path"]).name
-    season, episode = episode_coordinates(name)
-    if episode_coordinates(path.name) != (season, episode):
-        raise ValueError("episode_mismatch")
+    from telepiplex_plugin_sdk.media_files import scoped_episode, title_key
+    season, episode = scoped_episode(video["path"])
     if metadata is not None:
         query = make_query(metadata, context, video)
         if query.media_type == "movie" and season is not None:
             raise ValueError("episode_for_movie")
     else:
-        query = MediaQuery(stem, video_path=video["path"], release_name=name,
+        query = MediaQuery(stem, original_language=str(context.get("original_language") or ""), video_path=video["path"], release_name=name,
                            media_type="series" if season is not None else "movie",
                            season=season, episode=episode, duration_seconds=_duration(video.get("duration_seconds")))
     title = _stem(PurePosixPath(name)) if coordinate_only else stem
+    if metadata and season and episode_coordinates(name)[0] is None:
+        # Season 01/01.mkv carries the title in the enclosing work folder.
+        folder = PurePosixPath(video["path"]).parent.parent.name
+        if not any(title_key(alias) and title_key(alias) in title_key(folder) for alias in query.aliases):
+            raise ValueError("metadata_mismatch")
+        title = query.title
     candidate = SubtitleCandidate("bundled", video["file_id"], title, release_name=path.stem)
     if not match_candidate(query, candidate).accepted:
         raise ValueError("metadata_mismatch")
@@ -156,9 +118,10 @@ async def _read_report(host, item, query):
         raise FeatureError("subtitle_inspection_failed", "could not inspect existing subtitle") from exc
 
 
-async def existing_subtitle(host, candidates, query):
-    """Use the library language policy, independent of download cleanup rules."""
+async def existing_subtitle(host, candidates, query, *, review=None):
+    """Match by the same policy as a download; deletions require separate review."""
     error = None
+    best, score = None, 0
     for item in candidates:
         if not _verified_snapshot(item):
             error = FeatureError("unverified_subtitle_snapshot", "cannot verify the subtitle snapshot")
@@ -168,9 +131,17 @@ async def existing_subtitle(host, candidates, query):
         except FeatureError as exc:
             error = exc
             continue
-        if subtitle_priority(query, report):
-            return {"status": "exists", "path": item["path"], "language": report.language,
+        priority = subtitle_priority(query, report)
+        if (review is not None and report.accepted and report.bilingual and query.original_language
+                and query.original_language.casefold() not in {"en", "eng", "english", "und", "unknown", "mul", "zxx"}):
+            review.append({k:item[k] for k in ("path", "file_id", "size", "sha1")})
+        if priority > score:
+            score = priority
+            best = {"status": "exists", "path": item["path"], "language": report.language,
+                    "file_id": item["file_id"], "sha1": item["sha1"], "size": item["size"],
                     "bilingual": report.bilingual, "format": report.format}
+    if best:
+        return best
     if error:
         raise error
     return None
@@ -194,11 +165,14 @@ async def _inspect(host, item, videos, metadata, context):
         return {**result, "reasons": [exc.code]}
     reasons = list(report.reasons)
     if report.accepted:
-        if report.language != "chi":
-            reasons.append("not_simplified_chinese")
-        if not report.bilingual:
-            reasons.append("not_bilingual")
-        result["status"] = "not_eligible" if reasons else "eligible"
+        if str(query.original_language or "").strip().casefold() in {"", "und", "unknown", "mul", "zxx"}:
+            result["status"] = "unresolved"
+            reasons.append("original_language_unknown")
+        else:
+            qualifies = subtitle_priority(query, report)
+            result["status"] = "eligible" if qualifies else "not_eligible"
+            if not qualifies:
+                reasons.append("language_policy")
     return {**result, "format": report.format, "encoding": report.encoding,
             "language": report.language, "bilingual": report.bilingual, "cue_count": report.cue_count,
             "bilingual_ratio": report.bilingual_ratio, "timing_verified": report.timing_verified,
@@ -212,4 +186,4 @@ async def inspect_bundled(host, payload):
     if not isinstance(context, dict):
         raise FeatureError("invalid_request", "invalid subtitle context")
     results = [await _inspect(host, item, videos, metadata, context) for item in subtitles]
-    return {"status": "inspected", "results": results}
+    return {"status": "inspected", "policy_version": 2, "results": results}

@@ -11,6 +11,11 @@ def _stored_result(result):
     """Store shared details on the organization receipt, preserving both API views."""
     summary = result.get("file_results")
     payload = result.get("event_payload")
+    if (isinstance(payload, dict) and payload.get("file_tree_transport") == "snapshot_ref_v1"
+            and payload.get("file_tree_snapshot") and payload.get("file_tree")):
+        # read_snapshot verifies the independent, durable copy before every run.
+        payload = {**payload, "file_tree":[]}
+        result = {**result, "event_payload":payload}
     receipt = payload.get("organization_result") if isinstance(payload, dict) else None
     if (isinstance(summary, dict) and isinstance(receipt, dict)
             and isinstance(summary.get("files"), list) and summary["files"]
@@ -44,6 +49,11 @@ class RenameJobStore:
                 result_json TEXT NOT NULL DEFAULT '{}', updated_at REAL NOT NULL
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS rename_jobs_state_updated ON rename_jobs(state, updated_at)")
+            for field in ("resume", "results_id"):
+                db.execute(f"""CREATE INDEX IF NOT EXISTS rename_caption_{field} ON rename_jobs(
+                    json_extract(result_json,'$.event_payload.caption_result.{field}'),
+                    json_extract(result_json,'$.event_payload.chat_id'),
+                    json_extract(result_json,'$.event_payload.user_id'))""")
             db.execute("UPDATE rename_jobs SET state='failed' WHERE state='processing'")
 
     def get(self, job_id):
@@ -87,6 +97,34 @@ class RenameJobStore:
         if not cursor.rowcount:
             return None
         return {"job_id": str(job_id), "state": str(state), "result": result or {}}
+
+    def caption_resume(self, token, chat_id, user_id):
+        with sqlite3.connect(self.path) as db:
+            row = db.execute("""SELECT json_extract(result_json,'$.event_payload') FROM rename_jobs
+                WHERE state IN ('completed','partial_completed') AND
+                json_extract(result_json,'$.event_payload.caption_result.resume')=? AND
+                json_extract(result_json,'$.event_payload.chat_id')=? AND
+                json_extract(result_json,'$.event_payload.user_id')=? LIMIT 1""",
+                (token, chat_id, user_id)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def caption_results(self, token, chat_id, user_id, page, *, lookahead=False):
+        with sqlite3.connect(self.path) as db:
+            record = db.execute("""SELECT json_extract(result_json,'$.event_payload.caption_result')
+                FROM rename_jobs WHERE state IN ('completed','partial_completed','failed')
+                AND json_extract(result_json,'$.event_payload.caption_result.results_id')=?
+                AND json_extract(result_json,'$.event_payload.chat_id')=?
+                AND json_extract(result_json,'$.event_payload.user_id')=? LIMIT 1""",
+                (token, chat_id, user_id)).fetchone()
+        if not record:
+            return []
+        data = json.loads(record[0])
+        items = data.get("items", [])
+        rows = [r for r in items if r["status"] != "completed"]
+        rows.extend({"video_path": p["name"], "status": "pending", "reason": "尚未处理"}
+                    for p in data.get("pending", []))
+        rows.extend(r for r in items if r["status"] == "completed")
+        return rows[(page - 1) * 10:page * 10 + int(lookahead)]
 
     def find_awaiting_metadata(self, selector):
         """Resolve either a legacy job id or a durable short callback token."""

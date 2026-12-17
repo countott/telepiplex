@@ -40,7 +40,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.14.0 supports old and new Features together. The new packages require Host API 1.11 and bundle SDK 2.5.1.
+Host 3.16.0 supports old and new Features together. The new packages require Host API 1.11 and bundle SDK 2.7.0.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -101,7 +101,7 @@ Use the buttons to install `download`, `search`, and `rename` in that order. Onl
 
 You can fill in the main configuration before installing modules. You can also send `/config` to edit shared or module settings and confirm changes to the same file.
 
-Upgrade Host to 3.14.0 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
+Upgrade Host to 3.16.0 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
 
 Edit several fields within an ordinary settings group. The panel marks pending fields and previews the changes with sensitive values hidden. Select a field again to revise or undo it. Confirm once to validate and save the group. Cancel all changes or send `/q` to discard them. Correct validation errors in place. If someone changed the same field, reopen the group to review the latest values.
 
@@ -164,9 +164,9 @@ Typical output looks like this. Actual names come from confirmed metadata:
         └── Westworld S01E01.chi.srt
 ```
 
-Movie folders use `Chinese Title (Year) ⋯ Title`; series roots use `Chinese Title (Premiere Year) ⋯ Title`. The frozen naming title prefers source-backed Romaji for Japanese animation and English for live action and other animation. Movie filenames omit the year. All seasons share the series premiere year in the root folder; season folders and episode files omit it. Existing season/episode numbering stays in place. External subtitles retain their real extension. The `.chi` suffix is a naming convention, not evidence that the subtitle language was detected as Chinese.
+Movie folders use `Chinese Title (Year) ⋯ Title`; series roots use `Chinese Title (Premiere Year) ⋯ Title`. The frozen naming title prefers source-backed Romaji for Japanese animation and English for live action and other animation. Movie filenames omit the year. All seasons share the series premiere year in the root folder; season folders and episode files omit it. Existing season/episode numbering stays in place. External subtitles retain their real extension. Verified subtitles use `.chi` or `.cht` based on their content. For multiple copies of the same film or episode, select the video to keep on the download card. Cleanup waits for all selections and a fresh check of the file tree. Cancelling or timing out preserves the files.
 
-**Download cleanup and existing-media organization have different rules.** Download keeps videos that meet `minimum_video_size_mib` (default **100 MiB**) and SRT, ASS or SSA files verified by Caption as Simplified Chinese–English subtitles for one of those videos. It removes other files even when the threshold is `0`. Cleanup stops before deletion if no qualifying video exists. Without an active Caption installation, Download removes all non-video files as before. For existing media, `/rename` leaves unmatched files in place and reports them. See [Download cleanup](features/download/README.md).
+**Download cleanup and existing-media organization have different rules.** Download keeps videos that meet `minimum_video_size_mib` (default **100 MiB**) and SRT, ASS or SSA files verified by Caption for a specific video under the original-language policy. Non-English titles require Chinese-only subtitles, preferring Simplified Chinese. Subtitle decisions that need work or language evidence wait for Rename to confirm the work. Ambiguous tracks stay in place. The size threshold applies only to videos. Cleanup stops before deletion if no qualifying video exists. Without an active Caption installation, Download removes all non-video files as before. For existing media, `/rename` leaves unmatched files in place and reports them. See [Download cleanup](features/download/README.md).
 
 ### Manage Plex
 
@@ -287,19 +287,19 @@ The v3 main YAML stores directory references, shared credentials and one automat
 
 | Component | Version |
 | --- | --- |
-| Host | `3.14.0` |
-| SDK | `2.5.1` |
-| `download` | `2.8.1` |
-| `search` | `2.15.0` |
-| `rename` | `2.9.0` |
+| Host | `3.16.0` |
+| SDK | `2.7.0` |
+| `download` | `2.10.0` |
+| `search` | `2.17.0` |
+| `rename` | `2.11.0` |
 | `sync` | `2.2.1` |
-| `caption` | `1.9.0` |
+| `caption` | `1.11.0` |
 
-The post-rename prompt for a series expires after 60 seconds. Update Host, Caption and Rename before Download. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
+The post-rename prompt for a series expires after 60 seconds. Pause new downloads while updating Host, Search, Caption, Download and Rename in that order. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
 
-Host 3.14.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.5.1. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
+Host 3.16.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.7.0. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
 
-Before using aired episode ranges, update Host first, then Download, Rename and any installed Caption and Sync Features. Update Search last. Earlier SDK versions cannot read the new `episode_range` field.
+Use the cancel button for pending handoffs, `/caption results <token>` for detailed results and `/caption resume <token>` for verified remaining files. Earlier SDK versions cannot read the new `episode_range` field.
 
 `main` is the active source branch for Core/Host and all five Features. The Host uses `telepiplex-v<semver>` tags, with release commits verified as contained in remote `main`. The release workflow publishes `ghcr.io/<owner>/telepiplex:<semver>` and `latest`, then creates a GitHub Release titled `Telepiplex <semver>` for that tag explicitly marked **Latest**. An ordinary `main` push does not update official images or Latest entry points.
 

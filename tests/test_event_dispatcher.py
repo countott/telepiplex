@@ -1,3 +1,5 @@
+from unittest.mock import patch
+import time
 import tempfile
 import unittest
 import sqlite3
@@ -37,6 +39,63 @@ class InternalErrorThenSuccessClient(SubscriberClient):
 
 
 class EventDispatcherTest(unittest.IsolatedAsyncioTestCase):
+    async def test_idle_backoff_preserves_wakes_during_delivery(self):
+        from app.runtime.event_dispatcher import EventDispatcher
+        from unittest.mock import patch
+        dispatcher = EventDispatcher(None, None, retry_interval=1)
+        samples = []
+
+        async def deliver():
+            if len(samples) == 2:
+                dispatcher.wake()
+
+        async def wait(coro, timeout):
+            coro.close()
+            samples.append((timeout, dispatcher._wake.is_set()))
+            if len(samples) == 4:
+                dispatcher._closed.set()
+            if not dispatcher._wake.is_set():
+                raise TimeoutError
+
+        dispatcher.deliver_once = deliver
+        with patch("app.runtime.event_dispatcher.asyncio.wait_for", wait):
+            await dispatcher._run()
+        self.assertGreater(samples[1][0], samples[0][0])
+        self.assertTrue(samples[2][1])
+        self.assertEqual(samples[3][0], samples[0][0])
+
+    async def test_temporary_backlog_preserves_job_order_across_restart(self):
+        from app.runtime.capability_router import CapabilityRouter
+        from app.runtime.event_dispatcher import EventDispatcher
+        from app.runtime.event_journal import EventJournal
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)/"journal.db"
+            journal = EventJournal(path)
+            router, client = CapabilityRouter(), SubscriberClient()
+            sub = manifest("rename", subscribes=("download.completed",))
+            router.activate("rename", sub, client)
+            journal.set_subscriptions("rename", sub.subscribes)
+            for i in range(102):
+                journal.publish("download.completed", {"job_id":str(i if i != 100 else 0), "i":i}, str(i))
+            dispatcher = EventDispatcher(router, journal, retry_interval=10)
+            self.assertEqual(await dispatcher.deliver_once(), 0)
+            self.assertEqual(len(client.calls), 100)
+            journal.close()
+            journal = EventJournal(path)
+            self.addCleanup(journal.close)
+            dispatcher = EventDispatcher(router, journal)
+            client.fail = False
+            self.assertEqual([e.payload["i"] for e in journal.pending("rename", due_only=True)], [101])
+            with patch("app.runtime.event_journal.time.time", return_value=time.time()+11):
+                # Even if a slow first pass outlasts backoff, the untouched job goes first.
+                dispatcher.batch_size = 1
+                self.assertEqual(await dispatcher.deliver_once(), 1)
+                self.assertEqual(client.calls[-1][1]["payload"]["i"], 101)
+                dispatcher.batch_size = 100
+                self.assertEqual(await dispatcher.deliver_once(), 100)
+                self.assertEqual(await dispatcher.deliver_once(), 1)
+            self.assertEqual(client.calls[-1][1]["payload"]["i"], 100)
+
     async def test_acknowledges_only_successful_delivery_and_retries_pending(self):
         from app.runtime.capability_router import CapabilityRouter
         from app.runtime.event_dispatcher import EventDispatcher
@@ -62,7 +121,8 @@ class EventDispatcherTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(journal.pending("rename")), 1)
 
             client.fail = False
-            delivered = await dispatcher.deliver_once()
+            with patch("app.runtime.event_journal.time.time", return_value=time.time()+1):
+                delivered = await dispatcher.deliver_once()
             self.assertEqual(delivered, 1)
             self.assertEqual(journal.pending("rename"), [])
             method, params, _deadline, key = client.calls[-1]
@@ -243,7 +303,8 @@ class EventDispatcherTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(journal.pending("rename")), 1)
 
             coordinator.record_handoff_event = bind
-            self.assertEqual(await dispatcher.deliver_once(), 1)
+            with patch("app.runtime.event_journal.time.time", return_value=time.time()+301):
+                self.assertEqual(await dispatcher.deliver_once(), 1)
             self.assertEqual(len(client.calls), 1)
             self.assertEqual(journal.pending("rename"), [])
             stored = coordinator.get_handoffs("op-bind-before-delivery")[0]
@@ -823,12 +884,14 @@ class EventDispatcherTest(unittest.IsolatedAsyncioTestCase):
             dispatcher = EventDispatcher(router, journal, max_attempts=2)
 
             await dispatcher.deliver_once()
-            await dispatcher.deliver_once()
+            with patch("app.runtime.event_journal.time.time", return_value=time.time()+301):
+                await dispatcher.deliver_once()
 
             self.assertEqual(len(journal.pending("rename")), 1)
             self.assertEqual(journal.dead_letters("rename"), [])
 
-            self.assertEqual(await dispatcher.deliver_once(), 1)
+            with patch("app.runtime.event_journal.time.time", return_value=time.time()+602):
+                self.assertEqual(await dispatcher.deliver_once(), 1)
             self.assertEqual(journal.pending("rename"), [])
 
     async def test_terminal_operation_acks_pending_handoff_without_delivery(self):

@@ -34,7 +34,7 @@ def inspect(tmp_path, files, data=b"", *, settings=None, fail=False, **payload):
     engine = Mock(retrieve=AsyncMock())
     feature = CaptionFeature(config=settings or {}, host=host, state_path=tmp_path, engine=engine)
     result = asyncio.run(feature.capability({"method": "inspect_bundled", "payload": {
-        "file_tree": files, **payload,
+        "file_tree": files, "subtitle_context": {"original_language": "en"}, **payload,
     }}))
     engine.retrieve.assert_not_called()
     assert "chunk_base64" not in str(result) and "normalized_text" not in str(result)
@@ -46,8 +46,8 @@ def inspect(tmp_path, files, data=b"", *, settings=None, fail=False, **payload):
     (make_srt(bilingual=True, encoding="gb18030"), "Test.Work.2020.cht.srt", "eligible", "chi"),
     (make_ass(bilingual=True, split_layers=True), "Subs/Test.Work.2020[简英双语].ASS", "eligible", "chi"),
     (make_ass(bilingual=True), "Test.Work.2020.ssa", "eligible", "chi"),
-    (make_srt(), "Test.Work.2020.CHS&ENG.srt", "not_eligible", "chi"),
-    (make_srt(bilingual=True, traditional=True), "Test.Work.2020.zh-Hans.en.srt", "not_eligible", "cht"),
+    (make_srt(), "Test.Work.2020.CHS&ENG.srt", "eligible", "chi"),
+    (make_srt(bilingual=True, traditional=True), "Test.Work.2020.zh-Hans.en.srt", "eligible", "cht"),
 ])
 def test_content_overrides_filename_and_never_triggers_external_search(tmp_path, document, name, status, language):
     data = document.content
@@ -120,14 +120,14 @@ def test_runtime_checks_and_disabled_feature(tmp_path):
     assert calls == 0 and rows[0]["status"] == "unresolved"
 
 
-def test_unidentified_package_still_checks_duration_and_edition(tmp_path):
+def test_unidentified_package_still_checks_duration_without_edition_gate(tmp_path):
     data = make_srt(bilingual=True).content
     video = {**movie(file_id="video-1"), "duration_seconds": 7200}
     rows, calls = inspect(tmp_path, [video, sidecar(data)], data)
     assert calls == 1 and rows[0]["status"] == "unresolved"
     assert "likely_partial_subtitle" in rows[0]["reasons"]
     rows, calls = inspect(tmp_path, [movie("Test.Work.2020.1080p.Extended.mkv"), sidecar(data)], data)
-    assert calls == 0 and rows[0]["status"] == "unresolved"
+    assert calls == 1 and rows[0]["status"] == "eligible"
 
 
 def test_bad_sidecar_does_not_prevent_inspection_of_a_sibling(tmp_path):
@@ -151,3 +151,13 @@ def test_bare_coordinate_requires_one_verified_episode(tmp_path, videos, expecte
                           data, media_metadata=metadata(series=True))
     assert rows[0]["status"] == expected, rows
     assert calls == int(expected == "eligible")
+
+@pytest.mark.parametrize("language,bilingual,expected", [
+    ("ja", False, "eligible"), ("zh", True, "not_eligible"), ("ja", True, "not_eligible"),
+    ("en", True, "eligible"), ("", False, "unresolved"),
+])
+def test_language_policy_includes_flv_and_variant(tmp_path, language, bilingual, expected):
+    data = make_srt(bilingual=bilingual).content
+    rows, calls = inspect(tmp_path, [movie("Test.Work.2020.flv"), sidecar(data, "Subs/Test.Work.2020.variant-02.chi.srt")],
+                          data, media_metadata=metadata(), subtitle_context={"original_language": language})
+    assert calls == 1 and rows[0]["status"] == expected

@@ -6,6 +6,10 @@ quality. Downloaded bodies must pass archive.py and quality.py before use.
 from __future__ import annotations
 
 import html
+import hashlib
+import threading
+from copy import deepcopy
+from .cache import BoundedCPUCache
 import http.cookiejar
 import http.cookies
 import ipaddress
@@ -453,6 +457,26 @@ class CookieWebsiteProvider(SubtitleProvider):
         super().__init__(*args, **kwargs)
         self.cookie_jar = http.cookiejar.CookieJar()
         self._seeded_cookie = ""
+        self._work_pages = BoundedCPUCache(max_bytes=4 * 1024 * 1024, max_entries=24, ttl_seconds=180)
+        self._work_lock = threading.Lock()
+
+    def _work_page(self, page, query, fetch):
+        # Only parsed discovery rows can be reused. Never cache a login, error,
+        # download link response or a per-episode search under a work-wide key.
+        session = hashlib.sha256(str((self.config.get("cookie"), self.config.get("user_agent"),
+            sorted((c.domain, c.path, c.name, c.value) for c in self.cookie_jar))).encode()).digest()
+        key = (self.base_url, page, session, query.title, query.original_title, tuple(query.aliases),
+               query.year, query.media_type, query.season)
+        with self._work_lock:
+            rows = self._work_pages.get(key)
+        if rows is not None:
+            return deepcopy(rows)
+        rows = fetch()
+        if rows is None:
+            return []
+        with self._work_lock:
+            self._work_pages.put(key, deepcopy(rows))
+        return rows
 
     def _request(self, url: str, **kwargs) -> HttpResponse:
         headers = dict(kwargs.pop("headers", {}) or {})
@@ -658,7 +682,7 @@ class SubHDProvider(CookieWebsiteProvider):
                 match_candidate(query, candidate).accepted for candidate in results):
             title_terms = _query_text(replace(query, season=None, episode=None))
             if title_terms != terms:
-                results = self._search_page(title_terms, query) + results
+                results = self._work_page(title_terms, query, lambda: self._search_page(title_terms, query)) + results
         return list({candidate.candidate_id: candidate for candidate in results}.values())
 
     def _search_page(self, terms: str, query: MediaQuery) -> list[SubtitleCandidate]:
@@ -761,7 +785,13 @@ class ZimukuProvider(CookieWebsiteProvider):
         known_titles = (query.title, query.original_title, *query.aliases)
         results = self._catalog(page, work_titles=known_titles)
         for path in catalogs[:3]:
-            results.extend(self._catalog(self._page(self.base_url + path), work_titles=known_titles))
+            def load_catalog():
+                body = self._page(self.base_url + path)
+                rows = self._catalog(body, work_titles=known_titles)
+                if rows or any(word in body for word in ("没有找到", "未找到", "无搜索结果", "没有搜索到")):
+                    return rows
+                return None
+            results.extend(self._work_page(path, query, load_catalog))
             if len(results) >= self.max_candidates:
                 break
         if not results and not any(word in page for word in ("没有找到", "未找到", "无搜索结果", "没有搜索到")):

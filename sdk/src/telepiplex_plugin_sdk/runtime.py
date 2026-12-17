@@ -177,6 +177,11 @@ class FeatureRuntime:
                 separators=(",", ":"),
                 allow_nan=False,
             ) + "\n").encode("utf-8")
+            if len(encoded) > self.max_frame_bytes:
+                encoded = (json.dumps({
+                    "type": "response", "id": request_id, "ok": False,
+                    "error": {"code": "response_too_large", "message": "response exceeds frame limit"},
+                }, separators=(",", ":")) + "\n").encode("utf-8")
             if len(encoded) <= self.max_frame_bytes:
                 writer.write(encoded)
                 await writer.drain()
@@ -208,10 +213,14 @@ class FeatureRuntime:
                 "interrupted_task_ids": sorted(self._background_tasks),
             }
         if method == "resume":
-            if self.active_tasks:
+            if self.state == "stopped":
+                raise FeatureError("unavailable", "Feature has stopped")
+            # Cancelling drain reopens admission to this same process. Existing
+            # work remains accounted for and must never be restarted or dropped.
+            if self.active_tasks and self.state != "draining":
                 raise FeatureError("busy", "Feature still has active tasks")
             self.state = "healthy"
-            return {"state": self.state, "active_tasks": 0}
+            return {"state": self.state, "active_tasks": self.active_tasks}
         if method == "shutdown":
             self.state = "stopped"
             asyncio.get_running_loop().call_soon(self._shutdown.set)

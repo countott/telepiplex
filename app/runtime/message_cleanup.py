@@ -106,14 +106,16 @@ class MessageCleanupWorker:
     async def run(self):
         while True:
             self._wake.clear()
+            delay = self.interval
             try:
                 await self.run_once()
+                delay = self.coordinator.cleanup_delay(self.interval)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 _LOGGER.warning("Telepiplex message cleanup worker failed: %s", type(exc).__name__)
             try:
-                await asyncio.wait_for(self._wake.wait(), self.interval)
+                await asyncio.wait_for(self._wake.wait(), delay)
             except asyncio.TimeoutError:
                 pass
 

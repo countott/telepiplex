@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from dataclasses import replace
 import re
 
 from telepiplex_plugin_sdk import FeatureError
@@ -20,7 +21,6 @@ from .models import DownloadCompletedEvent, PostDownloadResult
 from .ai import (
     ai_api_url,
     explain_unresolved_episode_files_with_ai,
-    infer_movie_cleanup_plan_with_ai,
     infer_tvdb_episode_plan_with_ai,
 )
 from .media_naming import (
@@ -150,7 +150,7 @@ def validate_inline_tree(tree, *, root_path="", max_nodes=1000):
                        and relative == root.rsplit("/", 1)[-1] and absolute == root)
         related_sidecar = bool(related_file_scope and not node["is_dir"] and len(parts) == 1
             and absolute == str(root_file.parent / relative)
-            and relative in {f"{root_file.stem}.{language}.{extension}" for language in ("chi", "cht") for extension in ("srt", "ass", "vtt", "ssa")})
+            and re.fullmatch(re.escape(root_file.stem) + r"(?:\.variant-(?:0[2-9]|[12]\d|3[0-2]))?\.(?:chi|cht)\.(?:srt|ass|vtt|ssa)", relative))
         if absolute and root and absolute != f"{root}/{relative}" and not single_file and not related_sidecar:
             raise FeatureError("download_tree_incomplete", "inline file tree path is outside its declared root")
         identities.add(identity)
@@ -488,13 +488,6 @@ def _public_file_results(file_first: dict) -> dict:
     return result
 
 
-def _selection_key(value):
-    name = Path(str(value or "").replace("\\", "/")).name
-    suffix = Path(name).suffix.lower()
-    stem = name[: -len(suffix)] if suffix in VIDEO_EXTENSIONS else name
-    return re.sub(r"[^0-9a-z\u3400-\u9fff]+", " ", stem.casefold()).strip()
-
-
 def _video_nodes(file_tree):
     return [
         item for item in file_tree
@@ -505,98 +498,14 @@ def _video_nodes(file_tree):
     ]
 
 
-def _movie_plan_hints(event, media_metadata):
-    strong = []
-    release = event.release if isinstance(event.release, dict) else {}
-    ordinary = [
-        release.get("title"),
-        event.resource_name,
-    ]
-    return strong, ordinary
-
-
-def _find_unique_hint(video_nodes, hints):
-    for hint in hints:
-        hint_path = str(hint or "").strip("/")
-        hint_key = _selection_key(hint_path)
-        matches = [
-            node for node in video_nodes
-            if hint_path in {
-                str(node.get("relative_path") or "").strip("/"),
-                str(node.get("name") or ""),
-            }
-            or (hint_key and _selection_key(node.get("name")) == hint_key)
-        ]
-        if len(matches) == 1:
-            return matches[0]
-    return None
-
-
-def _lookup_ai_movie_selection(video_nodes, plan):
-    if not isinstance(plan, dict):
-        return None
-    index = {}
-    basename_counts = {}
-    for node in video_nodes:
-        relative = str(node.get("relative_path") or node.get("name") or "").strip("/")
-        index[relative] = node
-        name = str(node.get("name") or "")
-        basename_counts[name] = basename_counts.get(name, 0) + 1
-    for node in video_nodes:
-        name = str(node.get("name") or "")
-        if basename_counts.get(name) == 1:
-            index[name] = node
-    main = index.get(str(plan.get("main_video") or "").strip("/"))
-    return main
-
-
-def _choose_movie_main_video(event, naming_metadata, file_tree):
-    video_nodes = _video_nodes(file_tree)
-    if not video_nodes:
-        return None, ""
-    media_metadata, _present = _media_metadata_state(event)
-    strong, ordinary = _movie_plan_hints(event, media_metadata)
-    main = _find_unique_hint(video_nodes, strong)
-    if main:
-        return main, "confirmed_source_hint"
-    if len(video_nodes) == 1:
-        return video_nodes[0], "unique_video"
-    main = _find_unique_hint(video_nodes, ordinary)
-    if main:
-        return main, "release_filename"
-
-    context = {
-        "confirmed_media_metadata": media_metadata,
-        "naming_metadata": naming_metadata,
-        "release": event.release or {},
-        "resource_name": event.resource_name,
-        "download_root": event.final_path,
-        "file_tree": file_tree,
-    }
-    ai_plan = (
-        infer_movie_cleanup_plan_with_ai(context)
-        if _has_ai_episode_inference_config()
-        else None
-    )
-    main = _lookup_ai_movie_selection(video_nodes, ai_plan)
-    if main:
-        return main, "ai_evidence"
-
-    ranked = sorted(
-        video_nodes,
-        key=lambda item: int(item.get("size") or 0),
-        reverse=True,
-    )
-    largest = int(ranked[0].get("size") or 0)
-    second = int(ranked[1].get("size") or 0)
-    ratio = float(
-        ((runtime_context.config or {}).get("selection") or {}).get(
-            "movie_size_fallback_ratio", 1.5
-        )
-    )
-    if largest > 0 and (second == 0 or largest / second >= ratio):
-        return ranked[0], f"size_fallback_ratio_{largest / max(second, 1):.2f}"
-    return None, ""
+def plan_movie_targets(event, naming_metadata, tree):
+    """Download resolves competing versions. Never select an alternative here."""
+    from telepiplex_plugin_sdk.media_files import movie_conflict, video_role
+    nodes = [n for n in _video_nodes(tree)
+             if video_role(n.get("relative_path") or n["name"]) == "main"]
+    if len(nodes) != 1 or movie_conflict(nodes[0]["name"], naming_metadata):
+        return {}
+    return {nodes[0].get("file_id"): ""}
 
 
 def _has_ai_episode_inference_config():
@@ -894,7 +803,7 @@ def _attempt_confirmed_series_rename(
     storage = _storage(event)
     file_tree = _event_file_tree(event)
     if not [item for item in file_tree if not item.get("is_dir")]:
-        runtime_context.logger.warn(
+        runtime_context.logger.warning(
             f"确认方案整理跳过：目录中未找到视频文件 {event.final_path}"
         )
         return None
@@ -1067,13 +976,16 @@ def _attempt_media_auto_rename(event: DownloadCompletedEvent, naming_metadata):
 
     storage = _storage(event)
     file_tree = _event_file_tree(event)
-    main_video, selection_reason = _choose_movie_main_video(
-        event,
-        naming_metadata,
-        file_tree,
-    )
-    subtitle_evidence = collect_subtitle_evidence(file_tree)
-    if not main_video and not subtitle_evidence:
+    videos = _video_nodes(file_tree)
+    targets = event.movie_targets
+    if targets is None:
+        targets = plan_movie_targets(event, naming_metadata, file_tree)
+    selected = [node for node in videos if node.get("file_id") in targets]
+    if len(selected) != len(targets) or len(selected) > 1:
+        raise FeatureError("media_changed", "电影版本发生变化，已停止整理。")
+    main_video = selected[0] if selected else None
+    selection_reason = "confirmed_video" if selected else ""
+    if not main_video and (videos or not collect_subtitle_evidence(file_tree)):
         runtime_context.logger.warning(
             f"自动整理跳过：目录中未找到媒体文件 {event.final_path}"
         )
@@ -1083,29 +995,31 @@ def _attempt_media_auto_rename(event: DownloadCompletedEvent, naming_metadata):
     release_title = naming_metadata.get("release_title") or event.resource_name
     plan = build_media_naming_plan(naming_metadata, release_title, original_file_name)
     if not plan:
-        runtime_context.logger.warn(f"自动整理跳过：元数据不足 {naming_metadata}")
+        runtime_context.logger.warning(f"自动整理跳过：元数据不足 {naming_metadata}")
         return None
 
     target_path = f"{event.selected_path}/{plan.target_relative_dir}"
     operations = []
-    if main_video:
-        original_file_path = _source_path(event, main_video)
-        source_root = str(original_file_path).rsplit("/", 1)[0]
+    video = main_video
+    stem = Path(plan.file_name).stem
+    if video:
+        original_file_path = _source_path(event, video)
+        source_root = original_file_path.rsplit("/", 1)[0]
+        filename = stem + Path(video["name"]).suffix
         operations.append({
             "media_kind": "video",
             "source_path": original_file_path,
-            "rename_to": plan.file_name,
-            "renamed_source_path": f"{source_root}/{plan.file_name}",
+            "rename_to": filename,
+            "renamed_source_path": f"{source_root}/{filename}",
             "target_dir": target_path,
         })
     subtitle_plan = build_movie_subtitle_plan(
-        final_path=event.final_path,
-        target_dir=target_path,
-        target_stem=Path(plan.file_name).stem,
-        file_tree=file_tree,
-        main_video_id=(main_video or {}).get("file_id"),
+        final_path=event.final_path, target_dir=target_path, target_stem=stem,
+        file_tree=file_tree, main_video_id=(video or {}).get("file_id"),
     )
     operations.extend(subtitle_plan["operations"])
+    if selected:
+        plan = replace(plan, file_name=operations[0]["rename_to"])
     file_first = process_file_first_media(
         event,
         operations=operations,

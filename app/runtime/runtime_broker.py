@@ -429,6 +429,10 @@ class RuntimeBroker:
                     "invalid_notification",
                     "notification requires a valid user and at most 4096 characters",
                 )
+            pending = str(params.get("pending_operation_id") or "")
+            handler = getattr(self.operation_sink, "pending_delivery", None)
+            if pending and identity.plugin_id == "download" and callable(handler):
+                return {"accepted": await handler(pending, user_id, text)}
             if self.notification_sink is None:
                 raise BrokerError("notification_unavailable", "Host notification sink is unavailable")
             accepted = self.notification_sink(user_id, text)

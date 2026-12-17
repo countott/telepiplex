@@ -307,6 +307,10 @@ class PluginCatalogTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(resolved.path.read_bytes(), artifact)
         self.assertEqual(resolved.expected_sha256, digest)
+        before = calls
+        cached = await catalog.resolve("echo@1.1.0")
+        self.assertEqual(calls-before, 1)
+        self.assertEqual(cached.path.read_bytes(), artifact)
 
     async def test_remote_catalog_size_limit_is_enforced(self):
         from app.runtime.plugin_catalog import CatalogError, PluginCatalog

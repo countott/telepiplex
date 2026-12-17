@@ -65,10 +65,14 @@ class HostClient:
         *,
         deadline: float = 10,
         idempotency_key: str = "",
+        pending_operation_id: str = "",
     ) -> dict:
+        params = {"user_id": user_id, "text": str(text)}
+        if pending_operation_id:
+            params["pending_operation_id"] = pending_operation_id
         return await self._request(
             "notification.send",
-            {"user_id": user_id, "text": str(text)},
+            params,
             deadline=deadline,
             idempotency_key=idempotency_key,
         )

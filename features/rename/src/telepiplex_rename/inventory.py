@@ -8,10 +8,8 @@ from .media_naming import sanitize_target_name
 from .subtitles import SUBTITLE_EXTENSIONS
 
 
-VIDEO_EXTENSIONS = {
-    ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts",
-    ".wmv", ".flv", ".webm",
-}
+from telepiplex_plugin_sdk.media_formats import VIDEO_EXTENSIONS
+
 _SERIES_FILE = re.compile(
     r"^(.+?) S(?P<season>\d{2})E(?P<episode>\d{2,3})$",
     re.IGNORECASE,

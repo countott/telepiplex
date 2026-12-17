@@ -98,6 +98,22 @@ class EventJournal:
                 created_at REAL NOT NULL
             );
         """)
+        columns = {r["name"] for r in self._connection.execute("PRAGMA table_info(event_deliveries)")}
+        with self._connection:
+            for name, definition in (("retry_at", "REAL NOT NULL DEFAULT 0"),
+                                     ("retry_count", "INTEGER NOT NULL DEFAULT 0"),
+                                     ("job_key", "TEXT NOT NULL DEFAULT ''")):
+                if name not in columns:
+                    self._connection.execute(f"ALTER TABLE event_deliveries ADD COLUMN {name} {definition}")
+            if "job_key" not in columns:
+                self._connection.execute("""UPDATE event_deliveries SET job_key=(
+                    SELECT coalesce(nullif(json_extract(e.payload_json,'$.job_id'),''),
+                                    json_extract(e.payload_json,'$.operation_id'),'')
+                    FROM events e WHERE e.id=event_id) WHERE status!='acked'""")
+            self._connection.execute("""CREATE INDEX IF NOT EXISTS delivery_due
+                ON event_deliveries(plugin_id, retry_at) WHERE status!='acked'""")
+            self._connection.execute("""CREATE INDEX IF NOT EXISTS delivery_order
+                ON event_deliveries(plugin_id,job_key) WHERE status!='acked'""")
         failure_columns = {
             str(row["name"])
             for row in self._connection.execute(
@@ -214,9 +230,10 @@ class EventJournal:
                     (event_type,),
                 ).fetchall()
                 self._connection.executemany(
-                    "INSERT INTO event_deliveries(event_id, plugin_id, status, updated_at) "
-                    "VALUES (?, ?, 'pending', ?)",
-                    [(event_id, row["plugin_id"], now) for row in subscribers],
+                    "INSERT INTO event_deliveries(event_id, plugin_id, status, updated_at, job_key) "
+                    "VALUES (?, ?, 'pending', ?, ?)",
+                    [(event_id, row["plugin_id"], now, str(payload.get("job_id") or payload.get("operation_id") or ""))
+                     for row in subscribers],
                 )
                 self._connection.execute("COMMIT")
                 return event_id
@@ -425,14 +442,31 @@ class EventJournal:
             ).fetchone()
         return int(row[0]), int(row[1])
 
-    def pending(self, plugin_id: str, limit: int = 100) -> list[EventDelivery]:
+    def defer(self, event_id, plugin_id, interval):
+        """Temporary failures do not consume the permanent-error budget."""
+        with self._lock, self._connection:
+            self._connection.execute("""UPDATE event_deliveries
+                SET retry_at=? + min(300.0, ? * (1 << min(retry_count,8))),
+                    retry_count=min(9,retry_count+1)
+                WHERE event_id=? AND plugin_id=? AND status!='acked'""",
+                (time.time(), interval, event_id, plugin_id))
+
+    def pending(self, plugin_id: str, limit: int = 100, *, due_only=False) -> list[EventDelivery]:
+        # Keep later events for this subscriber and job behind their unacknowledged
+        # predecessor. Unrelated jobs can use the entire available page.
+        due = """AND d.retry_at<=? AND (d.job_key='' OR NOT EXISTS (
+                   SELECT 1 FROM event_deliveries prior
+                   WHERE prior.plugin_id=d.plugin_id AND prior.job_key=d.job_key
+                   AND prior.status!='acked' AND prior.rowid<d.rowid)) """ if due_only else ""
+        args = (time.time(),) if due_only else ()
+        order = "max(d.retry_at, e.created_at)" if due_only else "e.created_at"
         with self._lock:
             rows = self._connection.execute(
                 "SELECT e.id, d.plugin_id, e.event_type, e.payload_json, d.status, e.created_at "
                 "FROM event_deliveries d JOIN events e ON e.id = d.event_id "
-                "WHERE d.plugin_id = ? AND d.status IN ('pending', 'delivering') "
-                "ORDER BY e.created_at, e.id LIMIT ?",
-                (str(plugin_id), max(1, int(limit))),
+                "WHERE d.plugin_id = ? AND d.status!='acked' "
+                + due + f"ORDER BY {order}, d.rowid LIMIT ?",
+                (str(plugin_id), *args, max(1, int(limit))),
             ).fetchall()
         return [EventDelivery(
             event_id=str(row["id"]),

@@ -172,7 +172,6 @@ features:
     storage_move_batch_size: 100
     metadata_timeout: 120
     selection:
-      movie_size_fallback_ratio: 1.5
       unmatched_large_ratio: 0.25
       unmatched_large_min_bytes: 314572800
     ai:

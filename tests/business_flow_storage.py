@@ -39,13 +39,14 @@ class Memory115:
     def wait_for_download(self, link, **kwargs):
         return {"resource_name": "Release", "info_hash": "fixture-hash", "progress": 100}
 
-    def get_file_info(self, path):
+    def get_file_info(self, path, *, fresh=False):
         with self._lock:
             node = self.nodes.get(str(PurePosixPath(path)))
             return deepcopy(node) if node else None
 
-    def get_file_info_batch(self, paths):
-        return {path: self.get_file_info(path) for path in paths}
+    def get_file_info_batch(self, paths, *, fresh=False):
+        # The in-memory provider always reads its live table, never a path cache.
+        return {path: self.get_file_info(path, fresh=True) if fresh else self.get_file_info(path) for path in paths}
 
     def get_file_info_by_id(self, file_id):
         with self._lock:
@@ -80,14 +81,18 @@ class Memory115:
                     self._put(key, directory=True)
             return deepcopy(self.nodes[str(path)])
 
-    def rename(self, source, leaf):
+    def rename(self, source, leaf, *, expected_file_id=None, return_receipt=False):
         with self._lock:
+            if expected_file_id is not None and str(self.nodes.get(source, {}).get("file_id")) != expected_file_id:
+                return False
             target = str(PurePosixPath(source).with_name(leaf))
             if target in self.nodes or source not in self.nodes:
                 return False
             self.nodes[target] = self.nodes.pop(source)
             self.nodes[target]["file_name"] = leaf
             self.writes.append(("rename", source, target))
+            if return_receipt:
+                return {"source_id":expected_file_id, "target_path":target, "target_info":deepcopy(self.nodes[target])}
             return True
 
     def move_file(self, source, target_dir):
@@ -113,12 +118,16 @@ class Memory115:
             return {"state": "submitted" if submitted else "provider_rejected",
                     "submitted": submitted, "file_ids": file_ids, "target_dir_id": target_dir_id}
 
-    def delete_single_file(self, path, *, expected_file_id=None):
+    def delete_single_file(self, path, *, expected_file_id=None, expected_size=None, expected_sha1=None):
         with self._lock:
             # Only empty-directory cleanup is expected in the successful movie case.
             if path not in self.nodes or any(other.startswith(path.rstrip('/') + '/') for other in self.nodes):
                 return False
             if expected_file_id is not None and str(self.nodes[path]["file_id"]) != str(expected_file_id):
+                return False
+            if expected_size is not None and self.nodes[path]["size"] != expected_size:
+                return False
+            if expected_sha1 is not None and self.nodes[path]["sha1"].lower() != expected_sha1.lower():
                 return False
             self.nodes.pop(path)
             self.writes.append(("delete", path))

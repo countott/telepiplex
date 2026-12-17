@@ -646,3 +646,19 @@ def test_transport_without_read1_never_waits_for_a_bulk_chunk(monkeypatch):
         providers._read_bounded_response(stream, 1024, 1)
     assert error.value.status == 'timeout'
     assert stream.counts == [1, 1, 1]
+
+
+@pytest.mark.parametrize("provider_type", [SubHDProvider, ZimukuProvider])
+def test_work_page_reuse_keeps_per_episode_checks_and_session_scope(provider_type):
+    empty = "<html><body>没有找到</body></html>"
+    listing = (empty if provider_type is SubHDProvider else
+               '<html><body><a href="/subs/123.html">Example</a>没有找到</body></html>')
+    transport = FakeTransport(response(listing), response(empty), response(listing),
+                              response(listing), response(empty))
+    provider = provider_type(transport=transport)
+    for ep in (1, 2):
+        assert not provider._search(MediaQuery("Example", media_type="series", season=1, episode=ep))
+    assert len(transport.calls) == 3
+    provider.config["user_agent"] = "another-session"
+    assert not provider._search(MediaQuery("Example", media_type="series", season=1, episode=3))
+    assert len(transport.calls) == 5

@@ -8,10 +8,11 @@ from pathlib import PurePosixPath
 import re
 import unicodedata
 
+from telepiplex_plugin_sdk.media_files import video_role
+
 from .file_facts import (
     build_file_facts,
     marked_release_year,
-    parse_auxiliary_video_marker,
     parse_file_evidence,
     strip_release_source_suffix,
 )
@@ -80,10 +81,6 @@ _BRACKET_NOISE = re.compile(
     r"\d{1,2}月新番|国漫|國漫|"
     r"chs|cht|jpn|eng|简体|繁体|簡體|繁體|内封|内嵌|"
     r"webrip|web-dl|bluray|bdrip|hevc|x26[45]|h\.?26[45]|aac)$"
-)
-_NON_PRIMARY_VIDEO_PART = re.compile(
-    r"(?i)^(?:samples?|trailers?|extras?|featurettes?|"
-    r"behind[ ._-]*the[ ._-]*scenes?|deleted[ ._-]*scenes?|preview|花絮|样片|预告片?)$"
 )
 _GENERIC_IDENTITIES = {
     "raw",
@@ -275,33 +272,7 @@ def _identity_tokens(value: str) -> tuple[str, ...]:
 
 
 def is_primary_video(path: str) -> bool:
-    relative = PurePosixPath(path)
-    if parse_auxiliary_video_marker(str(relative)) is not None:
-        return False
-    if any(
-        _NON_PRIMARY_VIDEO_PART.fullmatch(part.rsplit(".", 1)[0])
-        for part in relative.parts
-    ):
-        return False
-    return not any(
-        token in {
-            "sample",
-            "samples",
-            "trailer",
-            "trailers",
-            "extra",
-            "extras",
-            "featurette",
-            "featurettes",
-            "花絮",
-            "预告",
-            "预告片",
-        }
-        for token in re.split(
-            r"[ ._\-]+",
-            relative.stem.casefold(),
-        )
-    )
+    return video_role(path) == "main"
 
 
 def _file_identity_consensus(

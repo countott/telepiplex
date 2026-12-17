@@ -25,7 +25,7 @@ def eligible(subtitle_id="sub", video_id="video"):
 
 
 def inspected(*rows):
-    return {"status": "inspected", "results": list(rows)}
+    return {"status": "inspected", "policy_version": 2, "results": list(rows)}
 
 
 def release():
@@ -46,7 +46,7 @@ class BundledCleanupTest(unittest.IsolatedAsyncioTestCase):
         return tree
 
     async def test_keeps_only_verified_matching_subtitle_through_second_scan(self):
-        tree = self.prepare(return_value=inspected(eligible()))
+        tree = self.prepare(return_value=inspected({**eligible(), "bilingual": False}))
         tree.extend([node("Sample.mkv", "small"), node("Example.sup", "sup")])
         await self.run_download(subtitle_context={"original_language": "ja"})
         self.host.call_capability.assert_awaited_once()
@@ -84,7 +84,7 @@ class BundledCleanupTest(unittest.IsolatedAsyncioTestCase):
         tree = self.prepare(return_value=inspected(eligible()))
         self.client.get_file_tree = lambda path: (deepcopy(tree) if not self.client.deleted_files else
                                                   [tree[0], {**tree[1], "sha1": "f" * 40}])
-        await self.run_download()
+        await self.run_download(subtitle_context={"original_language":"en"})
         assert self.host.events[0][0] == "download.failed"
         assert self.host.events[0][1]["error_code"] == "download_tree_incomplete"
         assert self.client.deleted_files == [tree[2]["path"]]
@@ -92,7 +92,7 @@ class BundledCleanupTest(unittest.IsolatedAsyncioTestCase):
 
 @pytest.mark.parametrize("response", [
     inspected(), inspected(eligible(), eligible()), inspected(eligible("unknown")),
-    inspected(eligible(video_id="other")), inspected({**eligible(), "language": "cht"}),
+    inspected(eligible(video_id="other")), inspected({**eligible(), "language": "unknown"}),
     inspected({**eligible(), "bilingual": False}), inspected({**eligible(), "sha1": "f" * 40}),
     inspected({**eligible(), "format": "srt"}), inspected({**eligible(), "size": 1}),
     inspected({**eligible(), "status": "not_eligible"}), inspected({**eligible(), "reasons": ["mixed"]}),
@@ -102,7 +102,7 @@ def test_inconsistent_decisions_cannot_authorize_cleanup(response):
     host = SimpleNamespace(call_capability=AsyncMock(return_value=response))
     plan = plan_download_cleanup(release(), minimum_video_size_bytes=1)
     with pytest.raises(SubtitleInspectionError):
-        asyncio.run(inspect_for_cleanup(host, release(), plan, {}, lambda: None))
+        asyncio.run(inspect_for_cleanup(host, release(), plan, {"subtitle_context":{"original_language":"en"}}, lambda: None))
 
 
 def test_multiple_batches_include_every_competing_video_and_never_call_for_unrelated_files():
@@ -125,11 +125,59 @@ def test_multiple_batches_include_every_competing_video_and_never_call_for_unrel
         return inspected(*(eligible(key, "v" + key[1:]) for key in batch))
 
     host = SimpleNamespace(call_capability=check)
-    links = asyncio.run(inspect_for_cleanup(host, tree, plan, {}, lambda: None))
+    links = asyncio.run(inspect_for_cleanup(host, tree, plan, {"subtitle_context":{"original_language":"en"}}, lambda: None))
     assert [len(batch) for batch in batches] == [32, 2] and len(links) == 34
     host.call_capability = AsyncMock(side_effect=[FeatureError("capability_unavailable", "not installed")])
-    assert asyncio.run(inspect_for_cleanup(host, tree, plan, {}, lambda: None)) == {}
+    assert asyncio.run(inspect_for_cleanup(host, tree, plan, {"subtitle_context":{"original_language":"en"}}, lambda: None)) == {}
     host.call_capability = AsyncMock(side_effect=[inspected(*(eligible(f"s{i}", f"v{i}") for i in range(1, 33))),
                                                FeatureError("capability_unavailable", "unloaded")])
     with pytest.raises(SubtitleInspectionError):
-        asyncio.run(inspect_for_cleanup(host, tree, plan, {}, lambda: None))
+        asyncio.run(inspect_for_cleanup(host, tree, plan, {"subtitle_context":{"original_language":"en"}}, lambda: None))
+
+@pytest.mark.parametrize("original,language,bi,keep", [
+    ("zh", "chi", True, False), ("ja", "cht", False, True), ("en", "chi", True, True),
+])
+def test_policy_verified_before_cleanup(original, language, bi, keep):
+    decision = dict(eligible(), language=language, bilingual=bi,
+                    status="eligible" if keep else "not_eligible")
+    host = SimpleNamespace(call_capability=AsyncMock(return_value=inspected(decision)))
+    plan = plan_download_cleanup(release(), minimum_video_size_bytes=1)
+    links = asyncio.run(inspect_for_cleanup(host, release(), plan, {"subtitle_context":{"original_language":original}}, lambda: None))
+    assert bool(links) == keep
+    if keep:
+        assert list(links.values()) == [("video", language)]
+    with pytest.raises(SubtitleInspectionError):
+        asyncio.run(inspect_for_cleanup(host, release(), plan, {}, lambda: None))
+
+def test_inline_tree_written_once_and_reloaded_across_delivery_checkpoints(tmp_path):
+    from telepiplex_download.jobs import DownloadJobStore
+    import sqlite3
+    jobs = DownloadJobStore(tmp_path / "jobs.db")
+    jobs.create_or_get("release", {})
+    payload = {"file_tree":release()}
+    jobs.update("release", "downloaded", result=payload)
+    for n in range(3):
+        jobs.checkpoint("release", "downloaded", result=dict(payload, revision=n))
+    with sqlite3.connect(jobs.path) as db:
+        assert db.execute("SELECT COUNT(*) FROM download_trees").fetchone()[0] == 1
+        assert "Example.mkv" not in db.execute("SELECT result_json FROM download_jobs").fetchone()[0]
+    assert DownloadJobStore(jobs.path).resumable()[0]["result"] == dict(payload, revision=2)
+
+def test_old_inspection_protocol_protects_files_until_upgraded():
+    plan = plan_download_cleanup(release(), minimum_video_size_bytes=1)
+    for call in (AsyncMock(side_effect=FeatureError("method_not_allowed", "outdated")),
+                 AsyncMock(return_value={"status":"inspected", "results":[eligible()]})):
+        with pytest.raises(SubtitleInspectionError, match="升级 Caption"):
+            asyncio.run(inspect_for_cleanup(SimpleNamespace(call_capability=call),
+                release(), plan, {"subtitle_context":{"original_language":"en"}}, lambda: None))
+
+
+@pytest.mark.parametrize("reason",["episode_mapping_unresolved","original_language_unknown","metadata_mismatch","no_matching_video"])
+def test_uncertain_association_is_not_a_cleanup_decision(reason):
+    host = SimpleNamespace(call_capability=AsyncMock(return_value=inspected(
+        dict(subtitle_id="sub", status="unresolved", reasons=[reason]))))
+    pending = set()
+    plan = plan_download_cleanup(release(), minimum_video_size_bytes=1)
+    bindings = asyncio.run(inspect_for_cleanup(host, release(), plan, {}, lambda: None, deferred=pending))
+    assert not bindings and pending == {release()[1]["path"]}
+    assert plan.retain_subtitles(pending).rejected_paths == (release()[2]["path"],)

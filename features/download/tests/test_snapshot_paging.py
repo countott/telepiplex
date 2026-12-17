@@ -129,11 +129,11 @@ class SnapshotCompletionTests(unittest.IsolatedAsyncioTestCase):
         from unittest.mock import AsyncMock
         rows = [dict(node(i), fn=f"Show.S01E{i:04d}.mkv") for i in range(1, 1001)]
         rows.append(dict(node(1001), fn="Show.S01E0002.cht.ass", sha1="a" * 40))
-        self.host.call_capability = AsyncMock(return_value={"status": "inspected", "results": [{
+        self.host.call_capability = AsyncMock(return_value={"status": "inspected", "policy_version": 2, "results": [{
             "status": "eligible", "subtitle_id": "1001", "video_id": "2", "sha1": "a" * 40,
             "size": 1024, "format": "ass", "language": "chi", "bilingual": True, "reasons": [],
         }]})
-        await self.run_tree(len(rows), custom_rows=rows)
+        await self.run_tree(len(rows), custom_rows=rows, subtitle_context={"original_language":"en"})
         self.host.call_capability.assert_awaited_once()
         event, payload, _ = self.host.events[0]
         assert event == "download.completed" and not self.client.deleted_files

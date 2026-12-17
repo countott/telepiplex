@@ -127,16 +127,19 @@ def _score_size(size: int) -> int:
     return min(15, int(gib / 2))
 
 
-def score_release_details(item: dict) -> tuple[int, list[dict]]:
+def score_release_details(item: dict, *, scoring=None, keywords=None) -> tuple[int, list[dict]]:
     title = normalize_release_text(item.get("title") or "")
-    scoring = _get_scoring_config()
+    if scoring is None:
+        scoring = _get_scoring_config()
+    if keywords is None:
+        keywords = _keyword_score_entries(scoring)
     details = []
     family, remux = release_source_profile(title)
     source_tags = {family.lower()} if family else set()
     if remux and family in {"BluRay", "BDRip"}:
         source_tags.add("remux")
 
-    for keyword, keyword_score in _keyword_score_entries(scoring):
+    for keyword, keyword_score in keywords:
         key = keyword.lower()
         matched = (
             key in source_tags if key in {"bluray", "bdrip", "web", "remux"}
@@ -206,16 +209,21 @@ def _is_rejected(title: str, keywords) -> bool:
     return False
 
 
-def rank_releases(items: list[dict], limit: int) -> list[dict]:
-    ranked = []
+def scoring_context():
     scoring = _get_scoring_config()
+    return scoring, _keyword_score_entries(scoring)
+
+
+def rank_releases(items: list[dict], limit: int, *, context=None) -> list[dict]:
+    ranked = []
+    scoring, keywords = context if context is not None else scoring_context()
     for item in items:
         if not _selectable_url(item):
             continue
         title = normalize_release_text(item.get("title") or "")
         if _is_rejected(title, scoring.get("reject_keywords", [])):
             continue
-        score, details = score_release_details(item)
+        score, details = score_release_details(item, scoring=scoring, keywords=keywords)
         enriched = item.copy()
         enriched["score"] = score
         enriched["score_details"] = details
@@ -230,5 +238,9 @@ def rank_releases(items: list[dict], limit: int) -> list[dict]:
         ]
         ranked.append(enriched)
 
-    ranked.sort(key=lambda item: (item["score"], _safe_int(item.get("seeders")), _safe_int(item.get("size"))), reverse=True)
-    return ranked[:limit]
+    return top_releases(ranked, limit)
+
+
+def top_releases(ranked, limit):
+    return sorted(ranked, key=lambda item: (item["score"], _safe_int(item.get("seeders")),
+                                           _safe_int(item.get("size"))), reverse=True)[:limit]

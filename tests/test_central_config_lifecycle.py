@@ -1,4 +1,5 @@
 """Central YAML transactions with real storage and fake child processes."""
+import asyncio
 from copy import deepcopy
 from types import SimpleNamespace
 import unittest
@@ -688,6 +689,20 @@ class CentralLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.supervisor.drain = refresh
         await self.manager.configure_patch("echo", {"prefix": "new"})
         self.assertEqual(self.supervisor.process("echo").config["access_token"], "fresh")
+
+    async def test_shared_observes_candidates_together_before_switch(self):
+        for name in ("rename", "search"):
+            await self.install_feature(name)
+        before = dict(self.supervisor.active)
+        waiting = set()
+        async def verify(process):
+            waiting.add(id(process))
+            await asyncio.sleep(0)
+            self.assertEqual(len(waiting), 2)
+            self.assertEqual(self.supervisor.active, before)
+        self.manager._verify_stable = verify
+        await self.manager.configure_shared({"category_folder": category_routes("/new")})
+        self.assertEqual(len(waiting), 2)
 
     async def test_shared_switches_all_consumers_with_prepared_snapshots(self):
         for name in ("search", "rename", "sync"):

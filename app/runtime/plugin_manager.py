@@ -442,8 +442,17 @@ class PluginManager:
                     continue
                 check_cancel()
                 candidates[key] = await self._start_candidate(release, configs[key])
-                await self._verify_stable(candidates[key])
                 check_cancel()
+            # Launch and drain in order. Health probes are read-only and all
+            # routes stay on the previous generation until every probe settles.
+            checks = await asyncio.gather(
+                *(self._verify_stable(process) for process in candidates.values()),
+                return_exceptions=True,
+            )
+            for check in checks:
+                if isinstance(check, BaseException):
+                    raise check
+            check_cancel()
             # Validate route replacements before writing any authoritative field.
             for key, process in candidates.items():
                 self.router.prepare_activation(key, releases[key].manifest, self._route_client(process))

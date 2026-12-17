@@ -78,6 +78,7 @@ class PluginProcess:
     child: object = None
     client: RpcClient | None = None
     monitor_task: asyncio.Task | None = None
+    resume_task: asyncio.Task | None = None
     log_tasks: list[asyncio.Task] = field(default_factory=list)
     desired_stop: bool = False
     last_diagnostic_sequence: int = 0
@@ -585,8 +586,36 @@ class PluginSupervisor:
             process.last_error,
         )
 
+    @staticmethod
+    async def _cancel_pending_resume(process):
+        task = process.resume_task
+        if task and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        process.resume_task = None
+
+    async def _resume_legacy(self, process, client):
+        # Pre-2.7 SDKs reject resume while a background job is finishing.
+        delay = 0.1
+        while process.state == "draining" and not process.desired_stop and process.client is client:
+            await asyncio.sleep(delay)
+            if process.client is not client or process.desired_stop or process.state != "draining":
+                return
+            try:
+                response = await client.request("resume", {}, deadline=2)
+            except ContractError as exc:
+                if exc.code != "busy":
+                    process.last_error = self._safe_error(exc)
+                    return
+                delay = min(5.0, delay * 2)
+                continue
+            if process.client is client and not process.desired_stop:
+                process.state = str(response.get("state") or "healthy")
+            return
+
     async def drain(self, target: str | PluginProcess, timeout: float) -> DrainResult:
         process = self._resolve(target)
+        await self._cancel_pending_resume(process)
         if process.client is None:
             raise SupervisorError("unavailable", "Feature RPC client is unavailable")
         loop = asyncio.get_running_loop()
@@ -625,9 +654,13 @@ class PluginSupervisor:
         process = self._resolve(target)
         if process.client is None:
             raise SupervisorError("unavailable", "Feature RPC client is unavailable")
+        await self._cancel_pending_resume(process)
         try:
             result = await process.client.request("resume", {}, deadline=2)
         except ContractError as exc:
+            if exc.code == "busy" and process.state == "draining" and not process.desired_stop:
+                process.resume_task = asyncio.create_task(self._resume_legacy(process, process.client))
+                return await self.health(process)
             raise SupervisorError(exc.code, self._safe_error(exc)) from None
         process.state = str(result.get("state") or "healthy")
         return PluginHealth(
@@ -641,6 +674,7 @@ class PluginSupervisor:
     async def stop(self, target: str | PluginProcess, timeout: float = 10):
         process = self._resolve(target)
         process.desired_stop = True
+        await self._cancel_pending_resume(process)
         self._revoke_token(process)
         if process.client is not None and process.child is not None and process.child.returncode is None:
             try:

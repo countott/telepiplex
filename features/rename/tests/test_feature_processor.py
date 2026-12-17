@@ -262,7 +262,9 @@ class FakeStorage:
         self.created.append(path)
         return {"file_id": "target"}
 
-    def rename(self, path, name):
+    def rename(self, path, name, *, expected_file_id=None, return_receipt=False):
+        if expected_file_id is not None and str((self.get_file_info(path) or {}).get("file_id")) != expected_file_id:
+            return False
         self.renamed.append((path, name))
         info = self.get_file_info(path)
         if info:
@@ -282,6 +284,8 @@ class FakeStorage:
                 break
             self.renamed_info[f"{parent}/{name}"] = info
             self.missing_paths.add(path)
+            if return_receipt:
+                return {"source_id":source_id,"target_path":f"{parent}/{name}", "target_info":info}
         return True
 
     def move_file(self, source, target):
@@ -1535,67 +1539,21 @@ class RenamingProcessorTest(unittest.TestCase):
         self.assertFalse(result.file_results["cleanup"]["complete"])
         self.assertNotIn("/Downloads/Release", storage.deleted)
 
-    @patch(
-        "telepiplex_rename.processor.infer_movie_cleanup_plan_with_ai",
-        create=True,
-    )
-    def test_movie_release_filename_precedes_ai_and_size(self, ai_mock):
-        storage = FakeStorage([
-            {"fn": "Movie.2024.1080p.mkv", "fid": "1", "fc": "1", "fs": 2_000},
-            {"fn": "Movie.2024.720p.mkv", "fid": "2", "fc": "1", "fs": 8_000},
-        ])
-        event = DownloadCompletedEvent(
-            link="magnet:?x", selected_path="/Movies", user_id=1,
-            final_path="/Downloads/Release", resource_name="Movie.2024",
-            metadata=attach_media_metadata({}, movie_contract()),
-            release={"title": "Movie.2024.1080p"}, storage=storage,
-        )
-
-        result = process_generic_media(event)
-
-        self.assertTrue(result.handled)
-        ai_mock.assert_not_called()
-        self.assertEqual(storage.renamed[0][0], "/Downloads/Release/Movie.2024.1080p.mkv")
-
-    @patch(
-        "telepiplex_rename.processor.infer_movie_cleanup_plan_with_ai",
-        create=True,
-    )
-    def test_ambiguous_large_movie_candidates_are_decided_by_ai(self, ai_mock):
-        from telepiplex_rename.context import runtime_context
-
-        runtime_context.config["ai"] = {
-            "enable": True,
-            "api_url": "https://ai.example/v1",
-            "api_key": "key",
-            "model": "model",
-        }
-        ai_mock.return_value = {
-            "main_video": "Movie.2024.1080p.mkv",
-            "reason": "release and resolution evidence",
-        }
-        storage = FakeStorage([
-            {"fn": "Movie.2024.1080p.mkv", "fid": "1", "fc": "1", "fs": 2_000},
-            {"fn": "Movie.2024.720p.mkv", "fid": "2", "fc": "1", "fs": 1_500},
-        ])
-        event = DownloadCompletedEvent(
-            link="magnet:?x", selected_path="/Movies", user_id=1,
-            final_path="/Downloads/Release", resource_name="Movie.2024",
-            metadata=attach_media_metadata({}, movie_contract()),
-            release={"title": "Movie.2024.MULTI"}, storage=storage,
-        )
-
-        result = process_generic_media(event)
-
-        self.assertTrue(result.handled)
-        ai_mock.assert_called_once()
-        context = ai_mock.call_args.args[0]
-        self.assertEqual(context["release"]["title"], "Movie.2024.MULTI")
-        self.assertEqual(storage.renamed[0][0], "/Downloads/Release/Movie.2024.1080p.mkv")
-        self.assertNotIn(
-            "/Downloads/Release/Movie.2024.720p.mkv",
-            storage.deleted,
-        )
+    def test_multiple_movie_files_require_selection_before_rename(self):
+        for pair in (("1080p", "2160p"), ("Theatrical", "Directors.Cut"), ("CutA", "CutB")):
+            storage = FakeStorage([
+                {"fn": f"Movie.2024.{tag}.mkv", "fid": str(i), "fc": "1", "fs": 2000*(i+1)}
+                for i, tag in enumerate(pair, 1)
+            ])
+            event = DownloadCompletedEvent(
+                link="magnet:?x", selected_path="/Movies", user_id=1,
+                final_path="/Downloads/Release", resource_name="Movie.2024",
+                metadata=attach_media_metadata({}, movie_contract()),
+                release={"title": "Movie.2024.1080p"}, storage=storage,
+            )
+            process_generic_media(event)
+            self.assertFalse(storage.renamed)
+            self.assertFalse(storage.deleted)
 
     def test_movie_target_conflict_preserves_source_without_whole_release_move(self):
         storage = TargetConflictStorage([
@@ -1738,12 +1696,12 @@ class RenamingProcessorTest(unittest.TestCase):
         contract["identity"].update(naming_title="Source Romaji", naming_title_kind="romaji")
         before = deepcopy(contract)
         storage = FakeStorage([
-            {"fn": "Movie.2099.mkv", "fid": "1", "fc": "1", "fs": 1_000_000},
-            {"fn": "Movie.2099.eng.srt", "fid": "2", "fc": "1", "fs": 100},
+            {"fn": "Movie.2024.mkv", "fid": "1", "fc": "1", "fs": 1_000_000},
+            {"fn": "Movie.2024.eng.srt", "fid": "2", "fc": "1", "fs": 100},
         ])
         event = DownloadCompletedEvent(
             link="magnet:?x", selected_path="/Movies", user_id=1,
-            final_path="/Downloads/Release", resource_name="Movie.2099",
+            final_path="/Downloads/Release", resource_name="Movie.2024",
             metadata={"media_metadata": contract}, storage=storage,
         )
         result = process_generic_media(event)
@@ -2619,9 +2577,12 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
                             }],
                         }
                 if capability == "media.search" and method == "confirm_metadata":
+                    confirmed = movie_contract_v2()
+                    confirmed["identity"]["title_original"] = "Ambiguous"
+                    confirmed["metadata_id"] = build_media_metadata_v2_id(confirmed)
                     return {
                         "status": "resolved",
-                        "media_metadata": movie_contract_v2(),
+                        "media_metadata": confirmed,
                         "naming_metadata": {
                             "source": "search",
                             "media_type": "movie",
@@ -5918,10 +5879,10 @@ class FeatureSourceContractTest(unittest.TestCase):
         )
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
-        self.assertEqual(manifest["version"], "2.9.0")
+        self.assertEqual(manifest["version"], "2.11.0")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
-        self.assertIn('version = "2.9.0"', project)
-        self.assertIn('telepiplex-plugin-sdk==2.5.1', project)
+        self.assertIn('version = "2.11.0"', project)
+        self.assertIn('telepiplex-plugin-sdk==2.7.0', project)
 
     def test_inventory_command_is_visible_and_config_command_is_hidden(self):
         manifest = yaml.safe_load(
@@ -5936,8 +5897,8 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/rename-2.9.0.tpx", source)
-        self.assertNotIn("dist/rename-2.9.0.tpx", source)
+        self.assertIn("/tmp/rename-2.11.0.tpx", source)
+        self.assertNotIn("dist/rename-2.11.0.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

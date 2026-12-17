@@ -1,24 +1,14 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
+from telepiplex_plugin_sdk.media_formats import VIDEO_EXTENSIONS
 from pathlib import PurePosixPath
 
 
 MIB = 1024 * 1024
 DEFAULT_MINIMUM_VIDEO_SIZE_MIB = 100
 MAXIMUM_VIDEO_SIZE_MIB = 10240
-VIDEO_EXTENSIONS = frozenset({
-    ".avi",
-    ".flv",
-    ".m2ts",
-    ".m4v",
-    ".mkv",
-    ".mov",
-    ".mp4",
-    ".ts",
-    ".webm",
-    ".wmv",
-})
 
 
 class DownloadCleanupError(RuntimeError):
@@ -30,7 +20,7 @@ class CleanupPlan:
     retained_video_paths: tuple[str, ...]
     rejected_paths: tuple[str, ...]
 
-    def retain_subtitles(self, bindings: dict[str, str]) -> CleanupPlan:
+    def retain_subtitles(self, bindings: Collection[str]) -> CleanupPlan:
         if not bindings:
             return self
         return CleanupPlan(self.retained_video_paths,

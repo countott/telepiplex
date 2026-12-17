@@ -1,15 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from collections import Counter
 from copy import deepcopy
 import threading
+import time
 import uuid
 from pathlib import PurePosixPath
 from weakref import WeakValueDictionary
 
 from telepiplex_plugin_sdk import FeatureError
 from telepiplex_plugin_sdk.episode_markers import episode_coordinates
+from telepiplex_plugin_sdk.media_files import scoped_episode
 from telepiplex_plugin_sdk.media_metadata import resolve_category_route
 from telepiplex_plugin_sdk.media_metadata_v2 import (
     attach_media_metadata_v2,
@@ -32,7 +35,7 @@ from .operations import OperationCancelled, RenameOperationJournal
 from .processor import process_generic_media, process_tvdb_episode, _file_result_summary
 from .query_recovery import recover_metadata_probe
 from .snapshot_reader import read_snapshot
-from .subtitles import bundled_subtitles, restore_bundled_subtitles
+from .subtitles import bundled_subtitles, restore_bundled_subtitles, frozen_caption_tree
 
 
 _STORAGE_METHODS = {
@@ -53,7 +56,7 @@ def _caption_videos(videos, metadata):
     counts = Counter()
     for node in videos:
         basename = PurePosixPath(node["path"]).name
-        coordinate = episode_coordinates(basename)
+        coordinate = scoped_episode(node["path"])
         if (node["name"] != basename
                 or PurePosixPath(node.get("relative_path") or basename).name != basename
                 or not scope_contains_episode(metadata["scope"], *coordinate)):
@@ -72,17 +75,43 @@ def _attach_recovered_context(payload, resolved):
         payload.pop("subtitle_context", None)
 
 
+def _pending_ranges(items):
+    coords = sorted({c for item in items if (c := episode_coordinates(item.get("name", "")))[0] is not None})
+    ranges = []
+    for season, episode in coords:
+        if ranges and ranges[-1][0] == season and ranges[-1][2] + 1 == episode:
+            ranges[-1][2] = episode
+        else:
+            ranges.append([season, episode, episode])
+    return "、".join(f"S{s:02}E{a:02}" + (f"–E{b:02}" if b != a else "")
+                    for s, a, b in ranges) or "、".join(item.get("name", "") for item in items)
+
+
 def _caption_completion_note(outcome):
     result = (outcome.get("event_payload") or {}).get("caption_result") or {}
     if not result:
         return ""
     retained = int(result.get("retained_count") or 0)
     if result.get("status") == "disabled":
-        return f"\n沿用包内简中双语字幕 {retained} 份。" if retained else ""
-    prefix = f"沿用包内简中双语 {retained} 份，" if retained else ""
+        return f"\n沿用包内字幕 {retained} 份。" if retained else ""
+    prefix = f"沿用包内字幕 {retained} 份，" if retained else ""
     text = f"\n外挂字幕：{prefix}新增 {int(result.get('added_count') or 0)}，已存在 {int(result.get('existing_count') or 0)}。"
     if result.get("status") not in {"completed", "disabled"}:
         text += "部分字幕未找到、未通过检查或来源不可用。"
+    if "caption_upgrade_required" in result.get("warnings", []):
+        text += "\n请更新 Caption 后再补字幕。"
+    if result.get("review_count"):
+        text += f"\n有 {result['review_count']} 份字幕无法确认归属，已原位保留。"
+    if result.get("ignored_new_files"):
+        text += f"\n复扫发现 {result['ignored_new_files']} 个未登记的新项目，已原位保留。"
+    if result.get("pending"):
+        text += f"\n尚未完成 {len(result['pending'])} 个：{_pending_ranges(result['pending'])[:450]}"
+        if result.get("resume"):
+            text += f"\n继续补字幕 /caption resume {result['resume']}"
+    if result.get("results_id"):
+        text += f"\n查看逐项结果 /caption results {result['results_id']}"
+    if result.get("issue_counts"):
+        text += "\n" + "、".join(f"{code} × {count}" for code, count in result["issue_counts"].items())[:360]
     for source in result.get("attribution") or []:
         if source.get("provider") == "assrt":
             text += "\n字幕服务由 assrt.net 提供"
@@ -204,16 +233,14 @@ def _organization_folder_name(final_path: str) -> str:
 
 
 def _visible_video_file_count(file_tree) -> int:
-    video_suffixes = {
-        ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".wmv",
-    }
+    from telepiplex_plugin_sdk.media_formats import VIDEO_EXTENSIONS
     return sum(
         1
         for item in file_tree or ()
         if isinstance(item, dict)
         and not item.get("is_dir")
         and PurePosixPath(str(item.get("name") or item.get("path") or "")).suffix.lower()
-        in video_suffixes
+        in VIDEO_EXTENSIONS
     )
 
 
@@ -359,6 +386,38 @@ class StorageProxy:
             for path in normalized
         }
 
+    def rename_verified(self, path, name, expected_file_id):
+        self._raise_if_cancelled()
+        self._report_stage("rename", "cancel")
+        self._raise_if_cancelled()
+        target = str(PurePosixPath(path).with_name(name))
+        try:
+            receipt = self._storage_call("rename", [path, name], {
+                "expected_file_id": expected_file_id, "return_receipt": True})
+        except Exception:
+            if self.journal:
+                self.journal.mark_irreversible("rename_response_unconfirmed")
+            raise
+        finally:
+            self._file_info_cache.clear()
+        if not receipt:
+            return False
+        valid = (isinstance(receipt, dict) and receipt.get("source_id") == expected_file_id
+                 and receipt.get("target_path") == target
+                 and self._file_id(receipt.get("target_info")) == expected_file_id)
+        if not valid:
+            if self.journal:
+                self.journal.mark_irreversible("rename_identity_unverified")
+            return False
+        self._file_info_cache[target] = receipt["target_info"]
+        if self.journal:
+            self.journal.record_rename(source_path=path, target_path=target, source_id=expected_file_id,
+                                       target_id=self._file_id(receipt["target_info"]))
+            if self.journal.can_rollback:
+                self._report_stage("rename", "rollback")
+        self._raise_if_cancelled()
+        return True
+
     def __getattr__(self, method):
         if method not in _STORAGE_METHODS:
             raise AttributeError(method)
@@ -385,6 +444,9 @@ class StorageProxy:
                 source_info = self._storage_call(
                     "get_file_info", [source_path], {}
                 )
+                expected = kwargs.get("expected_file_id")
+                if expected is not None and self._file_id(source_info) != str(expected):
+                    return False
                 value = self._storage_call(method, list(args), kwargs)
                 self._file_info_cache.clear()
                 if value is True and self.journal is not None:
@@ -1021,6 +1083,7 @@ class RenameFeature:
         child: dict,
         source_path: str,
         max_nodes: int | None = None,
+        progress=None,
     ) -> list[dict]:
         root_id = self._inventory_item_id(child)
         if not root_id:
@@ -1072,6 +1135,8 @@ class RenameFeature:
                         )
                     nested_directories.append((file_id, relative_path))
             stack.extend(reversed(nested_directories))
+            if progress:
+                progress(len(visited_directories), len(tree))
         return tree
 
     async def _scan_inventory(self, owner, operation_id):
@@ -1357,6 +1422,10 @@ class RenameFeature:
                     "verified_work_groups",
                 )
             }
+            # Groups rejected at scan time never pass through the executor.
+            skipped = int(session.get("kept_unresolved") or 0)
+            file_counts["kept_unresolved"] += skipped
+            file_counts["media_files_total"] += skipped
             file_counts["verified_work_groups"] = success + partial
             text = _inventory_completion_text(
                 total=total,
@@ -2036,10 +2105,87 @@ class RenameFeature:
             })
         return task
 
+    async def _review_deferred(self, payload, event, operation_id):
+        from telepiplex_plugin_sdk.media_formats import VIDEO_EXTENSIONS, TEXT_SUBTITLES
+        from telepiplex_plugin_sdk.sidecar_inspection import inspect_candidates, SubtitleInspectionError
+        tree = event.file_tree
+        review = {n["path"]: n for n in tree if n.get("subtitle_review") is True}
+        if not review:
+            return
+        if any(n.get("is_dir") or PurePosixPath(path).suffix.lower() not in TEXT_SUBTITLES
+               for path, n in review.items()):
+            raise FeatureError("download_tree_incomplete", "待核验字幕的文件类型无效。")
+        videos = {n["path"] for n in tree if not n.get("is_dir")
+                  and PurePosixPath(n["path"]).suffix.lower() in VIDEO_EXTENSIONS}
+        pending = set(review)
+        links = {}
+        metadata = payload.get("media_metadata") or {}
+        identity = metadata.get("identity") or {}
+        language = str((payload.get("subtitle_context") or {}).get("original_language") or "").casefold()
+        if identity.get("media_type") == "movie":
+            from .processor import plan_movie_targets
+            if not plan_movie_targets(event, naming_identity_from_v2(metadata), tree):
+                language = ""
+        if language not in {"", "unknown", "und", "zxx", "mul"}:
+            pending.clear()
+            try:
+                links = await inspect_candidates(self.host, tree, videos, set(review), payload,
+                    lambda: self._raise_if_cancelled(operation_id), pending, protect_unavailable=True)
+            except SubtitleInspectionError as exc:
+                raise FeatureError("subtitle_inspection_failed", str(exc)) from exc
+        rejected = set(review) - pending - set(links)
+        if rejected:
+            # Metadata may have required a user confirmation. Recheck the exact
+            # videos after this wait, before acting on a subtitle decision.
+            original = {n["path"]:n for n in tree if n["path"] in videos}
+            paths = list(original)
+            for offset in range(0, len(paths), 32):
+                self._raise_if_cancelled(operation_id)
+                batch = paths[offset:offset+32]
+                live = await self._storage_value("get_file_info_batch", batch, fresh=True)
+                for path in batch:
+                    old = original[path]
+                    now = live.get(path) if isinstance(live, dict) else None
+                    if (not now or self._inventory_item_is_dir(now)
+                            or self._inventory_item_id(now) != old["file_id"]
+                            or str(self._inventory_item_size(now)) != str(old["size"])
+                            or (old.get("sha1") and old["sha1"].lower() != str(
+                                now.get("sha1") or now.get("sha") or now.get("file_sha1") or "").lower())):
+                        raise FeatureError("media_changed", "视频已变化，已停止字幕清理。")
+        for path, node in review.items():
+            if path in pending:
+                continue
+            if path in links:
+                node.pop("subtitle_review")
+                node["bundled_video_id"], node["language_code"] = links[path]
+                continue
+            self._raise_if_cancelled(operation_id)
+            if not node.get("sha1") or not await self._storage_value("delete_single_file", path,
+                    expected_file_id=node["file_id"], expected_sha1=node["sha1"], expected_size=node["size"]):
+                raise FeatureError("media_changed", "字幕指纹已变化，已停止清理。")
+            payload.setdefault("cleanup_deleted_paths", []).append(path)
+        if rejected:
+            paths = sorted(rejected)
+            for offset in range(0, len(paths), 32):
+                self._raise_if_cancelled(operation_id)
+                batch = paths[offset:offset+32]
+                live = await self._storage_value("get_file_info_batch", batch, fresh=True)
+                if not isinstance(live, dict) or any(p not in live or live[p] is not None for p in batch):
+                    raise FeatureError("media_changed", "无法核实字幕清理结果，已停止整理。")
+        # Unassociated tracks must stay outside every planner, including legacy fallback.
+        event.file_tree = [n for n in tree if not n.get("subtitle_review")]
+        payload["file_tree"] = event.file_tree
+        if pending:
+            payload["subtitle_review_count"] = payload.get("subtitle_review_count", 0) + len(pending)
+
     async def _prepare_caption(self, payload, event, operation_id):
         """Finish optional sidecar discovery before any Rename file mutation."""
         from .inventory import VIDEO_EXTENSIONS
         links = bundled_subtitles(event.file_tree)
+        placed = {}
+        issues = Counter()
+        rows = []
+        index = 0
         covered = set(links.values())
         result = {"status": "completed", "added_count": 0, "existing_count": 0, "processed_count": 0, "warnings": [], "needs_rescan": False, "attribution": []}
 
@@ -2052,7 +2198,8 @@ class RenameFeature:
                 operation["caption_result"] = deepcopy(payload["caption_result"])
 
         videos = [
-            {key: deepcopy(node[key]) for key in ("path", "name", "relative_path", "file_id", "size", "sha1") if key in node}
+            {key: deepcopy(node[key]) for key in ("path", "name", "relative_path", "file_id", "size", "sha1",
+                                                   "duration_seconds", "fps", "shooter_hash") if key in node}
             for node in event.file_tree or []
             if isinstance(node, dict) and not node.get("is_dir")
             and PurePosixPath(str(node.get("path") or node.get("relative_path") or node.get("name") or "")).suffix.lower() in VIDEO_EXTENSIONS
@@ -2064,8 +2211,24 @@ class RenameFeature:
             remember_result()
             if covered == video_ids:
                 return
-        if not videos or not self.config.get("caption_enabled", True):
+        if (not videos or not self.config.get("caption_enabled", True)
+                or (self.operations.get(operation_id) or {}).get("caption_available") is False):
             return
+        if (self.operations.get(operation_id) or {}).get("caption_available") is True:
+            # Only a routed provider can answer the optional policy check.
+            # On a transient error the authoritative batch call still decides.
+            try:
+                policy = await self.host.call_capability("subtitle.caption", "status", {}, deadline=5)
+            except (FeatureError, TimeoutError, ConnectionError):
+                policy = None
+            self._raise_if_cancelled(operation_id)
+            if isinstance(policy, dict):
+                if policy.get("enabled") is False or policy.get("automatic") is False:
+                    return
+                if policy.get("policy_version") != 2:
+                    result.update(status="unavailable", warnings=["caption_upgrade_required"])
+                    remember_result()
+                    return
         source_root = PurePosixPath(str(event.download_root or event.final_path))
         for node in videos:
             relative = str(node.get("relative_path") or node.get("name") or "")
@@ -2081,6 +2244,12 @@ class RenameFeature:
             [node for node in videos if node["path"] in main_paths],
             payload.get("media_metadata"),
         )
+        metadata = payload.get("media_metadata") or {}
+        if metadata.get("identity", {}).get("media_type") == "movie":
+            from .processor import plan_movie_targets
+            event.movie_targets = await asyncio.to_thread(
+                plan_movie_targets, event, naming_identity_from_v2(metadata), event.file_tree)
+            videos = [v for v in videos if v.get("file_id") in event.movie_targets]
         # Count duplicate episode coordinates before subtracting covered videos.
         # A duplicate must not become uniquely eligible by removing its sibling.
         if covered:
@@ -2093,15 +2262,21 @@ class RenameFeature:
                 status_text="正在匹配外挂字幕。", control="cancel", details={},
             )
             timeout = float(self.config.get("caption_timeout") or 300)
+            started = time.monotonic()
+            deadline = started + timeout
             async with asyncio.timeout(timeout):
-                for index in range(0, len(videos), 50):
+                while index < len(videos):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        result["status"] = "partial"
+                        break
                     self._raise_if_cancelled(operation_id)
                     batch_payload = {key: deepcopy(payload[key]) for key in ("job_id", "media_metadata", "subtitle_context") if key in payload}
-                    batch_payload["file_tree"] = videos[index:index + 50]
+                    batch_payload.update(file_tree=videos[index:index + 50], started_at=started, stop_at=deadline)
                     response = await self.host.call_capability(
                         "subtitle.caption", "prepare_download", batch_payload,
-                        deadline=timeout,
-                        idempotency_key=f"{payload.get('job_id') or operation_id}:caption:{index // 50}",
+                        deadline=remaining,
+                        idempotency_key=f"{payload.get('job_id') or operation_id}:caption:offset-{index}",
                     )
                     if not isinstance(response, dict):
                         raise FeatureError("invalid_response", "caption returned no batch result")
@@ -2112,6 +2287,23 @@ class RenameFeature:
                         else:
                             result["status"] = "disabled"
                         break
+                    owners = {node["path"]: node for node in batch_payload["file_tree"]}
+                    processed = set()
+                    for row in response.get("results") or []:
+                        owner = owners.get(row.get("video_path"))
+                        if (not owner or owner["path"] in processed or
+                                (row.get("video_file_id") and row["video_file_id"] != owner.get("file_id"))):
+                            raise FeatureError("invalid_response", "caption returned a duplicate or foreign video")
+                        processed.add(owner["path"])
+                        rows.append({"video_path": owner["path"], "video_file_id": owner.get("file_id"),
+                                     "status": row.get("status", "failed"), "reason": row.get("reason") or ""})
+                        if row.get("status") != "completed":
+                            issues[str(row.get("reason") or row.get("status"))] += 1
+                        for receipt in row.get("placements") or []:
+                            if receipt.get("status") in {"placed", "exists"} and receipt.get("path"):
+                                if receipt["path"] in placed:
+                                    raise FeatureError("invalid_response", "duplicate subtitle destination")
+                                placed[receipt["path"]] = owner, receipt
                     for key in ("added_count", "existing_count", "processed_count"):
                         result[key] += max(0, int(response.get(key) or 0))
                     result["warnings"] = (result["warnings"] + list(response.get("warnings") or []))[:30]
@@ -2120,6 +2312,18 @@ class RenameFeature:
                     result["needs_rescan"] = result["needs_rescan"] or bool(response.get("needs_rescan"))
                     if response.get("status") != "completed":
                         result["status"] = "partial"
+                    count = response.get("processed_count", 0 if response.get("incomplete") else len(owners))
+                    if type(count) is not int or not 0 <= count <= len(owners):
+                        raise FeatureError("invalid_response", "invalid caption progress")
+                    if "results" in response:
+                        if len(processed) != count:
+                            raise FeatureError("invalid_response", "caption progress lacks file receipts")
+                        # A partial batch may report out-of-scope items before earlier videos.
+                        videos[index:index+len(owners)] = sorted(owners.values(), key=lambda v: v["path"] not in processed)
+                    index += count
+                    if response.get("incomplete") or not count:
+                        result["status"] = "partial"
+                        break
                     # Keep completed batches available when a later request or
                     # the organizer is cancelled, including its source credit.
                     remember_result()
@@ -2143,6 +2347,14 @@ class RenameFeature:
             result.update(status="partial" if result["added_count"] else "unavailable", needs_rescan=True)
             result["warnings"] = (result["warnings"] + ["caption_request_failed"])[:30]
         remember_result()
+        if rows:
+            payload["caption_result"]["items"] = rows
+        payload["caption_result"]["processed_count"] = index
+        if issues:
+            payload["caption_result"]["issue_counts"] = dict(issues)
+        if index < len(videos) and result["status"] != "disabled":
+            payload["caption_result"]["pending"] = [
+                {k: v[k] for k in ("file_id", "name", "size", "sha1") if k in v} for v in videos[index:]]
         self._raise_if_cancelled(operation_id)
         if result.get("needs_rescan"):
             response = await self.host.call_capability("storage.provider", "wait_subtitle_uploads", {}, deadline=160)
@@ -2150,16 +2362,21 @@ class RenameFeature:
                 raise FeatureError("subtitle_upload_busy", "字幕上传尚未确认结束，已暂停媒体整理，可稍后重试。")
         if int(result.get("added_count") or 0) > 0 or int(result.get("existing_count") or 0) > 0 or result.get("needs_rescan"):
             root = str(payload.get("download_root") or payload.get("final_path") or "")
-            info = await self._storage_value("get_file_info", root)
+            certain = (placed and not result.get("needs_rescan")
+                       and len(placed) == result["added_count"] + result["existing_count"]
+                       and all(p.get("file_id") and p.get("sha1") for _, p in placed.values()))
+            refresh = {"fresh": True} if certain else {}
+            info = await self._storage_value("get_file_info", root, **refresh)
             if info and not self._inventory_item_is_dir(info):
                 source = PurePosixPath(root)
-                paths = [str(source.with_name(f"{source.stem}.{language}.{extension}")) for language in ("chi", "cht") for extension in ("srt", "ass", "vtt", "ssa")]
+                paths = [] if certain else [str(source.with_name(f"{source.stem}.{language}.{extension}")) for language in ("chi", "cht") for extension in ("srt", "ass", "vtt", "ssa")]
+                paths.extend(p for p in placed if p not in paths)
                 try:
-                    sidecars = await self._storage_value("get_file_info_batch", paths)
+                    sidecars = await self._storage_value("get_file_info_batch", paths, **refresh)
                 except (AttributeError, NotImplementedError, FeatureError) as exc:
                     if isinstance(exc, FeatureError) and exc.code not in {"method_not_allowed", "not_found", "unimplemented"}:
                         raise
-                    sidecars = {path: await self._storage_value("get_file_info", path) for path in paths}
+                    sidecars = {path: await self._storage_value("get_file_info", path, **refresh) for path in paths}
                 if not isinstance(sidecars, dict) or any(path not in sidecars for path in paths):
                     raise FeatureError("invalid_response", "subtitle refresh batch is missing requested paths")
                 tree = []
@@ -2174,6 +2391,25 @@ class RenameFeature:
             from .processor import validate_inline_tree
             validate_inline_tree(tree, root_path=root, max_nodes=20000)
             restore_bundled_subtitles(event.file_tree, tree, links)
+            by_path = {node["path"]: node for node in tree}
+            for path, (owner, receipt) in placed.items():
+                node = by_path.get(path)
+                video = by_path.get(owner["path"])
+                source = PurePosixPath(owner["path"])
+                language = receipt.get("language")
+                if (not node or not video or video["file_id"] != owner["file_id"]
+                        or not receipt.get("file_id") or receipt["file_id"] != node["file_id"]
+                        or language not in {"chi", "cht"} or PurePosixPath(path).parent != source.parent
+                        or not re.fullmatch(re.escape(source.stem) + r"(?:\.variant-\d{2})?\." + language
+                                            + r"\.(?:srt|ssa|ass|vtt)", PurePosixPath(path).name)
+                        or (receipt.get("size") and str(node.get("size")) != str(receipt["size"]))
+                        or (receipt.get("sha1") and receipt["sha1"].lower() != str(node.get("sha1") or node.get("file_sha1") or "").lower())):
+                    raise FeatureError("media_changed", "补字幕后文件身份变化，已停止整理。")
+                node.update(bundled_video_id=owner["file_id"], language_code=receipt["language"])
+            filtered = frozen_caption_tree(event.file_tree, tree, placed)
+            if len(filtered) != len(tree):
+                payload["caption_result"]["ignored_new_files"] = len(tree) - len(filtered)
+            tree = filtered
             event.file_tree = tree
             event.caption_tree_verified = True
             event.snapshot_verified = False
@@ -2392,10 +2628,23 @@ class RenameFeature:
             event.file_tree = await asyncio.to_thread(_event_file_tree, event)
             payload["file_tree"] = event.file_tree
             payload["snapshot_complete"] = True
+            if not is_inventory:
+                held = [n for n in event.file_tree if n.get("subtitle_hold") or (
+                    not metadata and n.get("subtitle_review"))]
+                if held:
+                    payload["subtitle_review_count"] = len(held)
+                    withheld = {n["path"] for n in held}
+                    event.file_tree = [n for n in event.file_tree if n["path"] not in withheld]
+                    payload["file_tree"] = event.file_tree
+            if metadata and not is_inventory:
+                await self._review_deferred(payload, event, operation_id)
             if metadata and not is_inventory and (
-                self.config.get("caption_enabled", True) or any("bundled_video_id" in item for item in event.file_tree)
+                (self.config.get("caption_enabled", True) and operation_state.get("caption_available") is not False)
+                or any("bundled_video_id" in item for item in event.file_tree)
             ):
                 await self._prepare_caption(payload, event, operation_id)
+            if payload.get("subtitle_review_count"):
+                payload.setdefault("caption_result", {"status": "partial"})["review_count"] = payload["subtitle_review_count"]
             if operation_id:
                 operation_state["thread_started"] = True
             if metadata:
@@ -2473,6 +2722,13 @@ class RenameFeature:
             }
             if isinstance(payload.get("caption_result"), dict):
                 event_payload["caption_result"] = deepcopy(payload["caption_result"])
+                pending = payload["caption_result"].get("pending")
+                if self.jobs and (pending or payload["caption_result"].get("items")):
+                    event_payload["caption_result"]["results_id"] = uuid.uuid4().hex[:16]
+                if pending and organized and self.jobs:
+                    verified_ids = {f["source_id"] for f in file_results.get("successful_files", [])}
+                    if all(p.get("file_id") in verified_ids for p in pending):
+                        event_payload["caption_result"]["resume"] = event_payload["caption_result"]["results_id"]
             event_payload["organization_result"] = {
                 "status": "completed" if organized else "failed",
                 "files": deepcopy(file_results.get("files") or []),
@@ -3381,6 +3637,8 @@ class RenameFeature:
                 "operation_rejected",
                 "Host rejected rename operation ownership",
             )
+        if view["stage"] == "organizing":
+            self.operations[operation_id]["caption_available"] = response.get("caption_available")
         return view
 
     async def _report_if_active(self, operation_id, **changes):

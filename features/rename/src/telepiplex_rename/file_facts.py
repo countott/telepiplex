@@ -8,14 +8,28 @@ from pathlib import PurePosixPath
 import re
 import unicodedata
 
+from telepiplex_plugin_sdk.media_files import _AUXILIARY_VIDEO_MARKER, video_role, parse_auxiliary_video_marker
 from .media_naming import parse_episode_marker
 
 
-VIDEO_EXTENSIONS = {
-    ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts",
-    ".wmv", ".flv", ".webm",
-}
-SUBTITLE_EXTENSIONS = {".srt", ".ass", ".ssa", ".sup", ".vtt"}
+from telepiplex_plugin_sdk.media_formats import SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS
+_EDITION = re.compile(
+    r"(?i)(?<![a-z0-9])(?:director[’']?s?[ ._-]*cut|导演剪辑版?|導演剪輯版?|"
+    r"theatrical(?:[ ._-]*cut)?|院线版?|院線版?|extended(?:[ ._-]*(?:edition|cut))?|加长版?|"
+    r"(?:cut|version|edition)[ ._-]*[ab]|[ab]版|[ab](?=$|[ ._-]+\d{3,4}p)|(?:480|576|720|1080|2160)p)(?![a-z0-9])"
+)
+
+
+def movie_edition(name):
+    stem = PurePosixPath(name).stem
+    tokens = list(_EDITION.finditer(stem))
+    if not tokens:
+        return "", ""
+    title = stem[:tokens[0].start()].rstrip(" ._-")
+    label = " ".join(re.sub(r"[._]+", " ", item.group()) for item in tokens)
+    return title, label
+
+
 OTHER_MEDIA_EXTENSIONS = {
     ".aac", ".ac3", ".dts", ".flac", ".mka", ".mp3", ".wav",
 }
@@ -30,20 +44,6 @@ _EPISODE_START = re.compile(
     r"\b(?:S|Season[ ._-]*)\d{1,2}\s*[-–—_.]\s*\d{1,4}\b|"
     r"第\s*\d{1,2}\s*季\D{0,6}第\s*\d{1,4}\s*[集话話])"
 )
-_AUXILIARY_VIDEO_MARKER = re.compile(
-    r"(?ix)(?:"
-    r"\b(?:S|Season[ ._-]*)(?P<season>\d{1,2})"
-    r"\s*[-–—_.]\s*"
-    r")?"
-    r"(?P<role>NCOP|NCED)\b"
-    r"(?:\s*[-–—_.]\s*(?P<variant>\d{1,3})\b)?"
-    r"|(?:"
-    r"\b(?:S|Season[ ._-]*)(?P<short_season>\d{1,2})"
-    r"\s*[-–—_.]\s*"
-    r")?"
-    r"(?P<short_role>OP|ED)\s*[-–—_.]\s*"
-    r"(?P<short_variant>\d{1,3})\b"
-)
 _QUALITY_START = re.compile(
     r"(?i)\b(?:2160p|1080p|720p|576p|480p|4k|8k|web[ ._-]?(?:dl|rip)|"
     r"bluray|bdrip|remux|hdtv|x26[45]|h[ ._-]*26[45]|hevc|avc|"
@@ -56,19 +56,6 @@ _SUBTITLE_SUFFIX_NOISE = re.compile(
     r"esp|es|ita|it|rus|ru|ara|ar|tha|th|vie|vi|forced|sdh|cc)"
     r"(?:$|[ ._-])"
 )
-_ROLE_MARKERS = {
-    "sample": "sample",
-    "samples": "sample",
-    "trailer": "trailer",
-    "trailers": "trailer",
-    "extra": "extra",
-    "extras": "extra",
-    "featurette": "extra",
-    "featurettes": "extra",
-    "花絮": "extra",
-    "预告": "trailer",
-    "预告片": "trailer",
-}
 
 
 @dataclass(frozen=True)
@@ -185,26 +172,6 @@ def normalize_title_key(value: str) -> str:
     return "".join(character for character in value if character.isalnum())
 
 
-def parse_auxiliary_video_marker(
-    value: str,
-) -> tuple[str, int | None, int | None] | None:
-    """Return role, optional season, and variant for anime OP/ED files."""
-
-    match = _AUXILIARY_VIDEO_MARKER.search(
-        unicodedata.normalize("NFKC", str(value or ""))
-    )
-    if match is None:
-        return None
-    token = str(match.group("role") or match.group("short_role")).casefold()
-    season_text = match.group("season") or match.group("short_season")
-    variant_text = match.group("variant") or match.group("short_variant")
-    return (
-        "opening" if token.endswith("op") else "ending",
-        int(season_text) if season_text else None,
-        int(variant_text) if variant_text else None,
-    )
-
-
 def marked_release_year(value: str) -> int | None:
     """Use explicit year syntax while leaving bare title numbers intact."""
     value = unicodedata.normalize("NFKC", value)
@@ -246,20 +213,9 @@ def _filename_title(fact: FileFact) -> tuple[str, int | None]:
 
 
 def _content_role(fact: FileFact) -> str:
-    auxiliary = parse_auxiliary_video_marker(
-        "/".join((*fact.parent_parts, PurePosixPath(fact.basename).stem))
-    )
-    if auxiliary is not None:
-        return auxiliary[0]
-    tokens = re.split(
-        r"[ ._-]+",
-        unicodedata.normalize("NFKC", "/".join(
-            (*fact.parent_parts, PurePosixPath(fact.basename).stem)
-        )).casefold(),
-    )
-    for token in tokens:
-        if token in _ROLE_MARKERS:
-            return _ROLE_MARKERS[token]
+    role = video_role(fact.relative_path)
+    if role != "main":
+        return role
     if fact.media_kind == "subtitle":
         return "subtitle"
     if fact.media_kind == "video":

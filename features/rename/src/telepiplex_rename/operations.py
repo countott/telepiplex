@@ -100,7 +100,7 @@ class RenameOperationJournal:
                     host,
                     "rename",
                     [inverse.target_path, original_name],
-                    deadline,
+                    deadline, expected_file_id=inverse.file_id,
                 )
             except Exception as exc:
                 remaining.append(inverse.target_path)
@@ -136,11 +136,11 @@ class RenameOperationJournal:
         return outcome
 
     @staticmethod
-    async def _storage(host, method: str, args: list, deadline: float):
+    async def _storage(host, method: str, args: list, deadline: float, **kwargs):
         result = await host.call_capability(
             "storage.provider",
             method,
-            {"args": args, "kwargs": {}},
+            {"args": args, "kwargs": kwargs},
             deadline=deadline,
         )
         return result.get("value")

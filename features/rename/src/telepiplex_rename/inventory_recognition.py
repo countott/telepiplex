@@ -11,16 +11,14 @@ from telepiplex_plugin_sdk.episode_markers import episode_coordinates, has_multi
 from .content_probe import (
     _is_usable_identity, _observed_markers, identity_query_for_paths, is_primary_video,
 )
-from .file_facts import FileFact, build_file_facts, marked_release_year, normalize_title_key, parse_file_evidence
+from .file_facts import FileFact, build_file_facts, marked_release_year, movie_edition, normalize_title_key, parse_file_evidence
 from .file_groups import ProvisionalWorkGroup, build_provisional_groups
 from .media_naming import parse_episode_marker
+from telepiplex_plugin_sdk.sidecars import video_index, match_sidecar, sidecar_stem
+from telepiplex_plugin_sdk.media_formats import TEXT_SUBTITLES
 
 _SEASON_DIR = re.compile(r"(?i)(?:(?:(.+?) )?season[ ._-]*|s)\d{1,3}|第\s*\d+\s*季")
 _NUMBER_ONLY = re.compile(r"(?i)(?:e(?:p|pisode)?[ ._-]*)?\d{1,3}|第\s*\d+\s*[集话話]")
-_SIDECAR = re.compile(
-    r"(?i)(?:\.variant-\d+)?(?:[. _-](?:chi|chs|cht|zho|zht|zh(?:[._-](?:hans|hant|cn|tw))?|"
-    r"eng|en|简体?|繁体?|简中|繁中|中英|双语|简英双语|中英双语))*$"
-)
 
 
 def inventory_episode(path):
@@ -49,17 +47,36 @@ def inventory_episode(path):
     return season, episode
 
 
+def _canonical_edition(fact):
+    # Only strip a generated label if the containing movie folder confirms
+    # both the full title and the year. Preserve titles containing cut names.
+    path = PurePosixPath(fact.absolute_path)
+    folder = path.parent.name
+    if "⋯" not in folder or not marked_release_year(folder):
+        return ""
+    title = folder.rsplit("⋯", 1)[-1].strip()
+    if not title or not path.stem.startswith(title + " - "):
+        return ""
+    suffix = path.stem[len(title) + 3:]
+    _, label = movie_edition("Title." + suffix + path.suffix)
+    return title if label and label == suffix else ""
+
+
 def _inventory_evidence(fact):
     evidence = parse_file_evidence(fact)
     if evidence.content_role not in {"main", "subtitle"}:
         return evidence
     path = PurePosixPath(fact.absolute_path)
-    stem = _SIDECAR.sub("", path.stem) if fact.media_kind == "subtitle" else path.stem
+    stem = sidecar_stem(path, subtitle=True) if fact.media_kind == "subtitle" else path.stem
     season_dir = _SEASON_DIR.fullmatch(path.parent.name)
     folder = path.parent.parent.name if season_dir else path.parent.name
     # Rename's own display folders are "中文名 (year) ⋯ English Title".
     year = marked_release_year(folder)
     title = re.sub(r"[（(](?:19|20)\d{2}[）)]", "", folder.split("⋯")[-1]).strip()
+    edition = _canonical_edition(fact)
+    if evidence.content_role == "main" and edition:
+        return replace(evidence, title_candidates=(edition,), title_key=normalize_title_key(edition),
+                       year_hint=year)
     # Only a scoped, title-less episode can inherit a series folder. Arbitrary
     # neighbours in the same directory are never evidence of a shared title.
     if evidence.title_key and not _NUMBER_ONLY.fullmatch(stem):
@@ -98,12 +115,6 @@ def group_inventory(tree, root, snapshot_id):
     return Inventory(facts, media, build_provisional_groups(evidence), primary)
 
 
-def _sidecar_key(fact):
-    path = PurePosixPath(fact.absolute_path)
-    stem = _SIDECAR.sub("", path.stem) if fact.media_kind == "subtitle" else path.stem
-    return path.parent, stem.casefold()
-
-
 def inventory_query(title, year):
     """Pass the group's explicit release year to the Search planner once."""
     if title and year and str(year) not in title.split():
@@ -114,24 +125,30 @@ def inventory_query(title, year):
 def caption_inventory(tree, root):
     """Return compact per-file facts. No jobs, storage mutations or metadata calls."""
     inventory = group_inventory(tree, root, "")
-    videos, sidecars = {}, defaultdict(list)
+    videos = {fact.source_id: fact for fact in inventory.media
+              if fact.media_kind == "video" and fact.source_id in inventory.primary and is_primary_video(fact.relative_path)}
+    index = video_index({"path": f.absolute_path, "file_id": f.source_id} for f in videos.values())
+    sidecars = defaultdict(list)
     for fact in inventory.media:
-        if fact.media_kind == "subtitle":
-            if fact.extension in {".ass", ".ssa", ".srt"}:
-                sidecars[_sidecar_key(fact)].append({
-                    "path": fact.absolute_path, "file_id": fact.source_id,
-                    "size": fact.size, "sha1": fact.sha1,
-                })
-        elif fact.source_id in inventory.primary and is_primary_video(fact.relative_path):
-            videos[fact.source_id] = fact
-    stems = Counter(_sidecar_key(fact) for fact in videos.values())
+        if fact.extension not in TEXT_SUBTITLES:
+            continue
+        try:
+            owner, _, _ = match_sidecar(index, PurePosixPath(fact.absolute_path), confirmed=True)
+        except ValueError:
+            continue
+        sidecars[owner["file_id"]].append({"path": fact.absolute_path, "file_id": fact.source_id,
+                                          "size": fact.size, "sha1": fact.sha1})
     rows = []
     for group in inventory.groups:
         members = [videos[key] for key in group.source_ids if key in videos]
         if not members:
             continue
         title = next(iter(group.query_candidates), "")
-        query = identity_query_for_paths({"resource_name": title}, [fact.relative_path for fact in members])
+        editions = {_canonical_edition(fact) for fact in members}
+        if len(editions) == 1 and "" not in editions:
+            query = editions.pop()
+        else:
+            query = identity_query_for_paths({"resource_name": title}, [fact.relative_path for fact in members])
         if group.status != "ready" or not query:
             # Conflicting evidence must never share a previous user's choice.
             query = ""
@@ -155,9 +172,8 @@ def caption_inventory(tree, root):
                 row["identity_query"] = identity_query_for_paths({"resource_name": title}, [fact.relative_path])
             if not row.get("identity_query"):
                 row["recognition_error"] = "metadata_query_unresolved"
-            key = _sidecar_key(fact)
-            if stems[key] == 1 and key in sidecars:
-                row["sidecars"] = sidecars[key]
+            if fact.source_id in sidecars:
+                row["sidecars"] = sidecars[fact.source_id]
         counts = Counter((row["season"], row["episode"]) for row in series if "work_id" in row)
         for row in series:
             if "work_id" in row and counts[row["season"], row["episode"]] != 1:

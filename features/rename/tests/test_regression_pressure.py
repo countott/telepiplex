@@ -251,8 +251,10 @@ class _LogicalStorageProxy(StorageProxy):
             target = str(PurePosixPath(source).parent / new_name)
             if source not in self.files or target in self.files:
                 return False
+            assert kwargs["expected_file_id"] == self.files[source]["file_id"]
             self.files[target] = self.files.pop(source)
-            return True
+            assert kwargs["return_receipt"]
+            return {"source_id":kwargs["expected_file_id"], "target_path":target, "target_info":self._info(target)}
         if method == "create_dir_recursive":
             path = args[0]
             self.directories.add(path)
@@ -358,7 +360,7 @@ def test_attachment_equivalent_transaction_uses_directory_snapshot_and_fresh_nat
     assert result["cleanup"]["complete"] is True
     assert counts == {
         "get_file_info_batch": 1,
-        "get_file_info": 35,
+        "get_file_info": 3,
         "rename": 16,
         "create_dir_recursive": 1,
         "move_files_by_id": 1,
@@ -366,7 +368,7 @@ def test_attachment_equivalent_transaction_uses_directory_snapshot_and_fresh_nat
         "delete_single_file": 1,
     }
     # The two source scans and target verification stop at their declared counts.
-    assert len(storage.calls) == 61
+    assert len(storage.calls) == 29
     snapshot_paths = [
         path
         for _phase, method, args, _kwargs in storage.calls
@@ -411,7 +413,7 @@ def test_two_interleaved_source_parents_are_order_independent_with_fresh_native_
     assert result["cleanup"]["complete"] is True
     assert counts == {
         "get_file_info_batch": 1,
-        "get_file_info": 39,
+        "get_file_info": 7,
         "rename": 16,
         "create_dir_recursive": 1,
         "move_files_by_id": 1,
@@ -419,7 +421,7 @@ def test_two_interleaved_source_parents_are_order_independent_with_fresh_native_
         "delete_single_file": 3,
     }
     # Two scans per source parent and target verification need no empty tail.
-    assert len(storage.calls) == 72
+    assert len(storage.calls) == 40
     snapshot_paths = [
         path
         for _phase, method, args, _kwargs in storage.calls

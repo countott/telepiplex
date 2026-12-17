@@ -174,6 +174,7 @@ class InteractionCoordinator:
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = RLock()
         self.on_rename_sealed = None
+        self.on_operation_started = None
         self._callback_host_instance = uuid.uuid4().hex
         self._connection = sqlite3.connect(
             self.database_path,
@@ -438,6 +439,21 @@ class InteractionCoordinator:
                     f"ALTER TABLE operation_milestones ADD COLUMN "
                     f"{column} {declaration}"
                 )
+        self._connection.execute("CREATE TABLE IF NOT EXISTS interaction_migrations (version TEXT PRIMARY KEY)")
+        # Keep quarantining malformed/unconfirmed receipts on every restart.
+        # Stable delivered history needs normalization only once.
+        pending = "delivered IS NOT 1 OR delivery_state IS NOT 'delivered' OR updated_at IS 0"
+        self._connection.execute("CREATE INDEX IF NOT EXISTS milestone_recovery "
+                                 "ON operation_milestones(operation_id) WHERE " + pending)
+        with self._connection:
+            self._connection.execute("BEGIN IMMEDIATE")
+            initial = self._connection.execute(
+                "INSERT OR IGNORE INTO interaction_migrations VALUES ('milestone_delivery_v1')"
+            ).rowcount
+            self._normalize_milestones("" if initial else " WHERE " + pending)
+        self._restore_segments(active_segment_states)
+
+    def _normalize_milestones(self, where):
         self._connection.execute(
             "UPDATE operation_milestones SET delivery_state = CASE "
             "WHEN delivered = 1 THEN 'delivered' "
@@ -482,9 +498,11 @@ class InteractionCoordinator:
             "AND expected_message_kind IN ('text', 'photo'))) "
             "THEN delivery_state ELSE 'unknown' END, "
             "updated_at = CASE WHEN updated_at = 0 THEN created_at "
-            "ELSE updated_at END",
+            "ELSE updated_at END" + where,
             (MILESTONE_MAX_ATTEMPTS, MILESTONE_MAX_ATTEMPTS),
         )
+
+    def _restore_segments(self, active_segment_states):
         self._retire_conflicting_legacy_message_cursors()
         self._migrate_legacy_message_cursors()
         self._connection.execute(
@@ -893,6 +911,14 @@ class InteractionCoordinator:
             ).fetchall()
         return [self._cleanup_from_row(row) for row in rows]
 
+    def cleanup_delay(self, interval, *, now=None):
+        with self._lock:
+            due = self._connection.execute(
+                "SELECT MIN(next_retry_at) FROM operation_message_cleanups WHERE state='pending'"
+            ).fetchone()[0]
+        ceiling = max(15, interval)
+        return ceiling if due is None else max(interval, min(ceiling, due - (time.time() if now is None else now)))
+
     def ack_message_cleanup(self, operation_id, message_id, *, version=None):
         with self._lock:
             cursor = self._connection.execute(
@@ -1037,7 +1063,6 @@ class InteractionCoordinator:
                     (values["operation_id"],),
                 ).fetchone()
                 self._connection.execute("COMMIT")
-                return self._from_row(stored)
             except InteractionError:
                 self._connection.execute("ROLLBACK")
                 raise
@@ -1049,6 +1074,18 @@ class InteractionCoordinator:
             except Exception:
                 self._connection.execute("ROLLBACK")
                 raise
+
+        if previous is None:
+            self._wake_for_operation()
+        return self._from_row(stored)
+
+    def _wake_for_operation(self):
+        listener = self.on_operation_started
+        if listener is not None:
+            try:
+                listener()
+            except RuntimeError:
+                pass  # Event loop already closing. Durable cards expire on restart.
 
     def accept_segment_report(
         self,
@@ -1329,6 +1366,8 @@ class InteractionCoordinator:
             except Exception:
                 self._connection.execute("ROLLBACK")
                 raise
+        if previous is None:
+            self._wake_for_operation()
         return self._from_row(operation_row), self._segment_from_row(segment_row)
 
     def get_active_segment(

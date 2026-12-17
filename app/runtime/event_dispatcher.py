@@ -35,6 +35,7 @@ class EventDispatcher:
         self.max_attempts = max(1, int(max_attempts))
         self.operation_coordinator = operation_coordinator
         self._wake = asyncio.Event()
+        self._had_pending = False
         self._closed = asyncio.Event()
         self._task: asyncio.Task | None = None
 
@@ -54,27 +55,37 @@ class EventDispatcher:
         self._wake.set()
 
     async def _run(self):
+        delay = self.retry_interval
         while not self._closed.is_set():
-            await self.deliver_once()
             self._wake.clear()
+            await self.deliver_once()
+            if self._closed.is_set():
+                break
+            if self._had_pending:
+                delay = self.retry_interval
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=self.retry_interval)
+                await asyncio.wait_for(self._wake.wait(), timeout=delay)
+                delay = self.retry_interval
             except TimeoutError:
-                pass
+                if not self._had_pending:
+                    delay = min(max(15, self.retry_interval), delay * 2)
 
     async def deliver_once(self) -> int:
+        self._had_pending = False
         delivered = 0
         self._reconcile_dead_letters()
         for plugin_id in self.router.snapshot.plugin_ids:
             route = self.router.plugin_route(plugin_id)
             if route is None:
                 continue
-            for event in self.journal.pending(plugin_id, self.batch_size):
+            for event in self.journal.pending(plugin_id, self.batch_size, due_only=True):
+                self._had_pending = True
                 if not self._ensure_handoff_binding(
                     event.event_id,
                     plugin_id,
                     event.payload,
                 ):
+                    self.journal.defer(event.event_id, plugin_id, self.retry_interval)
                     continue
                 if self._operation_is_terminal(event.payload):
                     if self.journal.ack(event.event_id, plugin_id):
@@ -102,6 +113,8 @@ class EventDispatcher:
                                 plugin_id,
                                 exc.code,
                             )
+                    else:
+                        self.journal.defer(event.event_id, plugin_id, self.retry_interval)
                     continue
                 if self.journal.ack(event.event_id, plugin_id):
                     delivered += 1

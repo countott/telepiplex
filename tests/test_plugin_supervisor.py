@@ -15,6 +15,30 @@ FIXTURE = ROOT / "tests/fixtures/plugin_processes/fake_python.py"
 
 
 class PluginSupervisorTest(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_busy_resume_recovers_and_does_not_cross_a_later_drain(self):
+        from unittest.mock import AsyncMock
+        from app.runtime.plugin_contract import ContractError
+        from app.runtime.plugin_supervisor import PluginProcess
+        supervisor = self._supervisor()
+        client = Mock()
+        process = PluginProcess("old", "legacy", Mock(), False, Path("old.sock"), (),
+                                state="draining", client=client)
+        client.request = AsyncMock(side_effect=[
+            ContractError("busy", "active"), {"state":"draining","active_tasks":1},
+            {"state":"healthy","active_tasks":0}])
+        self.assertEqual((await supervisor.resume(process)).active_tasks, 1)
+        await asyncio.wait_for(process.resume_task, timeout=2)
+        self.assertEqual(process.state, "healthy")
+        process.state = "draining"
+        client.request = AsyncMock(side_effect=[
+            ContractError("busy", "active"), {"state":"draining","active_tasks":1},
+            {"state":"draining","active_tasks":0}])
+        await supervisor.resume(process)
+        recovery = process.resume_task
+        await supervisor.drain(process, timeout=1)
+        self.assertTrue(recovery.cancelled())
+        self.assertEqual(process.state, "draining")
+
     async def test_central_snapshots_are_private_and_isolated(self):
         import yaml
         supervisor = self._supervisor()

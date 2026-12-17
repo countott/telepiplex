@@ -42,6 +42,17 @@ def _discard_transfer(db, transfer_id):
     db.commit()
 
 
+def _check_video(client, video):
+    if video is None:
+        return
+    current = client._fresh_file_info(video["path"])
+    size = next((current[k] for k in ("size", "size_byte", "file_size", "fs", "s") if k in current), None) if current else None
+    if (not current or client._move_provider_id(current) != str(video["file_id"])
+            or (video.get("size") and str(size) != str(video["size"]))
+            or (video.get("sha1") and client._item_sha1(current).lower() != str(video["sha1"]).lower())):
+        raise FeatureError("media_changed", "video changed before subtitle commit")
+
+
 def receive_chunk(jobs, client, payload):
     if jobs is None or not getattr(jobs, "path", None):
         raise FeatureError("not_ready", "durable subtitle transfer store is required")
@@ -64,18 +75,33 @@ def receive_chunk(jobs, client, payload):
             or not 0 <= index < count
             or len(chunk) != min(CHUNK_BYTES, size - index * CHUNK_BYTES)):
         raise FeatureError("invalid_request", "invalid subtitle transfer bounds")
-    metadata = json.dumps([path, sha1, size, count], separators=(",", ":"))
+    video = payload.get("video")
+    if video is not None and (not isinstance(video, dict) or not video.get("file_id")
+            or not isinstance(video.get("path"), str)
+            or PurePosixPath(video["path"]).parent != PurePosixPath(path).parent):
+        raise FeatureError("invalid_request", "invalid subtitle video binding")
+    metadata = json.dumps([path, sha1, size, count] + ([video] if video else []), sort_keys=True, separators=(",", ":"))
     # The lock also prevents two last chunks from starting concurrent uploads.
-    with _LOCK, sqlite3.connect(str(jobs.path) + ".subtitles.sqlite3") as db:
-        db.execute("CREATE TABLE IF NOT EXISTS transfers (id TEXT PRIMARY KEY, metadata TEXT, result TEXT, updated REAL)")
-        db.execute("CREATE TABLE IF NOT EXISTS chunks (id TEXT, part INTEGER, body BLOB, PRIMARY KEY(id,part))")
-        expired = time.time() - 86400
-        db.execute("DELETE FROM chunks WHERE id IN (SELECT id FROM transfers WHERE updated < ?)", (expired,))
-        db.execute("DELETE FROM transfers WHERE updated < ?", (expired,))
+    store_path = str(jobs.path) + ".subtitles.sqlite3"
+    with _LOCK, sqlite3.connect(store_path) as db:
+        # A fresh connection per transaction keeps worker threads isolated.
+        # Only the first chunk after opening a store needs schema setup.
+        if getattr(jobs, "_subtitle_schema", None) != store_path:
+            db.execute("CREATE TABLE IF NOT EXISTS transfers (id TEXT PRIMARY KEY, metadata TEXT, result TEXT, updated REAL)")
+            db.execute("CREATE TABLE IF NOT EXISTS chunks (id TEXT, part INTEGER, body BLOB, PRIMARY KEY(id,part))")
+            jobs._subtitle_schema = store_path
+            jobs._subtitle_cleanup = 0
+        if time.monotonic() >= jobs._subtitle_cleanup:
+            expired = time.time() - 86400
+            db.execute("DELETE FROM chunks WHERE id IN (SELECT id FROM transfers WHERE updated < ?)", (expired,))
+            db.execute("DELETE FROM transfers WHERE updated < ?", (expired,))
+            db.commit()
+            jobs._subtitle_cleanup = time.monotonic() + 300
         row = db.execute("SELECT metadata,result FROM transfers WHERE id=?", (transfer_id,)).fetchone()
         if row and row[0] != metadata:
             raise FeatureError("transfer_conflict", "subtitle transfer identity changed")
         if row and row[1]:
+            _check_video(client, video)
             client._remove_cached_file(path)
             existing = client.get_file_info(path)
             if existing and client._item_sha1(existing).lower() == sha1:
@@ -104,9 +130,10 @@ def receive_chunk(jobs, client, payload):
             _discard_transfer(db, transfer_id)
             raise FeatureError("content_mismatch", "subtitle transfer checksum failed")
         try:
+            _check_video(client, video)
             result = upload(client, path, content)
         except FeatureError as exc:
-            if exc.code == "target_conflict":
+            if exc.code in {"target_conflict", "media_changed"}:
                 # The target has different bytes. Free this transfer's slot and
                 # payload immediately, without touching the cloud object.
                 _discard_transfer(db, transfer_id)

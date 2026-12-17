@@ -13,18 +13,7 @@ from .media_naming import naming_year, sanitize_path_name, sanitize_target_name
 from .subtitles import build_series_subtitle_plan
 
 
-VIDEO_EXTENSIONS = {
-    ".mkv",
-    ".mp4",
-    ".avi",
-    ".mov",
-    ".m4v",
-    ".ts",
-    ".m2ts",
-    ".wmv",
-    ".flv",
-    ".webm",
-}
+from telepiplex_plugin_sdk.media_formats import VIDEO_EXTENSIONS
 
 
 def _clean_path(value: str) -> str:

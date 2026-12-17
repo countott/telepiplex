@@ -79,7 +79,7 @@
   },
   "features": {
     "download": {
-      "version": "2.8.1",
+      "version": "2.10.0",
       "config_schema_version": 1,
       "defaults": {
         "base_url": "https://proapi.115.com",
@@ -279,7 +279,7 @@
       }
     },
     "search": {
-      "version": "2.15.0",
+      "version": "2.17.0",
       "config_schema_version": 2,
       "defaults": {
         "category_folder": [
@@ -771,7 +771,7 @@
       }
     },
     "rename": {
-      "version": "2.9.0",
+      "version": "2.11.0",
       "config_schema_version": 2,
       "defaults": {
         "category_folder": [
@@ -807,7 +807,6 @@
         "caption_enabled": true,
         "caption_timeout": 300,
         "selection": {
-          "movie_size_fallback_ratio": 1.5,
           "unmatched_large_ratio": 0.25,
           "unmatched_large_min_bytes": 314572800
         },
@@ -894,7 +893,8 @@
             "properties": {
               "movie_size_fallback_ratio": {
                 "type": "number",
-                "minimum": 1
+                "minimum": 1,
+                "deprecated": true
               },
               "unmatched_large_ratio": {
                 "type": "number",
@@ -907,7 +907,6 @@
               }
             },
             "required": [
-              "movie_size_fallback_ratio",
               "unmatched_large_ratio",
               "unmatched_large_min_bytes"
             ],
@@ -1132,7 +1131,7 @@
       }
     },
     "caption": {
-      "version": "1.9.0",
+      "version": "1.11.0",
       "config_schema_version": 1,
       "defaults": {
         "enabled": true,

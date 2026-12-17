@@ -72,6 +72,7 @@ def test_bundled_subtitles_cross_real_broker_as_verified_chunks(tmp_path, monkey
                                              {**sub, "chunk_index": 0, "caller_plugin_id": "caption"})
             client.read_subtitle.assert_not_called()
             result = await caller.call_capability("subtitle.caption", "inspect_bundled", {
+                "subtitle_context": {"original_language": "en"},
                 "file_tree": [{"path": "/bundle/Film.mkv", "file_id": "10"}, sub],
             })
             client.read_subtitle.assert_called_once_with(sub["path"], "20", digest, len(content))
@@ -84,6 +85,12 @@ def test_bundled_subtitles_cross_real_broker_as_verified_chunks(tmp_path, monkey
                 assert row["status"] == "unresolved" and "script_detector_unavailable" in row["reasons"]
             assert "chunk_base64" not in str(result) and "testing this example" not in str(result)
             assert len(client.method_calls) == 1
+            if importlib.util.find_spec("opencc"):
+                uncertain = await caller.call_capability("subtitle.caption", "inspect_bundled", {
+                    "file_tree": [{"path": "/bundle/Film.mkv", "file_id": "10"}, sub],
+                })
+                item, = uncertain["results"]
+                assert item["status"] == "unresolved" and "original_language_unknown" in item["reasons"]
         finally:
             await harness.asyncTearDown()
 

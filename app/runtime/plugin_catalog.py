@@ -140,14 +140,9 @@ class PluginCatalog:
         plugin_id = match.group("plugin")
         version = match.group("version")
         if self.catalog_url:
-            try:
-                await self.refresh()
-            except CatalogError:
-                # A previously validated catalog is sufficient for an explicit,
-                # digest-pinned update when the remote endpoint is temporarily
-                # unavailable. Discovery still requires a successful refresh.
-                await asyncio.to_thread(self._catalog_data)
-        entry = await asyncio.to_thread(self._entry, plugin_id, version)
+            entry = await asyncio.to_thread(self._resolve_remote_entry, plugin_id, version)
+        else:
+            entry = await asyncio.to_thread(self._entry, plugin_id, version)
         expected_sha256 = str(entry.get("sha256") or "").lower()
         if _SHA256_RE.fullmatch(expected_sha256) is None:
             raise CatalogError("invalid_catalog", "Catalog release must pin a valid sha256 digest")
@@ -175,8 +170,29 @@ class PluginCatalog:
         await asyncio.to_thread(self._download, url, target, expected_sha256)
         return ResolvedArtifact(target, expected_sha256)
 
-    def _entry(self, plugin_id: str, version: str) -> dict:
-        data = self._catalog_data()
+    def _resolve_remote_entry(self, plugin_id, version):
+        cached = None
+        try:
+            cached = self._entry(plugin_id, version)
+        except CatalogError:
+            pass
+        digest = str((cached or {}).get("sha256") or "").lower()
+        target = self.cache_root / plugin_id / version / f"{digest}.tpx" if _SHA256_RE.fullmatch(digest) else None
+        verified = (target is not None and target.is_file() and self._matches(target, digest)
+                    and cached.get("url") and not cached.get("path"))
+        try:
+            # Try for a newer pin once when the exact artifact is already verified.
+            # Cold installs, unverified bytes and discovery retain normal retries.
+            data = self._refresh_remote_once() if verified else self._refresh_remote()
+        except (OSError, CatalogError, TimeoutError):
+            if cached is None:
+                raise
+            return cached
+        return self._entry(plugin_id, version, data)
+
+    def _entry(self, plugin_id: str, version: str, data=None) -> dict:
+        if data is None:
+            data = self._catalog_data()
         try:
             entry = data["plugins"][plugin_id]["versions"][version]
         except (KeyError, TypeError):

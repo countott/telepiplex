@@ -63,7 +63,7 @@ class Host:
             if not payload.get("root_path"):
                 return {"roots": [{"name": "电影", "path": "/Movies"}]}
             return self.pages.pop(0)
-        if method == "place_subtitle":
+        if method in {"place_subtitle", "place_verified_subtitle"}:
             self.chunks.append(base64.b64decode(payload["chunk_base64"], validate=True))
             if payload["chunk_index"] < payload["chunk_count"] - 1:
                 return {"status": "uploading", "next_chunk_index": payload["chunk_index"] + 1}
@@ -93,6 +93,70 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         operation = self.feature.operations[result["operation"]["operation_id"]]
         await operation["task"]
         return operation
+
+    async def test_restart_after_73_rechecks_receipts_and_resumes_28(self):
+        import sqlite3
+        items = [dict(work_id="a", identity_query="Test Work 2020", file_id=str(i), size=123,
+                      sha1="b"*40, path=f"/TV/S01E{i:02}.mkv", name=f"S01E{i:02}.mkv", season=1, episode=i)
+                 for i in range(1,102)]
+        self.host.pages = [dict(snapshot_complete=True, media=items[:100], total=101, next_cursor="page2"),
+                           dict(snapshot_complete=True, media=items[100:], total=101, next_cursor="")]
+        self.host.resolved = dict(status="resolved", media_metadata=metadata(series=True),
+                                  subtitle_context={"original_language":"en"}, matched_episodes=[[1,i] for i in range(1,102)])
+        live = {n["path"]:n for n in items}
+        original = self.host.call_capability
+        writes = []
+        async def call(capability, method, payload, **kwargs):
+            if method == "get_file_info_batch":
+                self.assertTrue(payload["kwargs"]["fresh"])
+                return {"value": {p:live.get(p) for p in payload["args"][0]}}
+            if method == "place_verified_subtitle":
+                path = str(Path(payload["video_path"]).with_suffix(".chi.srt"))
+                writes.append(path)
+                live[path] = {"file_id": "sub"+str(len(writes)), "size":payload["size_bytes"], "sha1":payload["content_sha1"]}
+                return {"status":"placed", "path":path, **live[path]}
+            return await original(capability, method, payload, **kwargs)
+        self.host.call_capability = call
+        op = await self.run_command(["scan", "/TV"])
+        token = op["operation_id"][:12]
+        old = self.feature._process
+        restarted = Path(self.tmp.name)/"restarted"
+        restarted.mkdir()
+        async def process(*args, **kwargs):
+            if len(writes) == 73:
+                with sqlite3.connect(self.feature.store.path) as db, sqlite3.connect(restarted/"caption.db") as snapshot:
+                    db.backup(snapshot)
+                raise asyncio.CancelledError()
+            return await old(*args, **kwargs)
+        self.feature._process = process
+        await self.click_menu(op, "confirm")
+        await asyncio.gather(op["task"], return_exceptions=True)
+        self.feature = CaptionFeature(config={}, host=self.host, state_path=restarted, engine=self.engine)
+        self.feature.bind_runtime(self.runtime)
+        self.assertIsNone(self.feature.store.resume(token, (10,2)))
+        self.assertEqual(len(self.feature.store.resume(token, (10,1))[1]), 73)
+        self.assertIn(token, self.feature.store.get(op["operation_id"])["status_text"])
+        # Lose the final acknowledgement. Its durable intent must still be reconciled.
+        with sqlite3.connect(self.feature.store.path) as db:
+            db.execute("DELETE FROM file_rows WHERE kind='result' AND position=72")
+        resumed = await self.run_command(["resume", token])
+        self.assertEqual(resumed["inventory"]["total"], 28)
+        self.assertEqual(len(writes), 73)
+        await self.click_menu(resumed, "confirm")
+        await resumed["task"]
+        self.assertEqual(len(set(writes)), 101)
+        self.assertEqual(len(writes), 101)
+
+    async def test_results_no_empty_next_page_and_owner_check(self):
+        op = {"operation_id":"abcdef012345678", **self.owner}
+        self.feature.store.save(op)
+        rows = [{"video_path":f"{i}.mkv","status":"completed"} for i in range(11)]
+        self.feature.store.save_rows(op["operation_id"], "result", 0, rows[:10])
+        reply = await self.feature.command({**self.owner, "args":"results abcdef012345"})
+        self.assertNotIn("下一页", reply["actions"][0]["text"])
+        self.feature.store.save_rows(op["operation_id"], "result", 10, rows[10:])
+        reply = await self.feature.command({**self.owner, "args":"results abcdef012345"})
+        self.assertIn("下一页", reply["actions"][0]["text"])
 
     async def test_query_resolves_metadata_and_places_without_video(self):
         operation = await self.run_command(["Test", "Work", "2020"])
@@ -175,6 +239,55 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["status"], "failed")
             self.assertEqual(result["placements"][0]["reason"], "upload_unverified")
 
+    async def test_manual_paths_are_always_processed_independently(self):
+        for pair, expected in ((("1080p", "2160p"), 2), (("Theatrical", "Directors.Cut"), 2),
+                               (("A", "B"), 2)):
+            self.engine.queries.clear()
+            self.host.calls.clear()
+            result = await self.feature.prepare_download({"media_metadata":metadata(),
+                "subtitle_context":{"original_language":"en"},
+                "file_tree":[{"path":f"/Movie/Test.Work.2020.{label}.mkv","file_id":label,"size":1000}
+                             for label in pair]})
+            self.assertEqual(len(self.engine.queries), expected)
+            self.assertEqual(result["added_count"], 2)
+            placements = [p for _,method,p in self.host.calls if method == "place_verified_subtitle"]
+            self.assertEqual([p["video_file_id"] for p in placements], list(pair))
+            self.assertEqual(len({p["transfer_id"] for p in placements}), 2)
+
+    async def test_budget_without_and_during_a_write_uses_different_rescan_rules(self):
+        from unittest.mock import AsyncMock
+        payload = {"media_metadata":metadata(), "subtitle_context":{"original_language":"en"},
+                   "file_tree":[{"path":"/Movies/Test.Work.mkv", "file_id":"v"}]}
+        retrieve = self.engine.retrieve
+        self.engine.retrieve = AsyncMock(side_effect=TimeoutError)
+        before = await self.feature.prepare_download(payload)
+        self.assertTrue(before["incomplete"])
+        self.assertFalse(before["needs_rescan"])
+        self.engine.retrieve = retrieve
+        self.host.call_capability = AsyncMock(side_effect=TimeoutError)
+        during = await self.feature.prepare_download(payload)
+        self.assertTrue(during["incomplete"] and during["needs_rescan"])
+
+    async def test_cancelled_batch_keeps_finished_tail_and_pending_items(self):
+        op = await self.run_command(["scan", "/Movies"])
+        op.update(control="cancel", state="running")
+        rows = [{"path":"/Movies/A.mkv"}, {"path":"/Movies/B.mkv"}]
+        op["inventory"].update(groups=[rows], confirmed=True, results=[
+            {"video_path":rows[0]["path"], "status":"completed", "placements":[]}])
+        await self.feature.operation_control({**self.owner, "operation_id":op["operation_id"], "action":"cancel"})
+        page = self.feature.store.page(op["operation_id"][:12], (10,1), 1)
+        self.assertEqual([r["status"] for r in page], ["pending", "completed"])
+        self.assertEqual(page[0]["video_path"], rows[1]["path"])
+
+    async def test_automatic_result_token_is_bound_to_request_owner(self):
+        from unittest.mock import AsyncMock
+        self.host.call_capability = AsyncMock(return_value={"rows":[
+            {"status":"failed", "video_path":"Film.mkv", "reason":"media_changed"}]})
+        reply = await self.feature.command({**self.owner, "args":"results 1234567890abcdef 2"})
+        self.assertIn("media_changed", reply["actions"][0]["text"])
+        self.host.call_capability.assert_awaited_once_with("media.rename", "caption_results",
+            {**self.owner, "page":2, "token":"1234567890abcdef"}, deadline=10)
+
     async def test_prepare_download_uses_confirmed_context_and_existing_receipt(self):
         self.host.placement_status = "exists"
         response = await self.feature.capability({"method": "prepare_download", "payload": {
@@ -198,7 +311,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         payload["subtitle_context"] = {"original_language": "en"}
         await self.feature.prepare_download(payload)
         self.assertEqual([(q.season, q.episode) for q in self.engine.queries], [(1, 4)])
-        self.assertEqual([call[1] for call in self.host.calls], ["place_subtitle"])
+        self.assertEqual([call[1] for call in self.host.calls], ["place_verified_subtitle"])
 
     async def test_fallback_enrichment_keeps_existing_movie_duration(self):
         await self.feature.prepare_download({"media_metadata": metadata(),
@@ -336,7 +449,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         await self.feature.operation_control({"operation_id": operation["operation_id"], "action": "cancel"})
         await operation["task"]
         self.assertEqual(operation["state"], "cancelled")
-        self.assertFalse(any(c[1] == "place_subtitle" for c in self.host.calls))
+        self.assertFalse(any(c[1] in {"place_subtitle", "place_verified_subtitle"} for c in self.host.calls))
 
     async def test_restart_snapshot_marks_inflight_interrupted(self):
         self.feature.store.save({"operation_id": "old", **self.owner, "state": "running", "stage": "caption", "status_text": "working", "control": "cancel", "revision": 1, "details": {}})
@@ -547,7 +660,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([c[1] for c in searches], ["resolve_metadata", "confirm_metadata"])
         self.assertEqual(len(searches[0][2]["probe"]["observed_episodes"]), 24)
         self.assertEqual([q.episode for q in self.engine.queries], list(range(1, 25)))
-        self.assertEqual([c[2]["video_file_id"] for c in self.host.calls if c[1] == "place_subtitle"],
+        self.assertEqual([c[2]["video_file_id"] for c in self.host.calls if c[1] == "place_verified_subtitle"],
                          [str(n) for n in range(1, 25)])
         self.assertEqual(operation["result"]["added_count"], 24)
 
@@ -582,6 +695,21 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((result["existing_count"], result["added_count"], result["unmatched_count"]), (1, 1, 2))
         self.assertEqual([r["reason"] for r in result["results"][2:]], ["subtitle_read_failed", "episode_not_confirmed"])
         self.assertEqual(len(self.host.chunks), 1)
+
+    async def test_historical_cleanup_requires_explicit_matching_confirmation(self):
+        from unittest.mock import AsyncMock
+        operation = await self.run_command(["scan", "/Movies"])
+        token = operation["operation_id"][:12]
+        item = {"path":"/Movies/Test.chi.srt", "file_id":"sub1", "size":12, "sha1":"1"*40}
+        self.feature.store.save_rows(operation["operation_id"], "cleanup", 0, [item])
+        preview = await self.feature.command(dict(self.owner, args=["cleanup", token, "1"]))
+        code = preview["actions"][0]["text"].split()[-1]
+        removal = dict(self.owner, args=["remove", code])
+        await self.feature.command(dict(removal, user_id=999))
+        self.host.call_capability = AsyncMock(return_value={"value":True})
+        await self.feature.command(removal)
+        await self.feature.command(removal)
+        self.host.call_capability.assert_awaited_once_with("storage.provider", "remove_reviewed_subtitle", item, deadline=60)
 
     async def test_scan_total_mismatch_does_not_start_a_partial_batch(self):
         self.host.pages[0]["total"] = 2
@@ -704,3 +832,42 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         await operation['task']
         self.assertEqual(operation['input'], '/Movies')
         self.assertEqual(operation['stage'], 'inventory_confirmation')
+
+
+def test_late_failure_is_paged_durably_for_owner(tmp_path):
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    host = SimpleNamespace(report_operation=AsyncMock(return_value={"accepted": True}))
+    feature = CaptionFeature(config={}, host=host, providers=[], state_path=tmp_path)
+    rows = [{"status": "completed", "placements": [{"status":"exists"}],
+             "video_path": f"/Movies/{i}.mkv"} for i in range(1000)]
+    rows.append({"status": "failed", "placements": [{"status":"failed", "reason":"target_conflict"}],
+                 "video_path":"/Movies/1001.mkv"})
+    op = {"operation_id": "abcdef0123456", "state":"running", "revision":1, "chat_id":1, "user_id":2,
+          "cancel_event":asyncio.Event()}
+    asyncio.run(feature._finish(op, feature._batch_result(rows)))
+    assert "target_conflict" in op["status_text"]
+    assert feature.store.page("abcdef012345", (1,2), 1)[0]["video_path"] == "/Movies/1001.mkv"
+    assert len(feature.store.page("abcdef012345", (1,2), 101)) == 1
+    assert feature.store.page("abcdef012345", (1,3), 1) == []
+
+def test_fast_101_file_batch_merges_progress_but_reports_failure(tmp_path):
+    from unittest.mock import AsyncMock
+    from types import SimpleNamespace
+    host = SimpleNamespace(report_operation=AsyncMock(return_value={"accepted": True}))
+    feature = CaptionFeature(config={}, host=host, providers=[], state_path=tmp_path)
+    items = [{"path": f"/Movies/{i}.mkv"} for i in range(101)]
+    async def process(*args, item, **kwargs):
+        if item == items[7]:
+            raise FeatureError("media_changed", "changed")
+        return {"status": "completed", "placements": [{"status": "exists"}], "video_path": item["path"]}
+    feature._process = process
+    op = {"operation_id":"abcdef0123456", "state":"running", "revision":1, "chat_id":1, "user_id":2,
+          "cancel_event":asyncio.Event(), "inventory":{"group":0, "index":0, "total":101,
+                                                     "groups":[items], "results":[]}}
+    asyncio.run(feature._run_scan_batch(op, resolved={"status":"resolved", "media_metadata":{}, "subtitle_context":{"original_language":"en"}}))
+    updates = [call.args[0] for call in host.report_operation.call_args_list]
+    assert len(updates) <= 9
+    assert any(u["details"].get("processed") == 8 for u in updates)
+    assert updates[-1]["state"] == "completed"
+    assert op["result"]["processed_count"] == 101

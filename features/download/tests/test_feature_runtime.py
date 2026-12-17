@@ -1442,6 +1442,22 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.code, "owner_mismatch")
         self.assertEqual(attempts, ["owner_mismatch"])
 
+    async def test_missing_rename_finishes_in_same_segment_without_seal_or_handoff(self):
+        report = self.host.report_operation
+        async def no_rename(view, **kwargs):
+            return {**await report(view, **kwargs), "rename_available": False}
+        self.host.report_operation = no_rename
+        await self.feature.download_capability({"method": "submit", "payload": {
+            "link": "magnet:?xt=urn:btih:" + "4" * 40, "selected_path": "/Downloads",
+            "operation_id": "op-skip-rename", "operation_revision": 0, "chat_id": 10, "user_id": 1,
+        }, "context": {"idempotency_key": "skip-rename"}})
+        await self.runtime.tasks.pop("skip-rename")
+        self.assertEqual(self.host.events, [])
+        self.assertFalse(any(record[0] == "seal" for record in self.host.timeline))
+        self.assertNotIn("handed_off", [row["state"] for row in self.host.reports])
+        self.assertEqual(self.host.reports[-1]["state"], "completed")
+        self.assertIn("未自动整理", self.host.reports[-1]["status_text"])
+
     async def test_download_completes_and_skips_organization_when_rename_is_inactive(self):
         async def reject_missing_target(report, **_kwargs):
             self.host.reports.append(dict(report))
@@ -1988,6 +2004,31 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(duplicate["state"], "cancelled")
         self.assertEqual(runtime.tasks, {})
         self.assertEqual(self.host.reports, [])
+
+    async def test_delayed_handoff_reuses_persisted_event_and_owner(self):
+        from tempfile import TemporaryDirectory
+        from telepiplex_download.jobs import DownloadJobStore
+        with TemporaryDirectory() as root:
+            jobs = DownloadJobStore(Path(root) / "retry.db")
+            self.feature.jobs = jobs
+            self.host.fail_publish = True
+            await self.feature.download_capability({"method":"submit", "payload":{
+                "link":"magnet:?xt=urn:btih:"+"d"*40, "selected_path":"/Downloads",
+                "operation_id":"op-retry", "operation_revision":4, "chat_id":10, "user_id":1,
+            }, "context":{"idempotency_key":"job-retry"}})
+            await self.runtime.tasks.pop("job-retry")
+            self.assertIn("job-retry", self.feature._delivery_timers)
+            self.assertEqual(jobs.get("job-retry")["state"], "downloaded")
+            self.host.fail_publish = False
+            request = {"command":"m", "args":["retry"], "chat_id":10, "user_id":2}
+            await self.feature.command(request)
+            self.assertFalse(self.runtime.tasks)
+            await self.feature.command(dict(request, user_id=1))
+            await self.runtime.tasks.pop("handoff:job-retry")
+            self.assertNotIn("job-retry", self.feature._delivery_timers)
+            self.assertEqual(jobs.get("job-retry")["state"], "completed")
+            self.assertEqual(len(self.client.added), 1)
+            self.assertEqual(len(self.host.events), 1)
 
     async def test_completion_publish_failure_is_not_mislabeled_as_download_failure(self):
         from telepiplex_download.jobs import DownloadJobStore
@@ -3075,18 +3116,18 @@ class FeatureSourceContractTest(unittest.TestCase):
         commands = [item["name"] for item in manifest["commands"]]
         self.assertNotIn("config", commands)
         self.assertIn("auth", commands)
-        self.assertEqual(manifest["version"], "2.8.1")
+        self.assertEqual(manifest["version"], "2.10.0")
         self.assertEqual(manifest["optional_requires"], ["subtitle.caption"])
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertEqual(manifest["config_schema_version"], 1)
         self.assertEqual(manifest["state_schema_version"], 1)
-        self.assertEqual(project["project"]["version"], "2.8.1")
+        self.assertEqual(project["project"]["version"], "2.10.0")
         self.assertEqual(
             project["project"]["dependencies"][0],
-            "telepiplex-plugin-sdk==2.5.1",
+            "telepiplex-plugin-sdk==2.7.0",
         )
-        self.assertIn("/tmp/download-2.8.1.tpx", readme)
-        self.assertNotIn("dist/download-2.8.1.tpx", readme)
+        self.assertIn("/tmp/download-2.10.0.tpx", readme)
+        self.assertNotIn("dist/download-2.10.0.tpx", readme)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []
