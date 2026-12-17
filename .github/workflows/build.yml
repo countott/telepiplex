@@ -1,0 +1,104 @@
+name: Build Telepiplex
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/build.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        component: [host, download, search, rename, sync, caption]
+    env:
+      COMPONENT: ${{ matrix.component }}
+      PYTHONDONTWRITEBYTECODE: '1'
+      PYTHONPATH: .:sdk/src
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install fonts for Host and Search tests
+        if: matrix.component == 'host' || matrix.component == 'search'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
+      - name: Install the archive backend for Caption tests
+        if: matrix.component == 'caption'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-tools
+
+      - name: Install test and build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pytest build setuptools wheel ./sdk
+          if [[ "$COMPONENT" == host ]]; then
+            for requirements in features/*/requirements-feature.txt; do
+              python -m pip install -r "$requirements"
+            done
+          else
+            python -m pip install -r "features/$COMPONENT/requirements-feature.txt"
+          fi
+
+      - name: Test and build the Telepiplex Host image
+        if: matrix.component == 'host'
+        run: |
+          python scripts/generate_config_templates.py --check
+          python -m pytest -q -p no:cacheprovider tests
+          docker build --platform linux/amd64 --build-arg TELEPIPLEX_COMMIT="$GITHUB_SHA" \
+            -t "telepiplex:$GITHUB_SHA" .
+          mkdir -p dist
+          docker save "telepiplex:$GITHUB_SHA" | gzip -1 > dist/telepiplex-host.tar.gz
+
+      - name: Test, build and verify the Telepiplex Feature package
+        if: matrix.component != 'host'
+        run: |
+          directory="features/$COMPONENT"
+          (cd "$directory" && PYTHONPATH=src:../../sdk/src python -m pytest -q -p no:cacheprovider tests)
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from app.runtime.plugin_artifact import verify_tpx
+          from tools.build_feature import build_feature_artifact
+
+          component = os.environ["COMPONENT"]
+          commit = os.environ["GITHUB_SHA"]
+          path = build_feature_artifact(
+              Path("features", component).resolve(),
+              Path("dist", f"{component}.tpx").resolve(),
+              sdk_source=Path("sdk").resolve(),
+              repository=os.environ["GITHUB_REPOSITORY"],
+              branch="main",
+              commit=commit,
+          )
+          manifest = verify_tpx(path).manifest
+          if (manifest.plugin_id, manifest.source.branch, manifest.source.commit) != (component, "main", commit):
+              raise SystemExit("Unexpected package identity")
+          PY
+
+      - name: Upload preview build
+        uses: actions/upload-artifact@v7
+        with:
+          name: preview-${{ matrix.component }}-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
