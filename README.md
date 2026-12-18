@@ -250,7 +250,7 @@ Host 与 Feature 独立发布，镜像更新不会替你更新已安装模块。
 
 download 的 `enable_tree_snapshot_references` 默认关闭，完整树上限为 1,000 个后代节点。download 和 rename 均支持分页快照后，才可显式开启；开启后支持最多 20,000 个节点、深度 8，并在整理前校验全部页面和摘要。快照数据库当前没有自动回收，磁盘占用会随任务增长；回退前需要保留双方快照与活动任务。详细步骤见 [download](features/download/README.md) 与 [rename](features/rename/README.md)。
 
-如需减少历史快照占用，可在两端 Feature 都更新至 SDK 2.5.1 后使用[离线快照工具](docs/audits/2026-12-15-runtime-optimization.md#历史快照维护)。工具默认只预览。用过压缩模式的数据库须先恢复为普通 JSON 再回退到旧版。
+如需减少历史快照占用，可在两端 Feature 都更新至 SDK 2.5.1 后使用[离线快照工具](archive/audits/2026-12-15-runtime-optimization.md#历史快照维护)。工具默认只预览。用过压缩模式的数据库须先恢复为普通 JSON 再回退到旧版。
 
 当前搜索到整理链路使用 `media_metadata v2`。从旧版本升级时，先阅读各模块迁移说明：例如 search 通过包内迁移删除旧 AI 配置，sync 的旧 `ai:` 段需要按模块文档处理。不要把旧版本的活动任务视为可自动迁移。
 
@@ -282,7 +282,7 @@ Host API 1.11 支持公共配置导航、路径语义和按包声明的超时范
 
 #### 当前源码版本
 
-主 YAML v3 用目录引用、共享凭据和单一自动字幕开关保存用户设置。此前的 [存储分页诊断](docs/audits/2026-11-11-115-pagination-diagnosis.md)、[Provider 配置](docs/audits/2026-11-11-search-provider-config-and-review.md)、[评分规则](docs/audits/2026-11-06-search-scoring.md) 和 [格式识别拓扑](docs/media-release-format-topology.md) 保持历史记录。集中化不改变其中尚未确认的 115 线上问题。下表列出源码版本，已发布版本见 [GitHub Releases](https://github.com/countott/telepiplex/releases)。
+主 YAML v3 用目录引用、共享凭据和单一自动字幕开关保存用户设置。此前的 [存储分页诊断](archive/audits/2026-11-11-115-pagination-diagnosis.md)、[Provider 配置](archive/audits/2026-11-11-search-provider-config-and-review.md)、[评分规则](archive/audits/2026-11-06-search-scoring.md) 和 [格式识别拓扑](docs/media-release-format-topology.md) 保持历史记录。集中化不改变其中尚未确认的 115 线上问题。下表列出源码版本，已发布版本见 [GitHub Releases](https://github.com/countott/telepiplex/releases)。
 
 | 组件 | 版本 |
 | --- | --- |
@@ -298,7 +298,7 @@ Host 保留剧集整理后 60 秒有效的静态选择卡。建议在没有运�
 
 Host 3.16.0 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
 
-新包要求 Host API 1.11，随包提供 SDK 2.7.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。字幕逐项结果可用 `/caption results <任务码>`，已核验的剩余视频可用 `/caption resume <续处理码>`。详见 [Caption 说明](features/caption/README.md) 和 [迭代 11–15 验证记录](docs/audits/2026-12-17-iterations-11-15.md)。
+新包要求 Host API 1.11，随包提供 SDK 2.7.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。字幕逐项结果可用 `/caption results <任务码>`，已核验的剩余视频可用 `/caption resume <续处理码>`。详见 [Caption 说明](features/caption/README.md) 和 [迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md)。
 
 `main` 是 Core/Host 与五个 Feature 的有效源码分支。Host 使用 `telepiplex-v<semver>` tag，发布前验证提交已包含在远端 `main`；正式流水线生成 `ghcr.io/<owner>/telepiplex:<semver>` 与 `latest` 镜像，创建标题为 `Telepiplex <semver>` 的 GitHub Release 并强制设为 **Latest**。普通 `main` push 不更新正式镜像或 Latest 入口。
 
@@ -306,7 +306,7 @@ Feature 使用 `<plugin_id>-v<semver>` 独立 tag，生成不可变 `.tpx`，以
 
 每次 Feature 发布更新 `catalog` 分支的 `catalog.yaml` 与校验和，记录包地址、SHA-256、来源提交、兼容范围和 capability 依赖，并附带发布时的完整目录快照。
 
-当前五个模块是全新技术身份，最初分别使用 `download-v1.0.0`、`search-v1.0.0`、`rename-v1.0.0`、`sync-v1.0.0`、`caption-v0.1.0`；这些是历史起始标签，不代表当前推荐版本。旧 `plugin_id` 不会自动迁移为新身份。已退役分支的维护记录见 [归档说明](docs/archive/2026-07-26-feature-telepiplex-core.md)。
+当前五个模块是全新技术身份，最初分别使用 `download-v1.0.0`、`search-v1.0.0`、`rename-v1.0.0`、`sync-v1.0.0`、`caption-v0.1.0`；这些是历史起始标签，不代表当前推荐版本。旧 `plugin_id` 不会自动迁移为新身份。已退役分支的维护记录见 [归档说明](archive/branches/2026-07-26-feature-telepiplex-core.md)。
 
 ### 开发入口与验证
 
@@ -318,6 +318,7 @@ Feature 使用 `<plugin_id>-v<semver>` 独立 tag，生成不可变 `.tpx`，以
 | `tools/` | `.tpx` 构建、发布校验与审计工具 |
 | `examples/echo_feature/` | 最小 Feature 示例 |
 | `tests/` | Host、SDK 和跨模块合同测试 |
+| [`archive/`](archive/README.md) | 历史计划、审计交付、验证记录和退役脚本 |
 
 维护者使用 Codex CLI 在 Git 工作区开发，流程见 [AGENTS.md](AGENTS.md)。从项目根目录运行以下命令。首次使用或依赖变化时执行 `setup`，准备 Python 3.12、SDK 和五个 Feature 的测试依赖。
 

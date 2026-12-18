@@ -8,6 +8,7 @@
 - 代码身份继续使用既有小写 `telepiplex`，包括包名、模块、函数、内部键、路径、URL、镜像、tag、job ID、logger 名称、结构化日志字段和机器读取的元数据。不得全局替换。
 - User-Agent 和 MCP 服务名称属于协议层技术身份，保持原样。
 - 历史资料（归档、旧计划、审计交付记录及 `.superpowers` 快照）保持原文。生成产物从源文件重新生成，不直接修改旧构建产物或已发布包。
+- 历史资料和退役脚本集中到 [archive/](archive/README.md)。保留原文并在索引中记录来源，退役脚本只存为不可执行的文本。现行说明、代码和工具仍在各自目录维护。`archive/local/` 仅存放本地记录，不提交。
 - 全大写 `TELEPIPLEX_*` 仅用于环境变量和技术常量。不得为了品牌口径改写既有技术身份。
 - 包名、模块名、路径、镜像名、tag、callback、capability 和 `plugin_id` 继续使用其既有小写技术身份。
 
@@ -16,7 +17,7 @@
 - 在此 CLI 中完成源码编辑、依赖管理、测试、Git 版本管理和交付。包含空格的路径要加引号。下列命令均从项目根目录执行。
 - 直接在当前 Git 工作区开发并向 GitHub 推送。目录同步和 Unraid User Scripts 发布流程已退役。不要从旧副本导入或覆盖源码。Unraid 仅作为可选部署环境。
 - 默认远端为 `https://github.com/countott/telepiplex.git`。`main` 是 Core/Host 和五个 Feature 的源码与发布分支。各 Feature 仍在 `features/` 内独立升版、独立发布。
-- `feature/telepiplex-core` 已退役，不得用于开发、同步或发布，也不得重建该活动分支。历史分支的归档与删除继续遵循[归档说明](docs/archive/2026-07-26-feature-telepiplex-core.md)。
+- `feature/telepiplex-core` 已退役，不得用于开发、同步或发布，也不得重建该活动分支。历史分支的归档与删除继续遵循[归档说明](archive/branches/2026-07-26-feature-telepiplex-core.md)。
 
 ## Git 与变更保护
 

@@ -251,7 +251,7 @@ The legacy default catalog is `<plugins.root>/catalog.yaml`; Telepiplex falls ba
 
 download's `enable_tree_snapshot_references` defaults to off, with a complete-tree limit of 1,000 descendant nodes. Enable it only after both download and rename support paged snapshots. When enabled, the limit becomes 20,000 nodes and depth 8, with all pages and digests checked before organization. Snapshot databases currently have no automatic garbage collection, so disk use grows with tasks. Preserve both modules' snapshots and active tasks before rollback. See [download](features/download/README.md) and [rename](features/rename/README.md) for the procedure.
 
-Once both Features include SDK 2.5.1, the optional [offline snapshot tool](docs/audits/2026-12-15-runtime-optimization.md#历史快照维护) can compact verified historical pages. It defaults to a read-only preview. Restore compacted pages to plain JSON before downgrading either Feature.
+Once both Features include SDK 2.5.1, the optional [offline snapshot tool](archive/audits/2026-12-15-runtime-optimization.md#历史快照维护) can compact verified historical pages. It defaults to a read-only preview. Restore compacted pages to plain JSON before downgrading either Feature.
 
 The current search-to-organization flow uses `media_metadata v2`. Read each module's migration notes before upgrading older installations: search removes its old AI configuration through a package migration, while sync's old `ai:` section needs the treatment described in its documentation. Do not assume active tasks from older versions can migrate automatically.
 
@@ -283,7 +283,7 @@ Host API 1.11 supports shared settings navigation, path semantics and package-sp
 
 #### Current source versions
 
-The v3 main YAML stores directory references, shared credentials and one automatic subtitle setting. The previous [storage diagnosis](docs/audits/2026-11-11-115-pagination-diagnosis.md), [Provider configuration](docs/audits/2026-11-11-search-provider-config-and-review.md), and [format topology](docs/media-release-format-topology.md) remain historical evidence. Centralization does not resolve the previously unconfirmed 115 service issues. The table lists source versions. See [GitHub Releases](https://github.com/countott/telepiplex/releases) for published versions.
+The v3 main YAML stores directory references, shared credentials and one automatic subtitle setting. The previous [storage diagnosis](archive/audits/2026-11-11-115-pagination-diagnosis.md), [Provider configuration](archive/audits/2026-11-11-search-provider-config-and-review.md), and [format topology](docs/media-release-format-topology.md) remain historical evidence. Centralization does not resolve the previously unconfirmed 115 service issues. The table lists source versions. See [GitHub Releases](https://github.com/countott/telepiplex/releases) for published versions.
 
 | Component | Version |
 | --- | --- |
@@ -307,7 +307,7 @@ Features use independent `<plugin_id>-v<semver>` tags and immutable `.tpx` artif
 
 Each Feature release updates `catalog.yaml` and its checksum on the `catalog` branch. Entries record artifact URLs, SHA-256, source commits, compatibility ranges, and capability dependencies. The Feature Release also includes a complete catalog snapshot.
 
-The five modules are new technical identities whose original tags were `download-v1.0.0`, `search-v1.0.0`, `rename-v1.0.0`, `sync-v1.0.0`, and `caption-v0.1.0`. These are historical starting tags, not current version recommendations. Old `plugin_id` installations do not migrate automatically to the new identities. Retired-branch maintenance is recorded in the [archive notes](docs/archive/2026-07-26-feature-telepiplex-core.md).
+The five modules are new technical identities whose original tags were `download-v1.0.0`, `search-v1.0.0`, `rename-v1.0.0`, `sync-v1.0.0`, and `caption-v0.1.0`. These are historical starting tags, not current version recommendations. Old `plugin_id` installations do not migrate automatically to the new identities. Retired-branch maintenance is recorded in the [archive notes](archive/branches/2026-07-26-feature-telepiplex-core.md).
 
 ### Development and verification
 
@@ -319,6 +319,7 @@ The five modules are new technical identities whose original tags were `download
 | `tools/` | `.tpx` builders, release validation, and audit tools |
 | `examples/echo_feature/` | Minimal Feature example |
 | `tests/` | Host, SDK, and cross-module contract tests |
+| [`archive/`](archive/README.md) | Historical plans, audits, validation records and retired scripts |
 
 Maintainers work in a Git checkout using Codex CLI. See [AGENTS.md](AGENTS.md) for the workflow. Run these commands from the repository root. Run `setup` on first use and after dependency changes to prepare Python 3.12, the SDK and the test dependencies for all five Features.
 

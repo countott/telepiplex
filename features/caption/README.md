@@ -2,6 +2,8 @@
 
 首次使用请看[Caption 配置与试用](docs/provider-setup.md)。包含 Telegram 菜单、115 写入时机、18 个来源的启用条件、API Key 申请入口和 2026-12-17 匿名实测结果。
 
+早期版本的[更新记录](../../archive/features/caption/CHANGELOG.md)和[字幕来源验证资料](../../archive/features/caption/)已归档。
+
 1.11.0 配套 Host 3.16.0。包内和存量字幕共用作品、季集、语言及正文检查。多版本由用户在 Download 中选择，字幕按选定文件处理。支持 Subs、Subtitles、字幕子目录和规范变体。
 
 1.9.0 配套 Host 3.14.0。`/caption_config` 和 `/config` 中的 Caption 设置共用 Host 配置页。来源方案、开关、凭据及保存目录都由 Host 读取、展示和保存。请先更新 Host。
@@ -99,7 +101,7 @@ telepiplex-subtitle-style batch /path/to/read-only-samples --decisions-dir decis
 
 升级时缺少该字段的旧配置默认采用 `balanced`，既有 `enabled` 与授权字段保留；`enabled: true` 表示允许使用，实际参与仍受方案和适用性约束，`enabled: false` 在两种方案及详情入口均优先。无需增加授权即可使用常规组合。
 
-SubDL 与 SubSource 都承接 Subscene 历史内容，但新增上传和可用版本不同；有两个有效 Key 时两者均参加正文选优。四个动漫目录是不同制作组的成品来源，不因题材相同而删去。评估未获得全库重复率；详见[来源简化评估与交付](../../docs/audits/2026-10-05-caption-source-simplification.md)。下表的真实下载证据主要来自 2026-09-28，不能保证站点当前所有条目可用。
+SubDL 与 SubSource 都承接 Subscene 历史内容，但新增上传和可用版本不同；有两个有效 Key 时两者均参加正文选优。四个动漫目录是不同制作组的成品来源，不因题材相同而删去。评估未获得全库重复率；详见[来源简化评估与交付](../../archive/audits/2026-10-05-caption-source-simplification.md)。下表的真实下载证据主要来自 2026-09-28，不能保证站点当前所有条目可用。
 
 | 来源 | 路径与本轮验证范围 |
 | --- | --- |
@@ -130,7 +132,7 @@ SubDL 与 SubSource 都承接 Subscene 历史内容，但新增上传和可用�
 
 单媒体默认检索预算 180 秒，网络并发 3、内容检查并发 2；相同请求共享实际工作，来源超时后尚未退出的线程继续占用原槽位，避免重试叠加请求。达到候选或时间上限会返回已检查的最优字幕并报告未完成范围。自动接续同时受总预算约束，预留写入时间。高负载测试只对离线替身执行，公开来源只做低速验证。
 
-来源可能变更网页、配额或授权策略；本次成功样本不能保证所有条目都可下载。完整来源研究、实际命中及限制见[新版交付记录](../../docs/audits/2026-09-28-caption-free-providers-delivery.md)。
+来源可能变更网页、配额或授权策略；本次成功样本不能保证所有条目都可下载。完整来源研究、实际命中及限制见[新版交付记录](../../archive/audits/2026-09-28-caption-free-providers-delivery.md)。
 
 ## 写入、取消和恢复
 

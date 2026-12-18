@@ -1,5 +1,6 @@
 # Keep checkout metadata and local state out of the Docker build context.
 .git
+archive/
 .worktrees
 .superpowers
 .stignore

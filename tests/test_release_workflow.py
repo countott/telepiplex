@@ -14,8 +14,8 @@ ROOT = Path(__file__).resolve().parents[1]
 PREVIEW_WORKFLOW = ROOT / ".github/workflows/build.yml"
 TELEPIPLEX_WORKFLOW = ROOT / ".github/workflows/release.yml"
 FEATURE_WORKFLOW = ROOT / ".github/workflows/release-feature.yml"
-DESIGN = ROOT / "docs/superpowers/specs/2026-07-14-independent-feature-and-catalog-releases-design.md"
-PLAN = ROOT / "docs/superpowers/plans/2026-07-14-independent-feature-and-catalog-releases.md"
+DESIGN = ROOT / "archive/superpowers/specs/2026-07-14-independent-feature-and-catalog-releases-design.md"
+PLAN = ROOT / "archive/superpowers/plans/2026-07-14-independent-feature-and-catalog-releases.md"
 OLD_WORKFLOW = ROOT / ".github/workflows/docker-build.yml"
 
 

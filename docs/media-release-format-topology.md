@@ -266,4 +266,4 @@ flowchart TD
 
 ## 验证
 
-别名和分隔符遍历测试保存在 `features/search/tests/test_release_formats.py`；独立书写预期值的实际展示组合矩阵保存在 `test_release_format_matrix.py`；已有 `test_release_report.py` 验证历史日志案例与展示合同。实际测试结果、命令和文件清单见 [本次交付](audits/2026-11-02-format-topology.md)。
+别名和分隔符遍历测试保存在 `features/search/tests/test_release_formats.py`；独立书写预期值的实际展示组合矩阵保存在 `test_release_format_matrix.py`；已有 `test_release_report.py` 验证历史日志案例与展示合同。实际测试结果、命令和文件清单见 [本次交付](../archive/audits/2026-11-02-format-topology.md)。
