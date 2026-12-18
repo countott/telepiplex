@@ -51,8 +51,16 @@ jobs:
         env:
           PYTHONPATH: .:sdk/src
         run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main || {
+            echo "Feature release commit is not contained in main: $GITHUB_SHA" >&2
+            exit 1
+          }
           python - "$RELEASE_TAG" >> "$GITHUB_OUTPUT" <<'PY'
           import sys
+          import tomllib
+          from pathlib import Path
+
+          import yaml
           from tools.update_feature_catalog import (
               FEATURE_SOURCE_BRANCH,
               FEATURE_SOURCE_DIRS,
@@ -60,6 +68,13 @@ jobs:
           )
 
           plugin_id, version = parse_feature_tag(sys.argv[1])
+          source = Path(FEATURE_SOURCE_DIRS[plugin_id])
+          manifest = yaml.safe_load((source / "manifest.yaml").read_text(encoding="utf-8"))
+          project = tomllib.loads((source / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+          if manifest.get("plugin_id") != plugin_id or manifest.get("source", {}).get("branch") != FEATURE_SOURCE_BRANCH:
+              raise SystemExit("Feature manifest identity does not match the release source")
+          if manifest.get("version") != version or project.get("version") != version:
+              raise SystemExit("Feature tag, manifest.yaml and pyproject.toml versions must match")
           print(f"plugin_id={plugin_id}")
           print(f"version={version}")
           print(f"branch={FEATURE_SOURCE_BRANCH}")
@@ -73,6 +88,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
+      - name: Install the archive backend for Caption tests
+        if: steps.feature.outputs.plugin_id == 'caption'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libarchive-tools
 
       - name: Install selected Feature test dependencies
         env:
@@ -261,27 +282,11 @@ jobs:
       - name: Build new Feature artifact
         if: steps.release.outputs.exists == 'false' && steps.prior.outputs.found != 'true'
         env:
-          PLUGIN_ID: ${{ steps.feature.outputs.plugin_id }}
-          VERSION: ${{ steps.feature.outputs.version }}
           FEATURE_BRANCH: ${{ steps.feature.outputs.branch }}
           FEATURE_DIR: ${{ steps.feature.outputs.source_dir }}
           ASSET_NAME: ${{ steps.feature.outputs.asset }}
           PYTHONPATH: .:sdk/src
         run: |
-          python - <<'PY'
-          import os
-          import pathlib
-          import yaml
-
-          manifest_path = pathlib.Path(os.environ["FEATURE_DIR"]) / "manifest.yaml"
-          manifest = yaml.safe_load(manifest_path.read_text())
-          if manifest.get("plugin_id") != os.environ["PLUGIN_ID"]:
-              raise SystemExit("Feature manifest plugin ID does not match release tag")
-          if manifest.get("version") != os.environ["VERSION"]:
-              raise SystemExit("Feature manifest version does not match release tag")
-          if (manifest.get("source") or {}).get("branch") != os.environ["FEATURE_BRANCH"]:
-              raise SystemExit("Feature manifest source branch does not match release tag")
-          PY
           mkdir -p dist
           python tools/build_feature.py "$FEATURE_DIR" "dist/$ASSET_NAME" \
             --repository "$GITHUB_REPOSITORY" \

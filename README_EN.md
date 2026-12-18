@@ -283,7 +283,7 @@ Host API 1.11 supports shared settings navigation, path semantics and package-sp
 
 #### Current source versions
 
-The v3 main YAML stores directory references, shared credentials and one automatic subtitle setting. The previous [storage diagnosis](docs/audits/2026-11-11-115-pagination-diagnosis.md), [Provider configuration](docs/audits/2026-11-11-search-provider-config-and-review.md), and [format topology](docs/media-release-format-topology.md) remain historical evidence. Centralization does not resolve the previously unconfirmed 115 service issues. These source versions have not been published automatically.
+The v3 main YAML stores directory references, shared credentials and one automatic subtitle setting. The previous [storage diagnosis](docs/audits/2026-11-11-115-pagination-diagnosis.md), [Provider configuration](docs/audits/2026-11-11-search-provider-config-and-review.md), and [format topology](docs/media-release-format-topology.md) remain historical evidence. Centralization does not resolve the previously unconfirmed 115 service issues. The table lists source versions. See [GitHub Releases](https://github.com/countott/telepiplex/releases) for published versions.
 
 | Component | Version |
 | --- | --- |
@@ -320,22 +320,22 @@ The five modules are new technical identities whose original tags were `download
 | `examples/echo_feature/` | Minimal Feature example |
 | `tests/` | Host, SDK, and cross-module contract tests |
 
-Use Python 3.12 for local development. After installing project, SDK, relevant Feature dependencies, and pytest, run from the source root:
+Maintainers work in a Git checkout using Codex CLI. See [AGENTS.md](AGENTS.md) for the workflow. Run these commands from the repository root. Run `setup` on first use and after dependency changes to prepare Python 3.12, the SDK and the test dependencies for all five Features.
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:sdk/src \
-  python3 -m pytest -q -p no:cacheprovider tests
-
-for module in download search rename sync caption; do
-  (
-    cd "features/$module"
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:../../sdk/src \
-      python3 -m pytest -q -p no:cacheprovider tests
-  )
-done
+bash scripts/dev.sh setup
+bash scripts/dev.sh test
 ```
 
-The maintainer workspace follows [AGENTS.md](AGENTS.md). Develop, test and generate the release inventory on the Mac. After manually syncing the files to Unraid, run [Telepiplex Publisher](scripts/unraid/README.md) there to publish from a temporary Git workspace. Local test results and actual deployment results are recorded separately in the [business-flow verification record](docs/audits/2026-09-05-iteration-results.md).
+Use `bash scripts/dev.sh test search` to test a single Feature. The script uses `$HOME/.local/share/telepiplex/venv` and installs Python 3.12 through uv if needed. On Linux, install `fonts-noto-cjk` and `libarchive-tools` for Chinese rendering and RAR extraction tests.
+
+| Operation | Trigger | Result |
+| --- | --- | --- |
+| Push source | Fast-forward `main` from the Git checkout without pushing tags | Updates the source and preserves existing releases |
+| Preview | Select `main` and **Run workflow** in [Build Telepiplex](https://github.com/countott/telepiplex/actions/workflows/build.yml), or push changes to that workflow on `main` | Tests the Host and all five Features and keeps preview artifacts for three days |
+| Release | Verify the commit on remote `main` and push one new tag at a time for each component with a version increase | The [Host workflow](.github/workflows/release.yml) publishes images and Latest. The [Feature workflow](.github/workflows/release-feature.yml) publishes a package and updates the catalog. |
+
+Deployment machines only need to pull the published image and plugins. The old folder sync and Unraid User Scripts publishing process has been retired.
 
 </details>
 

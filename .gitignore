@@ -31,9 +31,25 @@ ENV/
 *.swo
 
 # Project specific
+.superpowers/
+.worktrees/
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+id_rsa
+id_ed25519
 **/config.yaml
-**/user_session.session
-**/db.db
+*.session
+*.session-journal
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 **/115_tokens.json
 tmp/
 *.log
@@ -45,12 +61,12 @@ update.md
 # OS specific
 .DS_Store
 Thumbs.db
-db.db
 
-# Syncthing folder marker
+# Legacy transfer state
+.stignore
 .stfolder/
-
-# Local transfer metadata
+.stversions/
+.syncthing.*.tmp
 .telepiplex-publish.sha256*
 *.textClipping
 *.ffs_lock

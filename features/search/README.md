@@ -155,11 +155,12 @@ Host 每 5 秒检查一次活动搜索，收到常规新命令时也会检查。
 
 离线 fixture 覆盖想见你 2019/2022、Fargo 1996/2014、Westworld 1973/2016、The Office 单集及 Sherlock 单季。fixture 的 `Q910000xx` 身份和有限集表为模拟数据，只验证合同和状态流，不能当作真实来源查证；70 条真实作品语料中没有 fixture 的样本明确 skipped。大树和最终 rename 状态由 Host/Download/Rename 集成测试另行验收，Search 审计止于捕获投递。
 
-```bash
-PY=/Users/young/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3
+从项目根目录启动离线审计。首次使用时先按[开发指引](../../AGENTS.md)准备 CLI 环境。
 
+```bash
+source "$HOME/.local/share/telepiplex/venv/bin/activate"
 PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=features/search/src:sdk/src \
-  "$PY" features/search/tools/run_live_pipeline_audit.py \
+  python features/search/tools/run_live_pipeline_audit.py \
   --output /tmp/search-offline-audit.json
 ```
 
@@ -172,37 +173,21 @@ PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=features/search/src:sdk/src \
 
 三种模式都不提交真实下载、不访问 Prowlarr grab/download URL、不调用文件操作。仅选择查询响应中已有的 magnet 并由 capture Host 接收；没有 magnet 的片源合理拒绝。默认离线模式还阻断意外网络尝试，即使 provider 吞掉异常也会报告失败。在线结果单独列在 `online_results`，未开启、缺配置或未执行均不会冒充通过。`--all-full` 保留为兼容参数，所有选中样本现在都走真实业务流程。
 
+在项目根目录运行 `bash scripts/dev.sh test search` 可单独验证 Search。验证 `/pr` 的跨模块链路时，依次运行以下测试。
 
 ```bash
-PY=/Users/young/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3
-
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:../../sdk/src \
-  "$PY" -m pytest -q -p no:cacheprovider tests
-```
-
-`/pr` 的本地链路回归命令（从 Mac 开发工作区执行）：
-
-```bash
-cd /Users/young/Documents/telepiplex
-PY=/Users/young/.cache/codex-runtimes/codex-primary-runtime/dependencies/python/bin/python3
-
-for module in search download rename; do
-  (
-    cd "features/$module"
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:../../sdk/src \
-      "$PY" -m pytest -q -p no:cacheprovider tests --tb=short
-  )
-done
-
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:sdk/src \
-  "$PY" -m pytest -q -p no:cacheprovider \
+bash scripts/dev.sh test search --tb=short &&
+bash scripts/dev.sh test download --tb=short &&
+bash scripts/dev.sh test rename --tb=short &&
+bash scripts/dev.sh test host \
   tests/test_raw_search_handoff.py tests/test_operation_pipeline_e2e.py \
   tests/test_command_catalog.py tests/test_feature_action_contracts.py --tb=short
 ```
 
-构建示例：
+从项目根目录构建本地验证包。
 
 ```bash
+source "$HOME/.local/share/telepiplex/venv/bin/activate"
 python tools/build_feature.py features/search /tmp/search-2.17.0.tpx \
   --repository local/telepiplex --branch main \
   --commit 0000000000000000000000000000000000000000

@@ -136,7 +136,7 @@ SubDL 与 SubSource 都承接 Subscene 历史内容，但新增上传和可用�
 
 所有目标路径与文件名由 `media.rename` 计算，通过 `storage.provider` 的分块上传写入 115。每块最多 192 KiB，单文件最多 8 MiB；完整 SHA-1 一致后才提交。相同内容可重复执行，已有不同内容的同名字幕不会覆盖。视频旁的同名冲突会尝试另存变体，仍无法写入时报告冲突。
 
-ZIP、gzip、7z、RAR 采用受限解包，防止路径穿越、符号链接、重复路径、压缩炸弹和无界读写。RAR 需要解压后端；Host 3.9.0 的 Dockerfile 已配置安装 `unar`，本次 Mac 实测使用 `bsdtar`。缺少后端时报告并继续其他候选，不把无法检查的压缩包视为合格字幕。
+ZIP、gzip、7z、RAR 采用受限解包，防止路径穿越、符号链接、重复路径、压缩炸弹和无界读写。RAR 需要解压后端。Host 镜像提供 `unar`，CLI 测试可使用 `libarchive-tools` 提供的 `bsdtar`。缺少后端时报告并继续其他候选，不把无法检查的压缩包视为合格字幕。
 
 扫描在后台分批读取并保存，全库分组完成后仍需确认。可以取消，已写入的字幕保留。每处理 20 个文件或经过 2 秒更新普通进度，失败、确认和结束状态直接上报。手动任务中断后，在原会话使用进度消息中的 `/caption resume <12 位任务码>`。系统读取原清单并核实视频和字幕回执，跳过已完成文件，列出剩余数量等待再次确认。文件被替换时跳过并报告。
 
@@ -146,10 +146,4 @@ ZIP、gzip、7z、RAR 采用受限解包，防止路径穿越、符号链接、�
 
 ## 本地验证和构建
 
-```bash
-cd features/caption
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:../../sdk/src \
-  python3 -m pytest -q -p no:cacheprovider tests
-```
-
-测试需要安装 [受控依赖](requirements-feature.txt)。Mac 本地只编辑和测试。用户手动同步项目文件到 Unraid，在 Unraid 执行 Git 操作和发布，由现有构建流程生成正式 `.tpx` 包。
+在项目根目录按[开发指引](../../AGENTS.md)准备 CLI 环境后运行 `bash scripts/dev.sh test caption`。环境初始化会安装 Caption 的[受控依赖](requirements-feature.txt)。[预览构建](../../.github/workflows/build.yml)提供测试包。正式 `.tpx` 包由 `caption-v<semver>` 标签触发构建和发布。

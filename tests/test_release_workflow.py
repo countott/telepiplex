@@ -11,6 +11,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
+PREVIEW_WORKFLOW = ROOT / ".github/workflows/build.yml"
 TELEPIPLEX_WORKFLOW = ROOT / ".github/workflows/release.yml"
 FEATURE_WORKFLOW = ROOT / ".github/workflows/release-feature.yml"
 DESIGN = ROOT / "docs/superpowers/specs/2026-07-14-independent-feature-and-catalog-releases-design.md"
@@ -50,9 +51,13 @@ class ReleaseWorkflowTest(unittest.TestCase):
             cursor = end + 1
         return blocks
 
-    def _run_script(self, source, *, env=None, commands=None):
+    def _run_script(self, source, *, env=None, commands=None, files=None):
         temporary = tempfile.TemporaryDirectory()
         root = Path(temporary.name)
+        for name, body in (files or {}).items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(body, encoding="utf-8")
         fakebin = root / "bin"
         fakebin.mkdir()
         for name, body in (commands or {}).items():
@@ -73,6 +78,83 @@ class ReleaseWorkflowTest(unittest.TestCase):
             text=True,
         )
         return temporary, root, result
+
+    def test_main_preview_only_uploads_short_lived_artifacts(self):
+        workflow = self._workflow(PREVIEW_WORKFLOW)
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch", "push"})
+        self.assertEqual(
+            workflow["on"]["push"],
+            {"branches": ["main"], "paths": [".github/workflows/build.yml"]},
+        )
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(set(workflow["jobs"]), {"build"})
+        job = workflow["jobs"]["build"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main'")
+        self.assertNotIn("permissions", job)
+        self.assertCountEqual(
+            job["strategy"]["matrix"]["component"],
+            ["host", "download", "search", "rename", "sync", "caption"],
+        )
+        upload = self._step(workflow, "build", "Upload preview build")
+        self.assertTrue(upload["uses"].startswith("actions/upload-artifact@"))
+        self.assertEqual(upload["with"]["retention-days"], 3)
+
+    def test_host_release_requires_matching_source_and_no_newer_release(self):
+        check = self._step(
+            self._workflow(TELEPIPLEX_WORKFLOW),
+            "validate-telepiplex", "Validate immutable Telepiplex tag",
+        )["run"]
+        for version, existing, valid in (
+            ("3.10.0", "3.9.0", True),
+            ("3.10.0", "3.11.0", False),
+            ("3.9.0", "3.8.0", False),
+        ):
+            with self.subTest(version=version, existing=existing):
+                temporary, _, result = self._run_script(
+                    check,
+                    env={"RELEASE_TAG": "telepiplex-v3.10.0"},
+                    commands={"git": f"echo telepiplex-v{existing}"},
+                    files={"app/115bot.py": f'def get_version():\n    version = "v{version}-host"\n'},
+                )
+                self.addCleanup(temporary.cleanup)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+
+    def test_feature_release_checks_main_and_both_version_sources_before_build(self):
+        check = self._step(
+            self._workflow(FEATURE_WORKFLOW),
+            "build-feature", "Resolve immutable Feature identity",
+        )["run"]
+        for on_main, manifest, project, valid in (
+            (True, "1.2.3", "1.2.3", True),
+            (False, "1.2.3", "1.2.3", False),
+            (True, "1.2.3", "1.2.4", False),
+            (True, "1.2.4", "1.2.3", False),
+            (True, "1.2.4", "1.2.4", False),
+        ):
+            with self.subTest(on_main=on_main, manifest=manifest, project=project):
+                temporary, root, result = self._run_script(
+                    check,
+                    env={
+                        "RELEASE_TAG": "search-v1.2.3",
+                        "GITHUB_SHA": "test-commit",
+                        "GITHUB_OUTPUT": "outputs",
+                        "PYTHONPATH": os.pathsep.join([str(ROOT), str(ROOT / "sdk/src")]),
+                    },
+                    commands={"git": (
+                        '[[ "$*" == "merge-base --is-ancestor test-commit refs/remotes/origin/main" ]] '
+                        f'&& exit {0 if on_main else 1}\nexit 2'
+                    )},
+                    files={
+                        "features/search/manifest.yaml": (
+                            f"plugin_id: search\nversion: {manifest}\nsource:\n  branch: main\n"
+                        ),
+                        "features/search/pyproject.toml": f'[project]\nversion = "{project}"\n',
+                    },
+                )
+                self.addCleanup(temporary.cleanup)
+                self.assertEqual(result.returncode == 0, valid, result.stderr)
+                if valid:
+                    self.assertIn("asset=search-1.2.3.tpx", (root / "outputs").read_text())
 
     def test_telepiplex_release_accepts_only_telepiplex_tags(self):
         workflow = self._workflow(TELEPIPLEX_WORKFLOW)

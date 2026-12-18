@@ -282,7 +282,7 @@ Host API 1.11 支持公共配置导航、路径语义和按包声明的超时范
 
 #### 当前源码版本
 
-主 YAML v3 用目录引用、共享凭据和单一自动字幕开关保存用户设置。此前的 [存储分页诊断](docs/audits/2026-11-11-115-pagination-diagnosis.md)、[Provider 配置](docs/audits/2026-11-11-search-provider-config-and-review.md)、[评分规则](docs/audits/2026-11-06-search-scoring.md) 和 [格式识别拓扑](docs/media-release-format-topology.md) 保持历史记录；集中化不改变其中尚未确认的 115 线上问题。以下为本地源码版本，未自动发布。
+主 YAML v3 用目录引用、共享凭据和单一自动字幕开关保存用户设置。此前的 [存储分页诊断](docs/audits/2026-11-11-115-pagination-diagnosis.md)、[Provider 配置](docs/audits/2026-11-11-search-provider-config-and-review.md)、[评分规则](docs/audits/2026-11-06-search-scoring.md) 和 [格式识别拓扑](docs/media-release-format-topology.md) 保持历史记录。集中化不改变其中尚未确认的 115 线上问题。下表列出源码版本，已发布版本见 [GitHub Releases](https://github.com/countott/telepiplex/releases)。
 
 | 组件 | 版本 |
 | --- | --- |
@@ -319,22 +319,22 @@ Feature 使用 `<plugin_id>-v<semver>` 独立 tag，生成不可变 `.tpx`，以
 | `examples/echo_feature/` | 最小 Feature 示例 |
 | `tests/` | Host、SDK 和跨模块合同测试 |
 
-本地开发使用 Python 3.12。安装项目、SDK、相应 Feature 依赖与 pytest 后，可从源码根目录执行：
+维护者使用 Codex CLI 在 Git 工作区开发，流程见 [AGENTS.md](AGENTS.md)。从项目根目录运行以下命令。首次使用或依赖变化时执行 `setup`，准备 Python 3.12、SDK 和五个 Feature 的测试依赖。
 
 ```bash
-PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=.:sdk/src \
-  python3 -m pytest -q -p no:cacheprovider tests
-
-for module in download search rename sync caption; do
-  (
-    cd "features/$module"
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH=src:../../sdk/src \
-      python3 -m pytest -q -p no:cacheprovider tests
-  )
-done
+bash scripts/dev.sh setup
+bash scripts/dev.sh test
 ```
 
-维护者工作区遵循 [AGENTS.md](AGENTS.md)。Mac 用于开发、本地验证和生成发布清单。手动同步完成后，在 Unraid 运行 [Telepiplex Publisher](scripts/unraid/README.md)，由它在临时 Git 工作区完成发布。本地测试结果和真实部署结果分别记录，参见 [业务流迭代验证记录](docs/audits/2026-09-05-iteration-results.md)。
+单独测试某个模块时可运行 `bash scripts/dev.sh test search`。脚本使用 `$HOME/.local/share/telepiplex/venv`。若系统没有 Python 3.12，脚本会通过 uv 安装。Linux 上建议安装 `fonts-noto-cjk` 和 `libarchive-tools`，以覆盖中文渲染和 RAR 解包测试。
+
+| 操作 | 入口 | 结果 |
+| --- | --- | --- |
+| 推送源码 | 从 Git 工作区快进推送到 `main`，不附带标签 | 更新源码，保留当前正式版本 |
+| 预览构建 | 在 [Build Telepiplex](https://github.com/countott/telepiplex/actions/workflows/build.yml) 选择 `main` 后点击 **Run workflow**，或向 `main` 推送该工作流的变更 | 测试 Host 与五个 Feature，预览产物保留 3 天 |
+| 正式发布 | 核对远端 `main` 提交和版本后，为每个升版组件单独推送一个新标签 | [Host](.github/workflows/release.yml) 更新镜像与 Latest，[Feature](.github/workflows/release-feature.yml) 发布独立包并更新插件目录 |
+
+部署环境只需拉取已发布的镜像和插件。旧目录同步和 Unraid User Scripts 发布流程已退役。
 
 </details>
 

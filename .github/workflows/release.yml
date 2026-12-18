@@ -34,7 +34,7 @@ jobs:
       - name: Install Telepiplex system test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+          sudo apt-get install -y --no-install-recommends fonts-noto-cjk libarchive-tools
 
       - name: Install Telepiplex test dependencies
         run: |
@@ -51,6 +51,34 @@ jobs:
             echo "Invalid Telepiplex release tag: $RELEASE_TAG" >&2
             exit 1
           fi
+          python - "$RELEASE_TAG" <<'PY'
+          import ast
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          from packaging.version import Version
+
+          tag = sys.argv[1]
+          version = tag.removeprefix("telepiplex-v")
+          # Read get_version without starting the bot or loading runtime config.
+          module = ast.parse(Path("app/115bot.py").read_text(encoding="utf-8"))
+          versions = [
+              node.value.value
+              for fn in module.body if isinstance(fn, ast.FunctionDef) and fn.name == "get_version"
+              for node in fn.body if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
+              if any(isinstance(target, ast.Name) and target.id == "version" for target in node.targets)
+          ]
+          if versions != [f"v{version}-host"]:
+              raise SystemExit(f"{tag} does not match the Host version in app/115bot.py")
+
+          tags = subprocess.check_output(["git", "tag", "--list", "telepiplex-v*"], text=True)
+          for existing in tags.splitlines():
+              match = re.fullmatch(r"telepiplex-v([0-9]+\.[0-9]+\.[0-9]+)", existing)
+              if match and Version(match[1]) > Version(version):
+                  raise SystemExit(f"Refusing to move latest behind {existing}")
+          PY
 
       - name: Verify Telepiplex release commit belongs to main
         run: |
