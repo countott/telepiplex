@@ -59,6 +59,30 @@ def test_content_overrides_filename_and_never_triggers_external_search(tmp_path,
     assert row["video_id"] == "10" and row["sha1"] == hashlib.sha1(data).hexdigest()
 
 
+@pytest.mark.parametrize("original,reads,best,reviews", [
+    ("en", ["1"], "1", []),
+    ("ja", ["1", "2", "3"], "2", ["1", "3"]),
+])
+def test_inventory_can_stop_at_top_english_preference_but_still_collects_all_reviews(original, reads, best, reviews):
+    from telepiplex_caption.bundled import existing_subtitle
+    from telepiplex_caption.metadata import make_query
+
+    bodies = {"1": make_ass(bilingual=True).content, "2": make_srt().content, "3": make_srt(bilingual=True).content}
+    candidates = [sidecar(bodies[key], f"Test.Work.2020.{suffix}", key)
+                  for key, suffix in (("1", "cht.ass"), ("2", "chi.srt"), ("3", "cht.srt"))]
+    accessed = []
+    async def read(capability, method, request, **kwargs):
+        accessed.append(request["file_id"])
+        return {"value": {"chunk_index": 0, "transfer_id": "t",
+                          "chunk_base64": base64.b64encode(bodies[request["file_id"]]).decode()}}
+    review = []
+    query = make_query(metadata(), {"original_language": original}, movie())
+    result = asyncio.run(existing_subtitle(Mock(call_capability=read), candidates, query, review=review))
+    assert result["file_id"] == best
+    assert accessed == reads
+    assert [item["file_id"] for item in review] == reviews
+
+
 def test_only_unique_in_scope_episodes_are_read(tmp_path):
     data = make_ass(bilingual=True).content
     files = [

@@ -8,9 +8,7 @@ import re
 
 from telepiplex_plugin_sdk.episode_markers import episode_coordinates, has_multiple_episode_markers
 
-from .content_probe import (
-    _is_usable_identity, _observed_markers, identity_query_for_paths, is_primary_video,
-)
+from .content_probe import _is_usable_identity, _observed_markers, identity_query_for_paths
 from .file_facts import FileFact, build_file_facts, marked_release_year, movie_edition, normalize_title_key, parse_file_evidence
 from .file_groups import ProvisionalWorkGroup, build_provisional_groups
 from .media_naming import parse_episode_marker
@@ -50,6 +48,8 @@ def inventory_episode(path):
 def _canonical_edition(fact):
     # Only strip a generated label if the containing movie folder confirms
     # both the full title and the year. Preserve titles containing cut names.
+    if "⋯" not in fact.absolute_path:
+        return ""
     path = PurePosixPath(fact.absolute_path)
     folder = path.parent.name
     if "⋯" not in folder or not marked_release_year(folder):
@@ -73,8 +73,7 @@ def _inventory_evidence(fact):
     # Rename's own display folders are "中文名 (year) ⋯ English Title".
     year = marked_release_year(folder)
     title = re.sub(r"[（(](?:19|20)\d{2}[）)]", "", folder.split("⋯")[-1]).strip()
-    edition = _canonical_edition(fact)
-    if evidence.content_role == "main" and edition:
+    if evidence.content_role == "main" and (edition := _canonical_edition(fact)):
         return replace(evidence, title_candidates=(edition,), title_key=normalize_title_key(edition),
                        year_hint=year)
     # Only a scoped, title-less episode can inherit a series folder. Arbitrary
@@ -104,15 +103,16 @@ class Inventory:
     facts: list[FileFact]
     media: list[FileFact]
     groups: list[ProvisionalWorkGroup]
-    primary: set[str]
+    primary_videos: dict[str, FileFact]
 
 
 def group_inventory(tree, root, snapshot_id):
     facts = build_file_facts(tree, root_path=root, provider="inventory", snapshot_id=snapshot_id)
     media = [fact for fact in facts if fact.media_kind in {"video", "subtitle"}]
     evidence = [_inventory_evidence(fact) for fact in media]
-    primary = {item.source_id for item in evidence if item.content_role == "main"}
-    return Inventory(facts, media, build_provisional_groups(evidence), primary)
+    primary_videos = {fact.source_id: fact for fact, item in zip(media, evidence, strict=True)
+                      if item.content_role == "main"}
+    return Inventory(facts, media, build_provisional_groups(evidence), primary_videos)
 
 
 def inventory_query(title, year):
@@ -125,13 +125,14 @@ def inventory_query(title, year):
 def caption_inventory(tree, root):
     """Return compact per-file facts. No jobs, storage mutations or metadata calls."""
     inventory = group_inventory(tree, root, "")
-    videos = {fact.source_id: fact for fact in inventory.media
-              if fact.media_kind == "video" and fact.source_id in inventory.primary and is_primary_video(fact.relative_path)}
-    index = video_index({"path": f.absolute_path, "file_id": f.source_id} for f in videos.values())
+    videos = inventory.primary_videos
+    index = None
     sidecars = defaultdict(list)
     for fact in inventory.media:
         if fact.extension not in TEXT_SUBTITLES:
             continue
+        if index is None:
+            index = video_index({"path": f.absolute_path, "file_id": f.source_id} for f in videos.values())
         try:
             owner, _, _ = match_sidecar(index, PurePosixPath(fact.absolute_path), confirmed=True)
         except ValueError:

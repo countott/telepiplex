@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from copy import deepcopy
 import hashlib
 import json
 from pathlib import PurePosixPath
@@ -17,6 +18,57 @@ from .inventory import VIDEO_EXTENSIONS
 from .inventory_recognition import caption_inventory, inventory_episode
 from .media_metadata_v2 import naming_identity_from_v2, scope_allows_coordinate
 from .media_naming import build_media_naming_plan
+
+
+def verified_caption_batch(response, batch, placed):
+    """Validate the entire response before advancing or saving any of its rows."""
+    owners = {item["path"]: item for item in batch}
+    count = response.get("processed_count", 0 if response.get("incomplete") else len(batch))
+    if type(count) is not int or not 0 <= count <= len(owners):
+        raise FeatureError("invalid_response", "invalid caption progress")
+    processed, placements = {}, {}
+    for row in response.get("results") or []:
+        path = row.get("video_path")
+        owner = owners.get(path)
+        if (not owner or path in processed or
+                (row.get("video_file_id") and row["video_file_id"] != owner.get("file_id"))):
+            raise FeatureError("invalid_response", "caption returned a duplicate or foreign video")
+        processed[path] = owner, row
+        for receipt in row.get("placements") or []:
+            if receipt.get("status") in {"placed", "exists"} and receipt.get("path"):
+                target = receipt["path"]
+                if target in placed or target in placements:
+                    raise FeatureError("invalid_response", "duplicate subtitle destination")
+                placements[target] = owner, receipt
+    if "results" in response and len(processed) != count:
+        raise FeatureError("invalid_response", "caption progress lacks file receipts")
+    return count, processed, placements
+
+
+def final_caption_result(result, successful_files, root):
+    """Only verified organization receipts can move a retry to its final location."""
+    result = deepcopy(result)
+    if not result.get("items") and not result.get("pending"):
+        return result
+    result["results_id"] = uuid.uuid4().hex[:16]
+    if not successful_files or not root:
+        return result
+    paths = {item["source_id"]: item["final_path"] for item in successful_files}
+    if len(paths) != len(successful_files) or len(set(paths.values())) != len(paths):
+        return result
+    for row in result.get("items", []):
+        if path := paths.get(row.get("video_file_id")):
+            row["video_path"] = path
+    for item in result.get("pending", []):
+        if path := paths.get(item.get("file_id")):
+            item["name"] = PurePosixPath(path).name
+    targets = [*result.get("pending", []), *result.get("retry", [])]
+    ids = {item.get("file_id") for item in targets}
+    if (targets and len(ids) == len(targets)
+            and all(key and paths.get(key) and PurePosixPath(root) in PurePosixPath(paths[key]).parents
+                    for key in ids)):
+        result["resume"] = result["results_id"]
+    return result
 
 
 def absolute_path(value):
@@ -95,9 +147,8 @@ async def capability(feature, request):
                 or not isinstance(token, str) or len(token) != 16 or type(page) is not int
                 or not 1 <= page <= 99999 or not feature.jobs):
             raise FeatureError("invalid_request", "invalid caption result page")
-        rows = await asyncio.to_thread(feature.jobs.caption_results, token,
-                                       payload.get("chat_id"), payload.get("user_id"), page, lookahead=True)
-        return {"rows": rows[:10], "has_more": len(rows) > 10}
+        return await asyncio.to_thread(feature.jobs.caption_results, token,
+                                       payload.get("chat_id"), payload.get("user_id"), page)
     if method == "scan_library":
         return await scan_library(feature, payload)
     if method == "place_verified_subtitle" and not (payload.get("video_path") and payload.get("video_file_id")):
@@ -156,8 +207,46 @@ async def capability(feature, request):
     return {**named, **result}
 
 
+def _resume_media(media, root, pending, completed):
+    """Account for every original target once, including missing files."""
+    expected = {str(item["file_id"]): item for item in pending}
+    root = PurePosixPath(root)
+    targets, mapped = {}, set()
+    for receipt in completed:
+        key = receipt["source_id"]
+        if key not in expected:
+            continue
+        path = receipt["final_path"]
+        if key in mapped or path in targets or root not in PurePosixPath(absolute_path(path)).parents:
+            raise FeatureError("inventory_incomplete", "ambiguous resume destination")
+        mapped.add(key)
+        targets[path] = expected[key]
+    if len(expected) != len(pending) or len(targets) != len(expected):
+        raise FeatureError("inventory_incomplete", "incomplete organization receipts")
+
+    selected, seen = [], set()
+    for item in media:
+        path = item["path"]
+        original = targets.get(path)
+        if original is None:
+            continue
+        if path in seen:
+            raise FeatureError("inventory_incomplete", "duplicate resume path")
+        seen.add(path)
+        digest = str(original.get("sha1") or "").lower()
+        same_content = (str(item.get("sha1") or "").lower() == digest if digest
+                        else item["file_id"] == original["file_id"])
+        if same_content and str(item.get("size")) == str(original.get("size")):
+            selected.append(item)
+        else:
+            selected.append({"changed_path": path})
+    selected.extend({"changed_path": path} for path in targets if path not in seen)
+    return selected
+
+
 async def _collect(feature, root, scan):
-    info = await feature._storage_value("get_file_info", root)
+    refresh = {"fresh": True} if "pending" in scan else {}
+    info = await feature._storage_value("get_file_info", root, **refresh)
     if not info or not feature._inventory_item_is_dir(info):
         raise FeatureError("media_not_found", "library root must be an existing directory")
 
@@ -169,23 +258,7 @@ async def _collect(feature, root, scan):
     tree = await feature._inventory_file_tree(info, root, max_nodes=50000, progress=progress)
     media = await asyncio.to_thread(caption_inventory, tree, root)
     if "pending" in scan:
-        ids = {str(item["file_id"]): item for item in scan["pending"]}
-        paths = {item["final_path"]: ids[item["source_id"]] for item in scan["completed"]
-                 if item["source_id"] in ids}
-        selected = []
-        for item in media:
-            expected = paths.get(item["path"])
-            if not expected:
-                continue
-            digest = str(expected.get("sha1") or "").lower()
-            if (str(item.get("size")) != str(expected.get("size"))
-                    or (digest and str(item.get("sha1") or "").lower() != digest)
-                    or (not digest and item["file_id"] != expected["file_id"])):
-                raise FeatureError("media_changed", "resume video changed after organization")
-            selected.append(item)
-        if len(selected) != len(ids):
-            raise FeatureError("media_changed", "resume inventory no longer complete")
-        return selected
+        return await asyncio.to_thread(_resume_media, media, root, scan.pop("pending"), scan.pop("completed"))
     return media
 
 
@@ -224,7 +297,7 @@ async def scan_library(feature, payload):
             saved = await asyncio.to_thread(feature.jobs.caption_resume, resume, *owner)
             if not saved:
                 raise FeatureError("invalid_cursor", "resume token is not available for this owner")
-            root = saved["final_path"]
+            root = saved["root"]
     root = absolute_path(root)
     try:
         limit = max(1, min(200, int(payload.get("limit") or 100)))
@@ -250,8 +323,8 @@ async def scan_library(feature, payload):
             cached["resume"] = resume
             if saved:
                 cached["owner"] = owner
-                cached["pending"] = saved["caption_result"]["pending"]
-                cached["completed"] = saved["file_results"]["successful_files"]
+                cached["pending"] = saved["pending"]
+                cached["completed"] = saved["completed"]
             work = _collect(feature, root, cached)
             runtime = getattr(feature, "runtime", None)
             try:
@@ -320,4 +393,10 @@ async def scan_library(feature, payload):
             cached["expires"] = time.monotonic() + 180
             cached["timer"].cancel()
             cached["timer"] = asyncio.get_running_loop().call_later(180, _forget, scans, token)
-    return {"root_path": root, **({"resume":resume} if resume else {}), "snapshot_complete": True, "media": page, "total": len(cached["media"]), "next_cursor": f"{token}:{next_offset}" if next_offset < len(cached["media"]) else ""}
+    # Both kinds of rows count towards the same cursor and byte budget.
+    result = {"root_path": root, "snapshot_complete": True, "media": page, "total": len(cached["media"]),
+              "next_cursor": f"{token}:{next_offset}" if next_offset < len(cached["media"]) else ""}
+    if resume:
+        result.update(resume=resume, media=[row for row in page if "changed_path" not in row],
+                      changed=[row["changed_path"] for row in page if "changed_path" in row])
+    return result

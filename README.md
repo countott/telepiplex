@@ -167,6 +167,17 @@ Wikipedia、Wikidata、豆瓣和 AniList 不需要 API Key。search 没有 AI �
 
 **下载清理与存量整理的规则不同。** Download 保留达到 `minimum_video_size_mib` 的视频（默认 **100 MiB**），以及经 Caption 核验正文、符合原始语言要求且唯一关联视频的 SRT、ASS、SSA 字幕。非英语作品只接受中文单语，简中优先。缺少作品或语言证据的字幕先保留，在 Rename 确认作品后再检查。无法确定归属的字幕保持原位。其他文件继续清理。阈值为 `0` 时仍会筛选字幕和清理杂项。没有合格视频时会在删除前停止。Caption 未安装或停用时仍按原规则清理所有非视频文件。存量 `/rename` 会保留无法匹配的文件并报告待确认项。详见 [Download 清理说明](features/download/README.md)。
 
+### 给已有视频补字幕
+
+发送 `/caption` 选择目录，扫描结束后点“开始补字幕”。系统先处理能确定的作品，再集中请你逐部选片或确认原始语言。例如 100 部电影里第 3 部有重名，其他 99 部会先处理。点“跳过本部”会保留这部作品的所有视频，稍后可以继续。
+
+没找到合格字幕且部分来源暂时不可用时，如果还有足够时间和候选名额，系统会等 2 秒，只对这些来源重试一次。正常返回空结果、限流或需要授权的来源不会自动重试。
+
+发送 `/caption results <任务码>` 查看明细，异常排在前面，每页 10 项。点“核对未完成项”或发送 `/caption resume <任务码>`，核对范围后再点“开始补字幕”。请在原会话操作。
+
+- 手动扫描用 12 位码。已经核实的字幕会跳过，文件发生变化时单独列出。
+- 下载后自动补字幕用 16 位码。已查过但没补齐的视频和还没处理的视频可以一起核对。已替换或缺失的文件单独列出，其他核验通过的视频可继续补字幕，无需重新下载或整理。目录读取不完整或整理记录无法一一对应时，本次续处理会停止。
+
 ### 管理 Plex
 
 安装并配置 `sync` 后，发送 `/scan` 选择一个或全部 Plex 媒体库进行扫描，发送 `/sync` 查看任务。`/scan` 只提交扫描，不创建海报、音轨或字幕增强任务。
@@ -184,6 +195,7 @@ Telepiplex 不提供 115 到 Plex 的文件挂载。请先确保 Plex 能通过�
 | `/s`、`/search` | 按准确片名搜索 |
 | `/m`、`/magnet` | 投递磁力链接，例如 `/m magnet:?xt=urn:btih:…` |
 | `/rename` | 扫描并整理 115 存量媒体 |
+| `/caption` | 查询外挂字幕、扫描目录补字幕或继续未完成的任务 |
 | `/scan` | 手动扫描 Plex 媒体库 |
 | `/sync` | 查看 Plex 任务 |
 
@@ -290,15 +302,15 @@ Host API 1.11 支持公共配置导航、路径语义和按包声明的超时范
 | SDK | `2.7.0` |
 | `download` | `2.10.0` |
 | `search` | `2.17.0` |
-| `rename` | `2.11.0` |
+| `rename` | `2.12.0` |
 | `sync` | `2.2.1` |
-| `caption` | `1.11.0` |
+| `caption` | `1.12.0` |
 
 Host 保留剧集整理后 60 秒有效的静态选择卡。建议在没有运行中任务时依次更新 Host、Search、Caption、Download、Rename。Rename 会将保留的包内字幕和视频一起规范命名，只为缺字幕的视频发起外部检索。关闭自动补字幕仍会检查包内字幕。
 
 Host 3.16.0 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
 
-新包要求 Host API 1.11，随包提供 SDK 2.7.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。字幕逐项结果可用 `/caption results <任务码>`，已核验的剩余视频可用 `/caption resume <续处理码>`。详见 [Caption 说明](features/caption/README.md) 和 [迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md)。
+新包要求 Host API 1.11，随包提供 SDK 2.7.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。字幕逐项结果可用 `/caption results <任务码>`，已核验的剩余视频可用 `/caption resume <续处理码>`。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
 
 `main` 是 Core/Host 与五个 Feature 的有效源码分支。Host 使用 `telepiplex-v<semver>` tag，发布前验证提交已包含在远端 `main`；正式流水线生成 `ghcr.io/<owner>/telepiplex:<semver>` 与 `latest` 镜像，创建标题为 `Telepiplex <semver>` 的 GitHub Release 并强制设为 **Latest**。普通 `main` push 不更新正式镜像或 Latest 入口。
 

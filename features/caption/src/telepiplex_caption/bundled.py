@@ -140,6 +140,10 @@ async def existing_subtitle(host, candidates, query, *, review=None):
             best = {"status": "exists", "path": item["path"], "language": report.language,
                     "file_id": item["file_id"], "sha1": item["sha1"], "size": item["size"],
                     "bilingual": report.bilingual, "format": report.format}
+            # An eligible simplified bilingual ASS/SSA is already the top
+            # English preference. Non-English scans still collect every review.
+            if report.language == "chi" and report.bilingual and report.format in {"ass", "ssa"}:
+                return best
     if best:
         return best
     if error:

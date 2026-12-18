@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from itertools import chain, islice
 import json
 import sqlite3
 import time
@@ -100,31 +101,44 @@ class RenameJobStore:
 
     def caption_resume(self, token, chat_id, user_id):
         with sqlite3.connect(self.path) as db:
-            row = db.execute("""SELECT json_extract(result_json,'$.event_payload') FROM rename_jobs
+            # A retry needs video evidence, not the organization log or provider reports.
+            rows = db.execute("""SELECT json_extract(result_json,
+                '$.event_payload.final_path', '$.event_payload.caption_result.pending',
+                '$.event_payload.caption_result.retry', '$.event_payload.file_results.successful_files')
+                FROM rename_jobs
                 WHERE state IN ('completed','partial_completed') AND
                 json_extract(result_json,'$.event_payload.caption_result.resume')=? AND
                 json_extract(result_json,'$.event_payload.chat_id')=? AND
-                json_extract(result_json,'$.event_payload.user_id')=? LIMIT 1""",
-                (token, chat_id, user_id)).fetchone()
-        return json.loads(row[0]) if row else None
+                json_extract(result_json,'$.event_payload.user_id')=? LIMIT 2""",
+                (token, chat_id, user_id)).fetchall()
+        if len(rows) != 1:
+            return None
+        root, pending, retry, completed = json.loads(rows[0][0])
+        if not root or not completed or not (pending or retry):
+            return None
+        return {"root": root, "pending": (pending or []) + (retry or []), "completed": completed}
 
-    def caption_results(self, token, chat_id, user_id, page, *, lookahead=False):
+    def caption_results(self, token, chat_id, user_id, page):
         with sqlite3.connect(self.path) as db:
-            record = db.execute("""SELECT json_extract(result_json,'$.event_payload.caption_result')
+            records = db.execute("""SELECT state, json_extract(result_json,'$.event_payload.caption_result')
                 FROM rename_jobs WHERE state IN ('completed','partial_completed','failed')
                 AND json_extract(result_json,'$.event_payload.caption_result.results_id')=?
                 AND json_extract(result_json,'$.event_payload.chat_id')=?
-                AND json_extract(result_json,'$.event_payload.user_id')=? LIMIT 1""",
-                (token, chat_id, user_id)).fetchone()
-        if not record:
-            return []
-        data = json.loads(record[0])
+                AND json_extract(result_json,'$.event_payload.user_id')=? LIMIT 2""",
+                (token, chat_id, user_id)).fetchall()
+        if len(records) != 1:
+            return {"rows": [], "has_more": False, "can_resume": False}
+        state, payload = records[0]
+        data = json.loads(payload)
         items = data.get("items", [])
-        rows = [r for r in items if r["status"] != "completed"]
-        rows.extend({"video_path": p["name"], "status": "pending", "reason": "尚未处理"}
-                    for p in data.get("pending", []))
-        rows.extend(r for r in items if r["status"] == "completed")
-        return rows[(page - 1) * 10:page * 10 + int(lookahead)]
+        ordered = chain(
+            (r for r in items if r["status"] != "completed"),
+            ({"video_path": p["name"], "status": "pending", "reason": "尚未处理"} for p in data.get("pending", [])),
+            (r for r in items if r["status"] == "completed"),
+        )
+        rows = list(islice(ordered, (page - 1) * 10, page * 10 + 1))
+        return {"rows": rows[:10], "has_more": len(rows) > 10,
+                "can_resume": state != "failed" and data.get("resume") == token}
 
     def find_awaiting_metadata(self, selector):
         """Resolve either a legacy job id or a durable short callback token."""

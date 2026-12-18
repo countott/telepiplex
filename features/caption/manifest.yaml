@@ -1,6 +1,6 @@
 plugin_id: caption
 name: caption
-version: 1.11.0
+version: 1.12.0
 host_api: ">=1.11,<2.0"
 entry_point: telepiplex_caption.runtime:main
 provides:

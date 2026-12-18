@@ -131,6 +131,8 @@ class BundledMemory115(SubtitleMemory115):
 
 
 @pytest.mark.parametrize("language,extension,bundled", [
+    ("chi", "srt", "transient"),
+    ("chi", "srt", "retry"),
     ("chi", "ass", "direct"), ("chi", "ass", "choice"), ("chi", "ass", None), ("cht", "srt", None), ("chi", "ass", "movie"), ("chi", "ass", "series"),
 ])
 def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, monkeypatch, language, extension, bundled):
@@ -161,6 +163,10 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
                 self.queries, self.downloads = [], []
             def search(self, query):
                 self.queries.append(query)
+                if bundled == "transient" and len(self.queries) == 1:
+                    return ProviderResult(self.name, "unavailable", ())
+                if bundled == "retry" and len(self.queries) == 1:
+                    return ProviderResult(self.name, "no_results", ())
                 return ProviderResult(self.name, "ok", (SubtitleCandidate(
                     self.name, "synthetic-one", "Fargo", year=1996, media_type="series" if series else "movie",
                     # Labels deliberately disagree with the actual file body.
@@ -173,7 +179,7 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
         provider = SyntheticProvider()
         harness = host_fixture.OperationPipelineEndToEndTest()
         await harness.asyncSetUp()
-        storage = BundledMemory115(expected_content, series) if bundled else SubtitleMemory115()
+        storage = BundledMemory115(expected_content, series) if bundled and bundled not in {"retry", "transient"} else SubtitleMemory115()
         storage.choice = bundled == "choice"
         features, clients = {}, {}
         names = ("search", "download", "rename", "caption")
@@ -287,10 +293,64 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
                     assert "沿用包内字幕 2 份" in renamed["result"]["terminal_operation_report"]["status_text"]
                     return
                 canonical = f"/Movies/冰血暴 (1996) ⋯ Fargo/Fargo.{language}.{extension}"
+                if bundled == "retry":
+                    # No timeout, just a normal miss. Resume must target the organized video.
+                    from app.handlers import plugin_handler
+                    result = renamed["result"]["event_payload"]["caption_result"]
+                    token = result["resume"]
+                    assert len(token) == 16 and token == result["results_id"]
+                    assert "pending" not in result and not upload_chunks and canonical not in storage.nodes
+                    assert f"/caption resume {token}" in renamed["result"]["terminal_operation_report"]["status_text"]
+                    response = await clients["caption"].request("command.dispatch", {
+                        "command": "caption", "args": ["results", token], "chat_id": 10, "user_id": 1,
+                    }, deadline=10)
+                    message = SimpleNamespace(message_id=next(message_ids))
+                    command = SimpleNamespace(reply_text=AsyncMock(return_value=message))
+                    update = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_chat=SimpleNamespace(id=10),
+                                             effective_message=command, callback_query=None, update_id=203)
+                    context = SimpleNamespace(application=app, user_data={})
+                    await plugin_handler.handle_feature_result(update, context, harness.router.plugin_route("caption"), response)
+                    delivered = command.reply_text.await_args
+                    assert "Fargo.mkv" in delivered.args[0] and "未找到" in delivered.args[0]
+                    resume = delivered.kwargs["reply_markup"].inline_keyboard[-1][0].callback_data
+                    assert resume == f"caption:resume:{token}"
+                    writes_before = list(storage.writes)
+                    update.effective_message = message
+                    update.callback_query = SimpleNamespace(data=resume, message=message, answer=AsyncMock())
+                    with patch.object(plugin_handler.init, "check_user", return_value=True):
+                        await interaction_handler.operation_gate(update, context)
+                        await plugin_handler.dynamic_callback_gateway(update, context)
+                    await drain("caption")
+                    active = harness.coordinator.active(10, 1)
+                    scan = features["caption"].operations[active.operation_id]
+                    assert scan["stage"] == "inventory_confirmation" and scan["details"]["total"] == 1
+                    assert len(provider.queries) == 1 and storage.writes == writes_before
+                    segment = harness.coordinator.get_active_segment(active.operation_id)
+                    markup = interaction_handler.operation_markup(active, harness.router, segment=segment)
+                    message.message_id = segment.message_id
+                    update.update_id += 1
+                    update.callback_query.data = markup.inline_keyboard[0][0].callback_data
+                    with patch.object(plugin_handler.init, "check_user", return_value=True):
+                        await interaction_handler.operation_gate(update, context)
+                        await plugin_handler.dynamic_callback_gateway(update, context)
+                    await drain("caption")
+                    assert scan["state"] == "completed" and scan["result"]["added_count"] == 1
+                    assert canonical in storage.nodes and len(storage.added) == 1
+                    assert len(provider.queries) == 2 and provider.queries[1].video_path.endswith("/Fargo.mkv")
+                    assert [w[0] for w in storage.writes[len(writes_before):]] == ["upload"]
+                    return
                 assert canonical in storage.nodes, sorted(storage.nodes)
                 assert storage.nodes[canonical]["sha1"] == hashlib.sha1(expected_content).hexdigest()
                 assert storage.subtitle_contents[storage.nodes[canonical]["file_id"]] == expected_content
                 assert "/Movies/冰血暴 (1996) ⋯ Fargo/Fargo.mkv" in storage.nodes
+                if bundled == "transient":
+                    result = renamed["result"]["event_payload"]["caption_result"]
+                    assert result["retried_count"] == result["added_count"] == 1
+                    assert "resume" not in result
+                    assert "自动重试一次" in renamed["result"]["terminal_operation_report"]["status_text"]
+                    assert len(provider.queries) == 2 and len(provider.downloads) == 1
+                    assert len(storage.added) == 1
+                    return
                 if bundled == "direct":
                     completed = features["download"].jobs.get("caption-e2e-download")["result"]
                     assert {n["file_id"] for n in completed["file_tree"] if n.get("subtitle_review")} == {"verified","mono"}

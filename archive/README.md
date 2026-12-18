@@ -23,6 +23,8 @@
 | Sync | [计划](features/sync/plans/) · [设计](features/sync/specs/) |
 | Caption | [旧版更新记录](features/caption/CHANGELOG.md) · [来源调研与验证数据](features/caption/) |
 | 跨模块交付 | [审计、迭代和验证记录](audits/) · [迭代 11–15](audits/2026-12-17-iterations-11-15.md) |
+| 迭代 16–20 | [补字幕、跳过作品与续处理](audits/2026-12-18-iterations-16-20.md) · [扫描与结果汇总技术复测](audits/2026-12-18-inventory-performance.md) · 本轮直接写入，基于 [`ca4bbb0`](https://github.com/countott/telepiplex/commit/ca4bbb093cf44011862289e0d8ff44950064ce0a) 的工作区 |
+| 迭代 16–20 后续 | [补字幕的续处理、来源重试与集中确认](audits/2026-12-18-caption-batch-followup.md) · 直接写入本目录，来源为 [`ca4bbb0`](https://github.com/countott/telepiplex/commit/ca4bbb093cf44011862289e0d8ff44950064ce0a) 上完成技术复测后的本地工作区 |
 | 旧分支 | [Core 分支退役记录](branches/2026-07-26-feature-telepiplex-core.md) |
 | 更早移除的文件 | [历次清理前的脚本、工作流与文档](retired/README.md) |
 

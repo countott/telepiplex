@@ -106,9 +106,11 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         live = {n["path"]:n for n in items}
         original = self.host.call_capability
         writes = []
+        checks = []
         async def call(capability, method, payload, **kwargs):
             if method == "get_file_info_batch":
                 self.assertTrue(payload["kwargs"]["fresh"])
+                checks.append(len(payload["args"][0]))
                 return {"value": {p:live.get(p) for p in payload["args"][0]}}
             if method == "place_verified_subtitle":
                 path = str(Path(payload["video_path"]).with_suffix(".chi.srt"))
@@ -141,11 +143,109 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
             db.execute("DELETE FROM file_rows WHERE kind='result' AND position=72")
         resumed = await self.run_command(["resume", token])
         self.assertEqual(resumed["inventory"]["total"], 28)
+        self.assertEqual(checks, [32, 32, 32, 32, 32, 14])
         self.assertEqual(len(writes), 73)
         await self.click_menu(resumed, "confirm")
         await resumed["task"]
         self.assertEqual(len(set(writes)), 101)
         self.assertEqual(len(writes), 101)
+
+    async def test_resume_checks_known_subdirectory_sidecars_and_releases_finished_session(self):
+        from unittest.mock import AsyncMock
+        token = "12345678abcd"
+        sub = {"path": "/Movies/Subs/A.chi.srt", "file_id": "s1", "size": 80, "sha1": "a"*40}
+        video = {"path": "/Movies/A.mkv", "file_id": "v1", "size": 90, "sidecars": [sub]}
+        self.feature.store.save({"operation_id": token, **self.owner, "kind": "scan", "scan_confirmed": True, "scan_count": 1})
+        self.feature.store.save_rows(token, "inventory", 0, [video])
+        self.feature.store.save_rows(token, "result", 0, [{"video_path": video["path"], "status": "completed",
+                                                         "video_file_id": "v1", "placements": [{"status": "exists", **sub}]}])
+        live = {video["path"]: {"fid": "v1", "file_size": "90"}, sub["path"]: sub.copy()}
+        self.host.call_capability = AsyncMock(return_value={"value": live})
+        done = await self.run_command(["resume", token])
+        self.assertEqual(done["state"], "completed")
+        self.assertIn("无需", done["status_text"])
+        self.host.call_capability.assert_awaited_once_with("storage.provider", "get_file_info_batch", {
+            "args": [[video["path"], sub["path"]]], "kwargs": {"fresh": True}}, deadline=120)
+        live[sub["path"]]["file_id"] = "replacement"
+        changed = await self.run_command(["resume", token])
+        self.assertIn("变化", changed["status_text"])
+        self.assertNotIn("keyboard", changed["details"])
+        live[sub["path"]] = None
+        missing = await self.run_command(["resume", token])
+        self.assertEqual(missing["stage"], "inventory_confirmation")
+        self.assertEqual(missing["inventory"]["groups"][0][0]["sidecars"], [])
+        self.assertFalse(self.engine.queries)
+
+    async def test_resume_batches_unprocessed_files_and_excludes_changed_files_from_confirmation(self):
+        token = "abc012345678"
+        rows = [dict(path=f"/TV/{n}.mkv", file_id=str(n), size=100) for n in range(1, 66)]
+        self.feature.store.save({"operation_id": token, **self.owner, "kind": "scan", "scan_confirmed": True, "scan_count": len(rows)})
+        self.feature.store.save_rows(token, "inventory", 0, rows)
+        live = {item["path"]: item.copy() for item in rows}
+        live[rows[0]["path"]]["size"] = 110
+        calls = []
+        original = self.host.call_capability
+        async def check(capability, method, payload, **kwargs):
+            if method != "get_file_info_batch":
+                return await original(capability, method, payload, **kwargs)
+            self.assertTrue(payload["kwargs"]["fresh"])
+            paths = payload["args"][0]
+            calls.append(len(paths))
+            return {"value": {p: live[p] for p in paths}}
+        self.host.call_capability = check
+        op = await self.run_command(["resume", token])
+        self.assertEqual(calls, [32, 32, 1])
+        self.assertIn("64", op["details"]["keyboard"][0][0]["text"])
+        self.assertIn("1 个文件已变化", op["status_text"])
+        self.assertFalse(self.engine.queries)
+        self.assertEqual(op["inventory"]["total"], 64)
+        await self.click_menu(op, "confirm")
+        await op["task"]
+        self.assertEqual([q.video_path for q in self.engine.queries], [r["path"] for r in rows[1:]])
+        self.assertNotIn("/caption resume", op["status_text"])
+        page = self.feature.store.result_page(op["operation_id"][:12], (10, 1), 1)
+        self.assertFalse(page["can_resume"])
+        self.assertEqual(page["rows"][0]["reason"], "media_changed")
+
+    async def test_resume_rejects_foreign_and_incomplete_snapshots_before_confirmation(self):
+        from unittest.mock import AsyncMock
+        token = "abcdef123456"
+        self.feature.store.save({"operation_id": token, **self.owner, "kind": "scan", "scan_confirmed": True, "scan_count": 1})
+        self.feature.store.save_rows(token, "inventory", 0, [{"path": "/Movies/A.mkv", "file_id": "v1"}])
+        self.host.call_capability = AsyncMock(return_value={"value": {}})
+        for owner in ({"user_id": 2}, {"chat_id": 11}):
+            response = await self.feature.callback({**self.owner, **owner, "payload": f"resume:{token}"})
+            op = self.feature.operations[response["operation"]["operation_id"]]
+            await op["task"]
+            self.assertEqual(op["details"]["reason"], "invalid_cursor")
+            self.assertNotIn("A.mkv", op["status_text"])
+        self.host.call_capability.assert_not_awaited()
+        interrupted = await self.run_command(["resume", token])
+        self.assertEqual(interrupted["details"]["reason"], "inventory_incomplete")
+        self.assertIn("原任务码", interrupted["status_text"])
+        self.assertNotIn("inventory", interrupted)
+        self.assertFalse(self.engine.queries)
+
+    async def test_smaller_rescan_replaces_previous_inventory_and_saves_each_result_once(self):
+        from unittest.mock import patch
+        rows = [dict(path=f"/Movies/{i}.mkv", file_id=str(i)) for i in range(52)]
+        self.host.pages = [dict(snapshot_complete=True, media=rows, total=52),
+                           dict(snapshot_complete=True, media=rows[:51], total=51)]
+        op = await self.run_command(["scan", "/Movies"])
+        await self.click_menu(op, "back")
+        await op["task"]
+        await self.click_menu(op, "root-0")
+        await op["task"]
+        store = self.feature.store
+        with patch.object(store, "save_rows", wraps=store.save_rows) as save:
+            await self.click_menu(op, "confirm")
+            await op["task"]
+        self.assertEqual(op["result"]["added_count"], 51)
+        writes = [len(call.args[3]) for call in save.call_args_list if call.args[1] == "result"]
+        self.assertEqual(sum(writes), 51)
+        inventory, completed, _ = store.resume(op["operation_id"][:12], (10, 1))
+        self.assertEqual(inventory, rows[:51])
+        self.assertEqual(len(completed), 51)
 
     async def test_results_no_empty_next_page_and_owner_check(self):
         op = {"operation_id":"abcdef012345678", **self.owner}
@@ -157,6 +257,208 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.feature.store.save_rows(op["operation_id"], "result", 10, rows[10:])
         reply = await self.feature.command({**self.owner, "args":"results abcdef012345"})
         self.assertIn("下一页", reply["actions"][0]["text"])
+        next_page = reply["actions"][0]["data"]["keyboard"][0][0]["callback_data"]
+        self.assertEqual(next_page, "caption:results:abcdef012345:2")
+        payload = next_page.split(":", 1)[1]
+        foreign = await self.feature.callback({**self.owner, "user_id": 2, "payload": payload})
+        self.assertNotIn(".mkv", str(foreign))
+        result = await self.feature.callback({**self.owner, "payload": payload})
+        action, = result["actions"]
+        self.assertEqual(action["kind"], "edit_message")
+        self.assertIn("10.mkv", action["text"])
+        self.assertEqual(action["data"]["keyboard"], [[
+            {"text": "上一页", "callback_data": "caption:results:abcdef012345:1"}]])
+        self.assertFalse(self.host.calls)
+
+    async def test_invalid_subcommands_do_not_search_for_task_codes(self):
+        for args in ("resume", "resume not-a-token", "results abcdef012345 0", "results"):
+            response = await self.feature.command({**self.owner, "args": args})
+            self.assertNotIn("operation", response)
+            self.assertIn("/caption", response["actions"][0]["text"])
+        self.assertFalse(self.host.calls)
+
+    async def test_skip_only_current_work_and_resume_from_result_without_repeating_success(self):
+        items = [dict(path=f"/TV/A S01E{i:02}.mkv", file_id=str(i), size=80, work_id="A",
+                      identity_query="A", season=1, episode=i) for i in (1, 2)]
+        items.append(dict(path="/Movies/Test Work.mkv", file_id="3", size=90))
+        self.host.pages = [dict(snapshot_complete=True, total=3, media=items)]
+        live = {i["path"]: i for i in items}
+        original = self.host.call_capability
+        async def call(capability, method, data, **kwargs):
+            if method == "resolve_metadata" and data["query"] == "A":
+                return {"status": "confirmation_required", "resolution_id": "choice",
+                        "candidates": [{"ref": "a", "title": "A"}]}
+            if method == "get_file_info_batch":
+                return {"value": {path: live[path] for path in data["args"][0]}}
+            if method == "place_verified_subtitle":
+                path = "/Movies/Test Work.chi.srt"
+                live[path] = dict(file_id="s", sha1=data["content_sha1"], size=data["size_bytes"])
+                return {"status": "placed", "path": path, **live[path]}
+            return await original(capability, method, data, **kwargs)
+        self.host.call_capability = call
+        op = await self.run_command(["scan", "/"])
+        await self.click_menu(op, "confirm")
+        await op["task"]
+        button = op["details"]["keyboard"][-1][0]
+        self.assertIn("跳过", button["text"])
+        self.assertIn("2 个", button["text"])
+        payload = button["callback_data"].split(":", 1)[1]
+        foreign = await self.feature.callback({**self.owner, "user_id": 2, "payload": payload})
+        self.assertNotIn("operation", foreign)
+        self.assertEqual([q.video_path for q in self.engine.queries], [items[2]["path"]])
+        self.assertIn("集中确认", op["status_text"])
+        await self.feature.callback({**self.owner, "payload": payload})
+        await op["task"]
+        self.assertEqual([q.video_path for q in self.engine.queries], [items[2]["path"]])
+        self.assertEqual([row["status"] for row in op["result"]["results"]], ["completed", "skipped", "skipped"])
+        token = op["operation_id"][:12]
+        reply = await self.feature.command({**self.owner, "args": ["results", token]})
+        action = reply["actions"][0]
+        self.assertIn("已跳过", action["text"])
+        self.assertIn("已新增", action["text"])
+        resume = action["data"]["keyboard"][-1][0]["callback_data"]
+        self.assertEqual(resume, f"caption:resume:{token}")
+        response = await self.feature.callback({**self.owner, "payload": resume.split(":", 1)[1]})
+        current = self.feature.operations[response["operation"]["operation_id"]]
+        await current["task"]
+        self.assertEqual(current["stage"], "inventory_confirmation")
+        self.assertEqual(current["inventory"]["total"], 2)
+        self.assertIn("跳过 1 个", current["status_text"])
+        self.assertEqual(len(self.engine.queries), 1)
+
+    async def test_skip_language_button_expires_with_its_group(self):
+        self.host.pages[0].update(total=2, media=[{"path": f"/Movies/{n}.mkv"} for n in ("A", "B")])
+        self.host.resolved["subtitle_context"] = {}
+        op = await self.run_command(["scan", "/Movies"])
+        await self.click_menu(op, "confirm")
+        await op["task"]
+        payload = op["details"]["keyboard"][-1][0]["callback_data"].split(":", 1)[1]
+        old_language = op["details"]["keyboard"][0][0]["callback_data"].split(":", 1)[1]
+        self.assertTrue(payload.startswith("skip:"))
+        await self.feature.callback({**self.owner, "payload": payload})
+        await op["task"]
+        self.assertEqual(op["stage"], "original_language")
+        stale = await self.feature.callback({**self.owner, "payload": payload})
+        self.assertNotIn("operation", stale)
+        stale = await self.feature.callback({**self.owner, "payload": old_language})
+        self.assertNotIn("operation", stale)
+        self.assertEqual(op["inventory"]["index"], 1)
+        self.assertEqual(self.feature.store.page(op["operation_id"][:12], (10, 1), 1)[0]["status"], "skipped")
+        self.assertFalse(self.engine.queries)
+        op["session"]["expires"] = 0
+        await self.feature.message({**self.owner, "text": "1"})
+        self.assertIn("/caption resume", op["status_text"])
+        self.assertEqual([r["status"] for r in self.feature.store.page(op["operation_id"][:12], (10, 1), 1)],
+                         ["skipped", "pending"])
+
+    async def test_cancel_during_concentrated_review_keeps_original_pending_paths(self):
+        rows = [dict(path=f"/Movies/{letter}.mkv", file_id=letter) for letter in "ABCD"]
+        self.host.pages = [dict(snapshot_complete=True, total=4, media=rows)]
+        original = self.host.call_capability
+        async def resolve(capability, method, data, **kwargs):
+            if method == "resolve_metadata":
+                if data["query"] == "A":
+                    return {**self.host.resolved, "subtitle_context": {"original_language": "und"}}
+                if data["query"] == "C":
+                    return {"status": "confirmation_required", "resolution_id": "C",
+                            "candidates": [{"ref": "c", "title": "C"}]}
+            return await original(capability, method, data, **kwargs)
+        self.host.call_capability = resolve
+        op = await self.run_command(["scan", "/Movies"])
+        await self.click_menu(op, "confirm")
+        await op["task"]
+        self.assertEqual([q.video_path for q in self.engine.queries], [rows[1]["path"], rows[3]["path"]])
+        self.assertEqual(op["stage"], "original_language")
+        self.assertIn("还剩 2 部", op["status_text"])
+        self.assertIn("/Movies/A.mkv", op["status_text"])
+        await self.feature.operation_control({**self.owner, "operation_id": op["operation_id"], "action": "exit"})
+        result = self.feature.store.result_page(op["operation_id"][:12], (10, 1), 1)
+        self.assertEqual([(r["video_path"], r["status"]) for r in result["rows"]], [
+            (rows[0]["path"], "pending"), (rows[2]["path"], "pending"),
+            (rows[1]["path"], "completed"), (rows[3]["path"], "completed")])
+        self.assertTrue(result["can_resume"])
+
+    async def test_first_hundred_movies_only_ask_after_all_clear_ones_are_done(self):
+        rows = [dict(path=f"/Movies/Movie {n}.mkv", file_id=str(n)) for n in range(1, 101)]
+        self.host.pages = [dict(snapshot_complete=True, total=100, media=rows)]
+        original = self.host.call_capability
+        async def resolve(capability, method, data, **kwargs):
+            if method == "resolve_metadata" and data["query"] == "Movie 3":
+                return {"status": "confirmation_required", "resolution_id": "third",
+                        "candidates": [{"ref": "third-film", "title": "Movie 3"}]}
+            return await original(capability, method, data, **kwargs)
+        self.host.call_capability = resolve
+        op = await self.run_command(["scan", "/Movies"])
+        await self.click_menu(op, "confirm")
+        await op["task"]
+        self.assertEqual(op["stage"], "metadata_choice")
+        self.assertIn("99/100", op["status_text"])
+        self.assertEqual([q.video_path for q in self.engine.queries], [r["path"] for r in rows if r["file_id"] != "3"])
+        await self.feature.message({**self.owner, "text": "1"})
+        await op["task"]
+        self.assertEqual(self.engine.queries[-1].video_path, rows[2]["path"])
+        self.assertEqual(len({q.video_path for q in self.engine.queries}), 100)
+        self.assertEqual((op["result"]["added_count"], len(self.host.chunks)), (100, 100))
+
+    async def test_expired_deferred_candidates_require_a_fresh_selection(self):
+        original = self.host.call_capability
+        choices = iter(("old", "new"))
+        confirmed = []
+
+        async def resolve(capability, method, data, **kwargs):
+            if method == "resolve_metadata":
+                key = next(choices)
+                return {"status": "confirmation_required", "resolution_id": key,
+                        "candidates": [{"ref": key, "title": key}]}
+            if method == "confirm_metadata":
+                confirmed.append((data["resolution_id"], data["candidate_ref"]))
+                if data["resolution_id"] == "old":
+                    return {"status": "unresolved", "reason_code": "resolution_expired"}
+            return await original(capability, method, data, **kwargs)
+
+        self.host.call_capability = resolve
+        op = await self.run_command(["scan", "/Movies"])
+        await self.click_menu(op, "confirm")
+        await op["task"]
+        first = op["details"]["keyboard"][0][0]["callback_data"].split(":", 1)[1]
+        await self.feature.callback({**self.owner, "payload": first})
+        await op["task"]
+        self.assertIn("候选已过期", op["status_text"])
+        self.assertIn("new", op["status_text"])
+        stale = await self.feature.callback({**self.owner, "payload": first})
+        self.assertNotIn("operation", stale)
+        self.assertFalse(self.engine.queries)
+        await self.feature.message({**self.owner, "text": "1"})
+        await op["task"]
+        self.assertEqual(confirmed, [("old", "old"), ("new", "new")])
+        self.assertEqual((op["result"]["added_count"], len(self.host.chunks)), (1, 1))
+
+    async def test_skip_entire_season_does_not_emit_search_progress(self):
+        rows = [dict(path=f"/TV/Show S01E{i:02}.mkv", file_id=str(i), work_id="show", identity_query="Show",
+                     season=1, episode=i) for i in range(1, 101)]
+        self.host.pages = [dict(snapshot_complete=True, total=len(rows), media=rows)]
+        self.host.resolved["subtitle_context"] = {"original_language": "und"}
+        op = await self.run_command(["scan", "/TV"])
+        await self.click_menu(op, "confirm")
+        await op["task"]
+        self.assertEqual(op["stage"], "original_language")
+        button = op["details"]["keyboard"][-1][0]
+        await self.feature.callback({**self.owner, "payload": button["callback_data"].split(":", 1)[1]})
+        await op["task"]
+        self.assertIn("已跳过本批全部 100 个视频", op["status_text"])
+        self.assertIn("/caption resume", op["status_text"])
+        self.assertFalse(any("正在补齐外挂字幕" in r["status_text"] for r in self.host.reports))
+        self.assertFalse(self.engine.queries or self.host.chunks)
+        self.assertEqual(len(self.feature.store.page(op["operation_id"][:12], (10, 1), 10)), 10)
+
+    async def test_auto_unknown_language_does_not_query_providers_without_a_policy(self):
+        self.host.resolved["subtitle_context"] = {"original_language": "unknown"}
+        result = await self.feature.prepare_download({"media_metadata": metadata(),
+            "file_tree": [{"path": "/Movie/Test Work.mkv", "file_id": "video"}],
+            "subtitle_context": {"original_language": "mul"}})
+        self.assertEqual(result["status"], "metadata_required")
+        self.assertEqual(result["results"][0]["reason"], "original_language_unknown")
+        self.assertFalse(self.engine.queries or self.host.chunks)
 
     async def test_query_resolves_metadata_and_places_without_video(self):
         operation = await self.run_command(["Test", "Work", "2020"])
@@ -288,6 +590,34 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.host.call_capability.assert_awaited_once_with("media.rename", "caption_results",
             {**self.owner, "page":2, "token":"1234567890abcdef"}, deadline=10)
 
+    async def test_automatic_resume_keeps_only_verified_files_and_reports_every_exclusion(self):
+        token = "1234567890abcdef"
+        video = {"path": "/Movies/Test Work.mkv", "file_id": "42", "size": 100}
+        changed = ["/Movies/Replaced.mkv", "/Movies/Missing.mkv"]
+        page = dict(snapshot_complete=True, resume=token, total=3)
+        self.host.pages = [dict(page, media=[], changed=changed[:1], next_cursor="p2"),
+                           dict(page, media=[video], changed=changed[1:])]
+        op = await self.run_command(["resume", token])
+        self.assertEqual((op["details"]["changed"], op["details"]["total"]), (2, 1))
+        self.assertFalse(self.engine.queries or self.host.chunks)
+        self.assertEqual(self.feature.store.page(op["operation_id"][:12], (10, 1), 1, kind="inventory"), [video])
+        await self.click_menu(op, "confirm")
+        await op["task"]
+        self.assertEqual([q.video_path for q in self.engine.queries], [video["path"]])
+        self.assertEqual(len(self.host.chunks), 1)
+        result = self.feature.store.result_page(op["operation_id"][:12], (10, 1), 1)
+        self.assertEqual([r["video_path"] for r in result["rows"]], [*changed, video["path"]])
+        self.assertFalse(result["can_resume"])
+        self.host.pages = [dict(page, total=2, media=[], changed=changed)]
+        changed_op = await self.run_command(["resume", token])
+        self.assertEqual(changed_op["stage"], "media_changed")
+        self.assertNotIn("keyboard", changed_op["details"])
+        self.assertIn("/caption results", changed_op["status_text"])
+        self.host.pages = [dict(page, media=[video], changed=[video["path"], *changed[:1]])]
+        malformed = await self.run_command(["resume", token])
+        self.assertEqual(malformed["details"]["reason"], "inventory_incomplete")
+        self.assertEqual(len(self.host.chunks), 1)
+
     async def test_prepare_download_uses_confirmed_context_and_existing_receipt(self):
         self.host.placement_status = "exists"
         response = await self.feature.capability({"method": "prepare_download", "payload": {
@@ -378,6 +708,62 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operation["state"], "failed")
         self.assertIn("待补充授权", operation["status_text"])
         self.assertNotIn("未找到通过", operation["status_text"])
+        self.assertEqual(len(self.engine.queries), 1)
+
+    async def test_source_retry_once_before_writing_and_only_for_transient_sources(self):
+        from unittest.mock import AsyncMock, patch
+        original = self.engine.retrieve
+        calls = []
+        async def retrieve(query, **options):
+            calls.append(options)
+            if len(calls) == 1:
+                return [], {"status": "unavailable", "providers": [
+                    {"provider": "busy", "status": "timeout"}, {"provider": "quota", "status": "rate_limited"},
+                    {"provider": "private", "status": "auth_required"}]}
+            return await original(query, **options)
+        self.engine.retrieve = retrieve
+        with patch("telepiplex_caption.service._wait_for_retry", new_callable=AsyncMock) as delay:
+            op = await self.run_command(["Test"])
+        delay.assert_awaited_once()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[1]["only_sources"], {"busy"})
+        self.assertLess(calls[1]["timeout_seconds"], 180)
+        self.assertEqual(op["result"]["added_count"], 1)
+        self.assertEqual(len(self.host.chunks), 1)
+        self.assertIn("自动重试", op["status_text"])
+        self.assertIn("访问额度受限", op["status_text"])
+
+    async def test_automatic_retry_stops_after_one_and_respects_remaining_budget(self):
+        from unittest.mock import AsyncMock, patch
+        self.engine.report = {"status": "unavailable", "providers": [{"provider": "busy", "status": "unavailable"}]}
+        payload = {"media_metadata": metadata(), "subtitle_context": {"original_language": "en"},
+                   "file_tree": [{"path": "/Movies/Test.mkv", "file_id": "1"}]}
+        with patch("telepiplex_caption.service._wait_for_retry", new_callable=AsyncMock) as delay:
+            result = await self.feature.prepare_download(payload)
+            self.assertEqual(result["status"], "unavailable")
+            self.assertEqual(len(self.engine.queries), 2)
+            self.feature.config["automatic_timeout_seconds"] = 1
+            await self.feature.prepare_download(payload)
+            self.assertEqual(len(self.engine.queries), 3)
+            delay.assert_awaited_once()
+        self.assertFalse(self.host.chunks)
+
+    async def test_cancel_during_retry_never_starts_another_search(self):
+        from unittest.mock import patch
+        waiting = asyncio.Event()
+        async def delay():
+            waiting.set()
+            await asyncio.Future()
+        self.engine.report = {"status": "unavailable", "providers": [{"provider": "busy", "status": "timeout"}]}
+        with patch("telepiplex_caption.service._wait_for_retry", delay):
+            reply = await self.feature.command({**self.owner, "args": ["Test"]})
+            op = self.feature.operations[reply["operation"]["operation_id"]]
+            await asyncio.wait_for(waiting.wait(), 2)
+            await self.feature.operation_control({**self.owner, "operation_id": op["operation_id"], "action": "cancel"})
+            await op["task"]
+        self.assertEqual(op["state"], "cancelled")
+        self.assertEqual(len(self.engine.queries), 1)
+        self.assertFalse(self.host.chunks)
 
     async def test_configuration_is_host_owned_and_stale_buttons_cannot_write(self):
         menu = await self.feature.command({**self.owner, "command": "caption_config"})
@@ -609,7 +995,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.engine.queries), 1)
         self.assertEqual(len(self.host.chunks), 1)
 
-    async def test_scan_ambiguity_pauses_and_number_reply_resumes_current_batch(self):
+    async def test_scan_collects_choices_in_order_and_rejects_previous_group_button(self):
         self.host.pages[0]['media'].append({'path': '/Movies/Second.mkv', 'name': 'Second.mkv'})
         self.host.pages[0]['total'] = 2
         self.host.resolved = {'status': 'confirmation_required', 'resolution_id': 'choice-1',
@@ -622,6 +1008,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn('/Movies/Test Work 2020.mkv', operation['status_text'])
         self.assertIn('2020｜美国｜电影', operation['status_text'])
         self.assertEqual(operation['inventory']['index'], 0)
+        first = operation["details"]["keyboard"][0][0]["callback_data"].split(":", 1)[1]
+        self.assertEqual(sum(c[1] == 'resolve_metadata' for c in self.host.calls), 2)
         self.assertFalse(self.host.chunks)
         self.host.resolved = {'status': 'resolved', 'media_metadata': metadata(), 'subtitle_context': {'original_language': 'en'}}
         wrong = await self.feature.message({**self.owner, 'text': '9'})
@@ -629,10 +1017,18 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         response = await self.feature.message({**self.owner, 'text': '1'})
         self.assertEqual(response['session']['state'], 'open')
         await operation['task']
+        self.assertEqual(operation['stage'], 'metadata_choice')
+        self.assertIn('/Movies/Second.mkv', operation['status_text'])
+        stale = await self.feature.callback({**self.owner, "payload": first})
+        self.assertNotIn("operation", stale)
+        self.assertEqual(len(self.engine.queries), 1)
+        await self.feature.message({**self.owner, 'text': '1'})
+        await operation['task']
         self.assertEqual(operation['state'], 'completed')
         self.assertEqual(operation['result']['processed_count'], 2)
         self.assertEqual([q.video_path for q in self.engine.queries], ['/Movies/Test Work 2020.mkv', '/Movies/Second.mkv'])
-        self.assertEqual(sum(c[1] == 'confirm_metadata' for c in self.host.calls), 1)
+        self.assertEqual(sum(c[1] == 'confirm_metadata' for c in self.host.calls), 2)
+        self.assertEqual(sum(c[1] == 'resolve_metadata' for c in self.host.calls), 2)
         self.assertNotIn('inventory', self.feature.store.get(operation['operation_id']))
 
     async def test_scan_confirms_one_work_across_pages_then_checks_24_episodes(self):
@@ -814,6 +1210,33 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.engine.queries)
         self.assertFalse(self.host.chunks)
 
+    async def test_incomplete_last_page_leaves_no_partial_inventory(self):
+        self.host.pages = [
+            dict(snapshot_complete=True, total=3, media=[{"path": "/Movies/A.mkv"}], next_cursor="p2"),
+            dict(snapshot_complete=True, total=3, media=[{"path": "/Movies/B.mkv"}]),
+        ]
+        op = await self.run_command(["scan", "/Movies"])
+        self.assertEqual(op["details"]["reason"], "inventory_incomplete")
+        self.assertFalse(self.feature.store.page(op["operation_id"][:12], (10, 1), 1, kind="inventory"))
+        self.assertFalse(self.engine.queries or self.host.chunks)
+
+    async def test_inventory_commit_size_is_independent_of_transport_pages(self):
+        from unittest.mock import patch
+        rows = [dict(path=f"/Movies/{i}.mkv", file_id=str(i)) for i in range(2051)]
+        self.host.pages = [dict(snapshot_complete=True, total=len(rows), media=rows[i:i+100],
+                                next_cursor=str(i+100) if i+100 < len(rows) else "")
+                           for i in range(0, len(rows), 100)]
+        store = self.feature.store
+        with patch.object(store, "save_rows", wraps=store.save_rows) as save:
+            op = await self.run_command(["scan", "/Movies"])
+        self.assertEqual(op["stage"], "inventory_confirmation")
+        self.assertEqual([(c.args[2], len(c.args[3])) for c in save.call_args_list if c.args[1] == "inventory"],
+                         [(0, 1000), (1000, 1000), (2000, 51)])
+        token = op["operation_id"][:12]
+        self.assertEqual(store.page(token, (10, 1), 1, limit=len(rows), kind="inventory"), rows)
+        self.assertIsNone(store.resume(token, (10, 1)))
+        self.assertFalse(self.engine.queries or self.host.chunks)
+
     async def test_scan_whitespace_shortcut_keeps_directory_semantics(self):
         operation = await self.run_command('scan\t/Movies')
         self.assertEqual(operation['stage'], 'inventory_confirmation')
@@ -847,9 +1270,34 @@ def test_late_failure_is_paged_durably_for_owner(tmp_path):
           "cancel_event":asyncio.Event()}
     asyncio.run(feature._finish(op, feature._batch_result(rows)))
     assert "target_conflict" in op["status_text"]
+    assert op["result"]["results"] == [rows[-1], *rows[:49]]
+    assert op["result"]["results_truncated"]
     assert feature.store.page("abcdef012345", (1,2), 1)[0]["video_path"] == "/Movies/1001.mkv"
     assert len(feature.store.page("abcdef012345", (1,2), 101)) == 1
     assert feature.store.page("abcdef012345", (1,3), 1) == []
+
+
+def test_batch_summary_keeps_status_priority_and_first_five_unique_sources():
+    failures = [
+        {"status": "unavailable", "search": {"reason": "timeout"}},
+        {"status": "metadata_required"},
+        {"status": "failed", "placements": [{"status": "failed", "reason": "target_conflict", "provider": "error"}]},
+    ]
+    assert CaptionFeature._batch_result(failures[:1])["status"] == "unavailable"
+    assert CaptionFeature._batch_result(failures[:2])["status"] == "metadata_required"
+    assert CaptionFeature._batch_result(failures)["status"] == "failed"
+    assert [row["reason"] for row in failures] == ["timeout", "metadata_required", "target_conflict"]
+    ok = [{"status": "completed", "placements": [
+        {"status": "placed", "provider": name, "source_page": str(i)},
+        {"status": "exists", "provider": name, "source_page": "duplicate"},
+    ]} for i, name in enumerate(("one", "two", "assrt", "four", "five", "six"))]
+    result = CaptionFeature._batch_result(ok + failures)
+    assert (result["status"], result["processed_count"], result["unmatched_count"]) == ("partial", 9, 3)
+    assert (result["added_count"], result["existing_count"]) == (6, 6)
+    assert [r["source_page"] for r in result["attribution"]] == ["0", "1", "2", "3", "4"]
+    assert result["attribution"][2]["text"] == "字幕服务由 assrt.net 提供"
+    assert CaptionFeature._batch_result(ok, incomplete=True)["status"] == "partial"
+    assert CaptionFeature._batch_result([])["status"] == "no_match"
 
 def test_fast_101_file_batch_merges_progress_but_reports_failure(tmp_path):
     from unittest.mock import AsyncMock

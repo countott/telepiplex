@@ -17,6 +17,12 @@ def _is_extra(item: dict) -> bool:
     return video_role(item.get("relative_path") or item.get("path") or item.get("name") or "") != "main"
 
 
+def original_language(context):
+    """An unknown or mixed language cannot select a subtitle policy."""
+    value = str((context or {}).get("original_language") or "").strip()
+    return "" if value.casefold() in {"und", "unknown", "mul", "zxx"} else value
+
+
 def same_work(left: dict, right: dict) -> bool:
     a, b = left.get("identity") or {}, right.get("identity") or {}
     refs_a, refs_b = a.get("provider_refs") or {}, b.get("provider_refs") or {}
@@ -78,7 +84,7 @@ def make_query(metadata: dict, context: dict | None = None, item: dict | None = 
         imdb_id=str(context.get("imdb_id") or ""),
         season=season,
         episode=episode,
-        original_language=str(context.get("original_language") or ""),
+        original_language=original_language(context),
         video_path=path,
         release_name=name,
         duration_seconds=_duration(item.get("duration_seconds")),

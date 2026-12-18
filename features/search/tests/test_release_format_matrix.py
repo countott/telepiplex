@@ -52,7 +52,7 @@ def release_title(tokens, separator, casing="original"):
 
 @pytest.mark.parametrize(
     "resolution,video,audio,separator,casing",
-    product(RESOLUTIONS, VIDEO_CODECS, AUDIO_TRACKS, SEPARATORS, CASINGS),
+    tuple(product(RESOLUTIONS, VIDEO_CODECS, AUDIO_TRACKS, SEPARATORS, CASINGS)),
 )
 def test_report_covers_resolution_video_audio_separator_and_case_product(
     resolution, video, audio, separator, casing,

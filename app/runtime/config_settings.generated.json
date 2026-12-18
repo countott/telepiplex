@@ -771,7 +771,7 @@
       }
     },
     "rename": {
-      "version": "2.11.0",
+      "version": "2.12.0",
       "config_schema_version": 2,
       "defaults": {
         "category_folder": [
@@ -1131,7 +1131,7 @@
       }
     },
     "caption": {
-      "version": "1.11.0",
+      "version": "1.12.0",
       "config_schema_version": 1,
       "defaults": {
         "enabled": true,

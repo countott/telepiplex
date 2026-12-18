@@ -2247,6 +2247,50 @@ class FakeRuntime:
 
 
 class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
+    async def test_inventory_can_cancel_during_grouping_without_closing_a_new_session(self):
+        import threading
+        from unittest.mock import AsyncMock
+
+        host, runtime = FakeHost(), FakeRuntime()
+        feature = RenameFeature(config={"unorganized_path": "/TV"}, host=host)
+        feature.bind_runtime(runtime)
+        feature._storage_value = AsyncMock(return_value={"file_id": "root"})
+        feature._inventory_file_tree = AsyncMock(return_value=[
+            {"file_id": "1", "path": "/TV/Movie.2020.mkv", "relative_path": "Movie.2020.mkv"}
+        ])
+        owner = {"chat_id": 10, "user_id": 123}
+        command = {**owner, "command": "rename", "args": []}
+        old = (await feature.command(command))["operation"]["operation_id"]
+        loop = asyncio.get_running_loop()
+        entered = asyncio.Event()
+        release = threading.Event()
+        finished = asyncio.Event()
+
+        def source_path(root, _nodes):
+            loop.call_soon_threadsafe(entered.set)
+            try:
+                if not release.wait(3):
+                    raise TimeoutError("inventory planning blocked cancellation")
+                return root
+            finally:
+                loop.call_soon_threadsafe(finished.set)
+
+        with patch.object(RenameFeature, "_inventory_group_source_path", staticmethod(source_path)):
+            try:
+                await feature.callback({**owner, "payload": "inventory:root:0"})
+                await asyncio.wait_for(entered.wait(), 2)
+                self.assertFalse(finished.is_set())
+                await feature.callback({**owner, "payload": "inventory:cancel"})
+                new = (await feature.command(command))["operation"]["operation_id"]
+                await asyncio.wait_for(runtime.wait(), 2)
+            finally:
+                release.set()
+                await asyncio.wait_for(finished.wait(), 2)
+        self.assertNotEqual(new, old)
+        self.assertEqual(feature.inventory_sessions[(10, 123)]["operation_id"], new)
+        self.assertEqual(feature.operations[old]["state"], "cancelled")
+        self.assertFalse(any(r["stage"] == "inventory_confirmation" for r in host.reports))
+
     async def test_inventory_confirm_routes_unorganized_movie_and_completes_batch(self):
         from telepiplex_rename.jobs import RenameJobStore
 
@@ -5879,9 +5923,9 @@ class FeatureSourceContractTest(unittest.TestCase):
         )
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
-        self.assertEqual(manifest["version"], "2.11.0")
+        self.assertEqual(manifest["version"], "2.12.0")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
-        self.assertIn('version = "2.11.0"', project)
+        self.assertIn('version = "2.12.0"', project)
         self.assertIn('telepiplex-plugin-sdk==2.7.0', project)
 
     def test_inventory_command_is_visible_and_config_command_is_hidden(self):
@@ -5897,8 +5941,8 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/rename-2.11.0.tpx", source)
-        self.assertNotIn("dist/rename-2.11.0.tpx", source)
+        self.assertIn("/tmp/rename-2.12.0.tpx", source)
+        self.assertNotIn("dist/rename-2.12.0.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

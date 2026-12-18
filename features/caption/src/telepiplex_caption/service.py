@@ -3,9 +3,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
-from collections import Counter
+from collections import Counter, deque
 from copy import deepcopy
 import hashlib
+from itertools import islice
 import json
 import logging
 from pathlib import Path, PurePosixPath
@@ -21,13 +22,30 @@ from telepiplex_plugin_sdk.operation_cache import OperationCache
 
 from .bundled import CHUNK_BYTES, existing_subtitle, inspect_bundled
 from .engine import CaptionEngine
-from .interaction import metadata_choice_view
-from .metadata import make_query, metadata_query, same_work, scan_groups, scan_probe, video_items
+from .interaction import metadata_choice_view, result_label, result_page_view
+from .metadata import make_query, metadata_query, original_language, same_work, scan_groups, scan_probe, video_items
 from .store import CaptionStore
 
 logger = logging.getLogger("telepiplex.caption")
 TERMINAL = frozenset({"completed", "cancelled", "failed", "interrupted"})
 SESSION_TTL = 1800
+_INVENTORY_WRITE_BATCH = 1000
+_MAX_SAVED_CHOICES = 128
+_RETRY_DELAY = 2
+_TRANSIENT_SOURCE_ERRORS = {"unavailable", "timeout", "download_timeout"}
+_TASK_CODE = r"(?:[0-9a-f]{12}|[0-9a-f]{16})"
+
+
+async def _wait_for_retry():
+    await asyncio.sleep(_RETRY_DELAY)
+
+
+def _choice_kind(resolved):
+    if resolved.get("status") == "confirmation_required" and resolved.get("candidates"):
+        return "metadata"
+    if resolved.get("status") == "resolved" and not original_language(resolved.get("subtitle_context")):
+        return "language"
+    return ""
 
 
 def _owner(request):
@@ -39,8 +57,8 @@ def _args(request):
     return " ".join(str(item) for item in value) if isinstance(value, list) else str(value).strip()
 
 
-def _response(text, *, keyboard=None, session=None):
-    action = {"kind": "send_message", "text": text}
+def _response(text, *, keyboard=None, session=None, edit=False):
+    action = {"kind": "edit_message" if edit else "send_message", "text": text}
     if keyboard:
         action["data"] = {"keyboard": keyboard}
     result = {"actions": [action]}
@@ -153,7 +171,7 @@ class CaptionFeature:
             return self._batch_result(results)
         unsettled = set()
         context = payload.get("subtitle_context") or (payload.get("metadata") or {}).get("subtitle_context") or {}
-        if not context.get("original_language"):
+        if not original_language(context):
             # Reuse only successful, identity-checked lookups within the same
             # download. Never transfer this evidence to a separate manual scan.
             key = (payload.get("job_id"), metadata["metadata_id"])
@@ -166,11 +184,15 @@ class CaptionFeature:
                     resolved = await asyncio.wait_for(self._resolve(metadata_query(metadata)), min(60, total_budget * 0.25, max(0, stop_at - time.monotonic())))
                     if resolved.get("status") == "resolved" and same_work(metadata, resolved.get("media_metadata") or {}):
                         extra = resolved.get("subtitle_context") or {}
-                        if key[0] and extra.get("original_language"):
+                        if key[0] and original_language(extra):
                             self._last_enrichment = (key, stop_at, extra)
                 except (FeatureError, TimeoutError):
                     pass
-            context = {**extra, **{k: v for k, v in context.items() if v}}
+            context = {**extra, **{k: v for k, v in context.items() if v and k != "original_language"}}
+            if not original_language(context):
+                results.extend({"status": "metadata_required", "reason": "original_language_unknown",
+                                "video_path": item["path"], "placements": []} for item in items)
+                return self._batch_result(results)
         try:
             async with asyncio.timeout(max(0, stop_at - time.monotonic())):
                 for item in items:
@@ -213,32 +235,12 @@ class CaptionFeature:
             except FeatureError:
                 return _response("未能确认清理结果，请重新扫描。")
             return _response("已移除确认的双语字幕。" if receipt.get("value") is True else "文件核验失败，未移除。")
-        if re.fullmatch(r"resume (?:[0-9a-f]{12}|[0-9a-f]{16})", args):
-            return self._start(request, "scan", args)
-        if match := re.fullmatch(r"results ([0-9a-f]{12}|[0-9a-f]{16})(?: ([1-9]\d{0,4}))?", args):
-            token, number = match.groups()
-            page = int(number or 1)
-            if len(token) == 16:
-                chat_id, user_id = _owner(request)
-                try:
-                    response = await self.host.call_capability("media.rename", "caption_results",
-                        {"token": token, "page": page, "chat_id": chat_id, "user_id": user_id}, deadline=10)
-                except FeatureError:
-                    return _response("暂时无法读取整理任务的字幕明细，请确认 Rename 已更新并启用。")
-                rows = response.get("rows", [])
-                has_more = response.get("has_more") is True
-            else:
-                rows = self.store.page(token, _owner(request), page, lookahead=True)
-                has_more = len(rows) > 10
-                rows = rows[:10]
-            if not rows:
-                return _response("本页没有可查看的字幕记录。")
-            lines = [f"字幕结果 · 第 {page} 页（异常优先）"]
-            for row in rows:
-                lines.append(f"{str(row.get('video_path') or '')[-220:]}　{str(row.get('reason') or row['status'])[:80]}")
-            if has_more:
-                lines.append(f"下一页 /caption results {token} {page+1}")
-            return _response("\n".join(lines))
+        if match := re.fullmatch(rf"resume\s+({_TASK_CODE})", args):
+            return self._start(request, "scan", f"resume {match[1]}")
+        if match := re.fullmatch(rf"results\s+({_TASK_CODE})(?:\s+([1-9][0-9]{{0,4}}))?", args):
+            return await self._results(request, match[1], int(match[2] or 1))
+        if re.match(r"(?:results|resume)(?:\s|$)", args):
+            return _response("请使用原会话里的 12 位或 16 位任务码。\n/caption results <任务码> [页码]\n/caption resume <任务码>")
         if not args or args == "scan":
             return self._start(request, "menu", "")
         if args.startswith("scan") and args[4:5].isspace():
@@ -252,6 +254,21 @@ class CaptionFeature:
         except ValueError as exc:
             return _response(str(exc))
         return self._start(request, "query", query, source_url=source_url)
+
+    async def _results(self, request, token, page, *, edit=False):
+        chat_id, user_id = _owner(request)
+        if len(token) == 16:
+            try:
+                result = await self.host.call_capability("media.rename", "caption_results",
+                    {"token": token, "page": page, "chat_id": chat_id, "user_id": user_id}, deadline=10)
+            except FeatureError:
+                return _response("暂时无法读取整理任务的字幕明细，请确认 Rename 已更新并启用。")
+        else:
+            result = await asyncio.to_thread(self.store.result_page, token, (chat_id, user_id), page)
+        if not result.get("rows"):
+            return _response("本页没有可查看的字幕记录，请核对原会话、任务码和页码。")
+        text, keyboard = result_page_view(token, page, result)
+        return _response(text, keyboard=keyboard, edit=edit)
 
     def _query_input(self, value):
         value = str(value).strip()
@@ -287,6 +304,8 @@ class CaptionFeature:
             return self._operation_response(active)
         chat_id, user_id = _owner(request)
         text = {"menu": "正在读取媒体目录。", "scan": "正在扫描媒体文件。", "query": "正在确认作品。"}[kind]
+        if kind == "scan" and value.startswith("resume "):
+            text = "正在核对原任务的视频和字幕。"
         operation = {"operation_id": uuid.uuid4().hex, "chat_id": chat_id, "user_id": user_id,
                      "state": "running", "stage": "metadata" if kind == "query" else "inventory",
                      "status_text": text, "control": "cancel", "revision": 1, "details": {}, "kind": kind,
@@ -371,51 +390,66 @@ class CaptionFeature:
             await self._cancelled(operation)
         except Exception as exc:
             logger.warning("字幕任务失败 (%s)", type(exc).__name__)
-            text = "字幕任务未完成，已写入的文件保留。" + self._save_unfinished(operation)
+            reason = str(getattr(exc, "code", type(exc).__name__))
+            text = "字幕任务未完成，已写入的文件保留。"
+            if kind == "scan" and value.startswith("resume ") and not operation.get("scan_confirmed"):
+                text = {
+                    "invalid_cursor": "找不到可续处理的任务，请在原会话核对任务码。记录已过期时请重新扫描。",
+                    "media_changed": "整理后的视频已变化或缺失，本次未写入字幕。请核对文件并重新扫描。",
+                    "media_not_found": "找不到整理后的目录，请核对目录并重新扫描。",
+                }.get(reason, "未能完整核对原任务，本次未写入字幕。请稍后用原任务码重试。")
+            text += self._save_unfinished(operation)
             await self._report(operation, state="failed", stage="failed", control="", status_text=text,
-                               details={"reason": str(getattr(exc, "code", type(exc).__name__))})
+                               details={"reason": reason})
 
-    async def _await_resolution(self, operation, resolved, *, item=None):
+    async def _await_resolution(self, operation, resolved, *, members=None):
         self._check_cancel(operation)
-        video_path = str((item or {}).get("path") or "")
-        if resolved.get("status") == "confirmation_required" and resolved.get("candidates"):
+        video_path = str(members[0].get("path") or "") if members else ""
+        kind = _choice_kind(resolved)
+        if kind == "metadata":
             candidates = list(resolved["candidates"])[:5]
             operation["session"] = {"kind": "metadata", "resolved": resolved, "candidates": candidates,
                                     "expires": time.time() + SESSION_TTL}
             text, details = metadata_choice_view(candidates, operation["operation_id"], video_path=video_path)
-            await self._report(operation, state="awaiting_input", stage="metadata_choice", control="exit",
-                               status_text=text, details=details)
-            return True
-        if resolved.get("status") == "resolved" and not (resolved.get("subtitle_context") or {}).get("original_language"):
+            stage = "metadata_choice"
+        elif kind == "language":
             operation["session"] = {"kind": "language", "resolved": resolved, "expires": time.time() + SESSION_TTL}
-            text = "元数据没有原始语言。请选择原始语言，以应用正确的字幕优先级。"
+            text = "请选择作品的原始语言，以便按对应的优先级查找字幕。"
             if video_path:
                 text += "\n当前文件：" + video_path[:240]
-            await self._report(operation, state="awaiting_input", stage="original_language", control="exit",
-                status_text=text, details={"keyboard": [[{
-                    "text": label, "callback_data": f"caption:language:{operation['operation_id'][:12]}:{code}"
-                }] for label, code in (("英语", "en"), ("中文／粤语", "zh"), ("其他语言", "und-other"))]})
-            return True
-        operation["session"] = {}
-        return False
+            stage = "original_language"
+            details = {"keyboard": [[{
+                "text": label, "callback_data": f"caption:language:{operation['operation_id'][:12]}:{code}"
+            }] for label, code in (("英语", "en"), ("中文／粤语", "zh"), ("其他语言", "und-other"))]}
+        else:
+            operation["session"] = {}
+            return False
+        if members:
+            inventory = operation["inventory"]
+            count = len(members)
+            revision = operation["revision"] + 1
+            if len(inventory["groups"]) > 1 or resolved.get("refreshed_choice"):
+                operation["session"]["choice_revision"] = str(revision)
+                for row in details["keyboard"]:
+                    for button in row:
+                        button["callback_data"] += f":{revision}"
+            if resolved.get("refreshed_choice"):
+                text += "\n上次的候选已过期，请按更新后的列表重新选择。"
+            text += (f"\n集中确认 · 还剩 {len(inventory['deferred'])} 部（含本部）"
+                     f" · 已处理 {inventory['index']}/{inventory['total']} 个视频")
+            text += f"\n本次选择适用于本部的 {count} 个视频。跳过后可在结果中续处理。"
+            details["keyboard"].append([{
+                "text": f"跳过本部（{count} 个视频）",
+                "callback_data": f"caption:skip:{operation['operation_id'][:12]}:{revision}",
+            }])
+        await self._report(operation, state="awaiting_input", stage=stage, control="exit",
+                           status_text=text, details=details)
+        return True
 
-    async def _scan(self, operation, root):
-        operation.pop("scan_confirmed", None)
-        cursor, items, seen_cursors = "", [], set()
-        total = None
-        scan_id = ""
-        resume = root[7:] if root.startswith("resume ") else ""
-        skipped = 0
-        if len(resume) == 12:
-            from .recovery import reconcile
-            saved = await asyncio.to_thread(self.store.resume, resume, _owner(operation))
-            if not saved:
-                raise FeatureError("invalid_cursor", "未找到本人已确认的字幕扫描清单。")
-            items, skipped = await reconcile(self, operation, saved)
-            total = len(items)
-            for pos in range(0, total, 100):
-                await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "inventory", pos, items[pos:pos+100])
-        while len(resume) != 12:
+    async def _read_library(self, operation, root, resume):
+        cursor, scan_id, total = "", "", None
+        items, changed, seen_cursors = [], [], set()
+        while True:
             self._check_cancel(operation)
             request = {"root_path": root, "cursor": cursor, "limit": 100,
                        "background": True, "scan_id": scan_id}
@@ -446,10 +480,10 @@ class CaptionFeature:
                 total = inventory.get("total")
             if inventory.get("total", total) != total:
                 raise FeatureError("inventory_incomplete", "inventory changed during pagination")
-            page = inventory.get("media") or []
-            await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "inventory", len(items), page)
-            items.extend(page)
-            if len(items) > 50000:
+            items.extend(inventory.get("media") or [])
+            if resume:
+                changed.extend(inventory.get("changed") or [])
+            if len(items) + len(changed) > 50000:
                 raise FeatureError("inventory_too_large", "library inventory exceeds 50000 media files")
             cursor = str(inventory.get("next_cursor") or "")
             if not cursor:
@@ -459,56 +493,133 @@ class CaptionFeature:
             seen_cursors.add(cursor)
         # Read all pages before asking for confirmation; no subtitle retrieval or
         # storage writes occur until the user starts this fixed batch.
-        if total is not None and total != len(items):
+        count = len(items) + len(changed)
+        if total is not None and total != count:
             raise FeatureError("inventory_incomplete", "inventory count did not match the scanned pages")
-        operation["scan_count"] = len(items)
-        operation["inventory"] = {"groups": scan_groups(items), "total": len(items), "group": 0,
-                                  "results": [], "index": 0, "confirmed": False}
-        operation["session"] = {"kind": "scan_confirmation", "expires": time.time() + SESSION_TTL}
-        token = operation["operation_id"][:12]
-        keyboard = []
-        if items:
-            keyboard.append([{"text": f"开始补字幕（{len(items)}）", "callback_data": f"caption:menu:{token}:confirm"}])
-        keyboard.append([{"text": "返回目录", "callback_data": f"caption:menu:{token}:back"}])
-        text = (f"续处理扫描完成，待核对 {len(items)} 个视频文件。" if resume else
+        if resume and (total is None or len({row["path"] for row in items}.union(changed)) != count):
+            raise FeatureError("inventory_incomplete", "ambiguous resume inventory")
+        return items, changed
+
+    async def _scan(self, operation, root):
+        operation.pop("scan_confirmed", None)
+        resume = root[7:] if root.startswith("resume ") else ""
+        skipped, changed = 0, []
+        if len(resume) == 12:
+            from .recovery import reconcile
+            saved = await asyncio.to_thread(self.store.resume, resume, _owner(operation))
+            if not saved:
+                raise FeatureError("invalid_cursor", "未找到本人已确认的字幕扫描清单。")
+            items, skipped, changed = await reconcile(self, operation, saved)
+        else:
+            items, changed = await self._read_library(operation, root, resume)
+        # Persist the validated inventory before confirmation. Keep transactions
+        # bounded independently of the page size used for transport.
+        for pos in range(0, len(items), _INVENTORY_WRITE_BATCH):
+            self._check_cancel(operation)
+            await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "inventory", pos,
+                                    items[pos:pos + _INVENTORY_WRITE_BATCH])
+        self._check_cancel(operation)
+        remaining = len(items)
+        excluded = [{"video_path": path, "status": "failed", "reason": "media_changed"} for path in changed]
+        text = (f"续处理核对完成，待处理 {remaining} 个视频文件。" if resume else
                 f"扫描完成：{root[:240]}\n发现 {len(items)} 个视频文件。")
         if skipped:
             text += f" 已核实并跳过 {skipped} 个已完成视频。"
-        text += "\n确认后按作品识别，逐个检查已有字幕，仅在视频旁补齐缺失或不合格的字幕。" if items else "\n没有可补字幕的视频文件。"
+        if changed:
+            text += f"\n{len(changed)} 个文件已变化或缺失，已跳过，请核对后重新扫描。"
+        if resume and not remaining:
+            if changed:
+                await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "result", 0, excluded)
+                text += f"\n查看逐项结果 /caption results {operation['operation_id'][:12]}"
+            else:
+                text += "\n无需再补字幕。"
+            await self._report(operation, state="failed" if changed else "completed",
+                               stage="media_changed" if changed else "completed", control="",
+                               status_text=text, details={"skipped": skipped, "changed": len(changed)})
+            return
+        operation["scan_count"] = len(items)
+        operation["inventory"] = {"groups": scan_groups(items), "total": len(items), "group": 0,
+                                  "results": excluded, "index": 0, "confirmed": False}
+        operation["session"] = {"kind": "scan_confirmation", "expires": time.time() + SESSION_TTL}
+        token = operation["operation_id"][:12]
+        keyboard = []
+        if remaining:
+            keyboard.append([{"text": f"开始补字幕（{remaining}）", "callback_data": f"caption:menu:{token}:confirm"}])
+        keyboard.append([{"text": "返回目录", "callback_data": f"caption:menu:{token}:back"}])
+        text += "\n确认后先处理能识别的作品，只补缺失或不合格的字幕。需要选片或确认语言的作品留到最后逐部确认。" if items else "\n没有可补字幕的视频文件。"
         await self._report(operation, state="awaiting_input", stage="inventory_confirmation", control="exit",
-                           status_text=text, details={"total": len(items), "keyboard": keyboard})
+                           status_text=text, details={"total": remaining, "changed": len(changed), "keyboard": keyboard})
+
+    async def _save_progress(self, operation, inventory):
+        rows = inventory["results"]
+        start = inventory.get("saved", 0)
+        await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "result", start, rows[start:])
+        inventory["saved"] = len(rows)
 
     async def _run_scan_batch(self, operation, *, resolved=None):
         inventory = operation["inventory"]
         groups, results = inventory["groups"], inventory["results"]
+        deferred = inventory.setdefault("deferred", deque())
         next_update = 0.0
-        while inventory["group"] < len(groups):
+        while inventory["group"] < len(groups) or deferred:
             self._check_cancel(operation)
-            members = groups[inventory["group"]]
+            reviewing = inventory["group"] == len(groups)
+            if reviewing:
+                members, saved = deferred[0]
+                if resolved is None:
+                    resolved = saved
+            else:
+                members = groups[inventory["group"]]
+            if inventory.pop("skip_current", False):
+                results.extend({"status": "skipped", "reason": "user_skipped", "video_path": item["path"],
+                                "video_file_id": item.get("file_id"), "placements": []} for item in members)
+                inventory["index"] += len(members)
+                deferred.popleft()
+                resolved = None
+                await self._save_progress(operation, inventory)
+                continue
             first = members[0]
             error = first.get("recognition_error")
             status = "metadata_required"
             matched = None
-            try:
-                if not error:
-                    if resolved is None:
-                        query = first.get("identity_query") or self._query_for_file(first)
-                        resolved = await self._resolve(query, probe=scan_probe(members))
-                    if await self._await_resolution(operation, resolved, item=first):
-                        return
-                    if resolved.get("status") != "resolved":
-                        error = resolved.get("reason_code") or "ambiguous_metadata"
-                    elif first.get("identity_query"):
-                        metadata = validate_media_metadata_v2(resolved.get("media_metadata"))
-                        expected = "series" if first.get("season") is not None else "movie"
-                        if not metadata or metadata["identity"]["media_type"] != expected:
-                            error = "media_type_mismatch"
-                        elif expected == "series":
-                            matched = {tuple(pair) for pair in resolved.get("matched_episodes", [])}
-                            if not matched:
-                                error = "inventory_match_unavailable"
-            except FeatureError as exc:
-                status, error = "failed", exc.code
+            expired = reviewing and (resolved or {}).get("reason_code") in {"resolution_expired", "resolution_not_found"}
+            if not error and (resolved is None or expired):
+                query = first.get("identity_query") or self._query_for_file(first)
+                try:
+                    fresh = await self._resolve(query, probe=scan_probe(members))
+                    if not expired:
+                        resolved = fresh
+                    elif _choice_kind(fresh) == "metadata":
+                        # Never transfer a selection to a different list of candidates.
+                        resolved = dict(fresh, refreshed_choice=True)
+                except FeatureError as exc:
+                    status, error = "failed", exc.code
+            if not error and not reviewing and _choice_kind(resolved):
+                # Bound retained Search responses. Re-resolve overflow groups when they reach the front.
+                deferred.append((members, resolved if len(deferred) < _MAX_SAVED_CHOICES else None))
+                inventory["group"] += 1
+                resolved = None
+                if time.monotonic() >= next_update:
+                    await self._report(operation, state="running", stage="caption", control="cancel",
+                        status_text=(f"已检查 {inventory['group']}/{len(groups)} 部作品，"
+                                     f"{len(deferred)} 部留到最后确认。"),
+                        details={"processed": inventory["index"], "total": inventory["total"]})
+                    next_update = time.monotonic() + 2
+                continue
+            if not error:
+                if reviewing and await self._await_resolution(operation, resolved, members=members):
+                    return
+                if resolved.get("status") != "resolved":
+                    error = resolved.get("reason_code") or "ambiguous_metadata"
+                elif first.get("identity_query"):
+                    metadata = validate_media_metadata_v2(resolved.get("media_metadata"))
+                    expected = "series" if first.get("season") is not None else "movie"
+                    if not metadata or metadata["identity"]["media_type"] != expected:
+                        error = "media_type_mismatch"
+                    elif expected == "series":
+                        matched = {tuple(pair) for pair in resolved.get("matched_episodes", [])}
+                        if not matched:
+                            error = "inventory_match_unavailable"
             for item in members:
                 self._check_cancel(operation)
                 processed, total = inventory["index"], inventory["total"]
@@ -536,20 +647,20 @@ class CaptionFeature:
                 self._set_reason(row)
                 row["video_file_id"] = item.get("file_id")
                 if search := row.get("search"):
-                    row["search"] = {k:search[k] for k in ("reason", "warnings", "source_profile", "candidate_limit_reached") if k in search}
+                    row["search"] = {k:search[k] for k in ("reason", "warnings", "source_profile", "candidate_limit_reached", "retried_sources") if k in search}
                     row["search"]["providers"] = [{k:x[k] for k in ("provider", "status") if k in x}
                                                    for x in search.get("providers") or []]
-                # Write successes before advancing. Non-writing failures can be batched.
-                if row.get("placements"):
-                    await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "result", processed, [row])
+                # Include any unsaved failures in the next receipt transaction.
+                if row.get("placements") or len(results) - inventory.get("saved", 0) >= 50:
+                    await self._save_progress(operation, inventory)
                 if results[-1].get("status") == "failed":
                     await self._report(operation, state="running", stage="caption", control="cancel",
                         status_text=f"字幕处理失败：{processed + 1}/{total}\n{item['path'][:240]}",
                         details={"processed": processed + 1, "total": total, "reason": results[-1].get("reason")})
-                if inventory["index"] % 50 == 0:
-                    await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "result",
-                                            inventory["index"] - 50, results[-50:])
-            inventory["group"] += 1
+            if reviewing:
+                deferred.popleft()
+            else:
+                inventory["group"] += 1
             resolved = None
         await self._finish(operation, self._batch_result(results))
 
@@ -566,6 +677,50 @@ class CaptionFeature:
             return f"{parent.name} {stem}"
         return stem.replace(".", " ").replace("_", " ")
 
+    async def _retrieve(self, query, operation, timeout_seconds):
+        """Retry only failed sources, before any placement and within the original budget."""
+        budget = float(timeout_seconds if timeout_seconds is not None else self.config.get("retrieval_timeout_seconds", 180))
+        deadline = time.monotonic() + budget
+        source_url = (operation or {}).get("source_url", "")
+        options = {"source_url": source_url} if source_url else {}
+        if timeout_seconds is not None:
+            options["timeout_seconds"] = budget
+        selections, report = await self.engine.retrieve(query, **options)
+        if selections or report.get("status") not in {"unavailable", "no_match"}:
+            return selections, report
+        sources = {r["provider"] for r in report.get("providers", []) if r.get("provider")
+                   and r.get("status") in _TRANSIENT_SOURCE_ERRORS
+                   and all(s in _TRANSIENT_SOURCE_ERRORS for s in r.get("download_failures", ()))}
+        examined = report.get("examined_candidates", 0)
+        limit = getattr(self.engine, "limit", 30) - examined
+        if not sources or limit <= 0 or deadline - time.monotonic() <= _RETRY_DELAY:
+            return selections, report
+        self._check_cancel(operation)
+        if operation:
+            await self._report(operation, state="running", stage="caption", control="cancel",
+                status_text=f"部分字幕来源暂时不可用，{_RETRY_DELAY} 秒后自动重试一次。\n{query.video_path[-240:] or query.title}",
+                details=operation.get("details") or {})
+            if deadline - time.monotonic() <= _RETRY_DELAY:
+                return selections, report
+        await _wait_for_retry()
+        self._check_cancel(operation)
+        remaining = deadline - time.monotonic()
+        if remaining < 0.01:
+            return selections, report
+        selections, retry = await self.engine.retrieve(query, source_url=source_url, timeout_seconds=remaining,
+                                                        only_sources=sources, candidate_limit=limit)
+        updated = {row["provider"]: row for row in retry.get("providers", [])}
+        combined = {**report, **retry, "retried_sources": sorted(sources),
+                    "providers": [updated.get(row.get("provider"), row) for row in report["providers"]],
+                    "examined_candidates": examined + retry.get("examined_candidates", 0),
+                    "searched_sources": report.get("searched_sources", []),
+                    "rejections": (report.get("rejections", []) + retry.get("rejections", []))[:50],
+                    "warnings": list(dict.fromkeys(report.get("warnings", []) + retry.get("warnings", [])))}
+        # A failed retry covers only a subset. Keep the outcome of other sources that responded.
+        if report["status"] == "no_match" and retry["status"] == "unavailable" and not retry.get("retrieval_budget_reached"):
+            combined["status"] = "no_match"
+        return selections, combined
+
     async def _process(self, metadata, context, *, item=None, operation=None, timeout_seconds=None, unsettled=None):
         try:
             query = make_query(metadata, context, item)
@@ -578,13 +733,7 @@ class CaptionFeature:
             self._check_cancel(operation)
             if existing:
                 return {"status": "completed", "video_path": query.video_path, "placements": [existing]}
-        source_url = (operation or {}).get("source_url", "")
-        options = {}
-        if source_url:
-            options["source_url"] = source_url
-        if timeout_seconds is not None:
-            options["timeout_seconds"] = timeout_seconds
-        selections, report = await self.engine.retrieve(query, **options)
+        selections, report = await self._retrieve(query, operation, timeout_seconds)
         if query.media_type == "series" and query.episode is None:
             report.setdefault("warnings", []).append("series_coverage_unverified")
         placements = []
@@ -687,72 +836,94 @@ class CaptionFeature:
 
     @staticmethod
     def _batch_result(results, *, warnings=None, incomplete=False):
-        placements = [p for result in results for p in result.get("placements", [])]
-        successes = sum(p.get("status") in {"placed", "exists"} for p in placements)
-        attribution = []
-        seen_sources = set()
-        for placement in placements:
-            provider = str(placement.get("provider") or "")
-            if not provider or placement.get("status") not in {"placed", "exists"} or provider in seen_sources:
-                continue
-            seen_sources.add(provider)
-            attribution.append({"provider": provider, "source_page": str(placement.get("source_page") or ""),
-                                "text": "字幕服务由 assrt.net 提供" if provider == "assrt" else f"字幕来源：{provider}"})
+        added = existing = failed = retried = 0
+        failures = set()
+        sources = {}
         for row in results:
-            CaptionFeature._set_reason(row)
-        failed = sum(result.get("status") != "completed" for result in results)
-        failures = {r.get("status") for r in results}
-        status = "completed" if results and not failed and not incomplete else "partial" if successes else "no_match"
-        if not successes:
-            if "failed" in failures:
-                status = "failed"
-            elif "metadata_required" in failures:
-                status = "metadata_required"
-            elif "unavailable" in failures:
-                status = "unavailable"
+            if (row.get("search") or {}).get("retried_sources"):
+                retried += 1
+            if row.get("status") != "completed":
+                failed += 1
+                failures.add(row.get("status"))
+                CaptionFeature._set_reason(row)
+            for placement in row.get("placements", ()):
+                kind = placement.get("status")
+                if kind == "placed":
+                    added += 1
+                elif kind == "exists":
+                    existing += 1
+                else:
+                    continue
+                if len(sources) < 5:
+                    provider = str(placement.get("provider") or "")
+                    if provider and provider not in sources:
+                        sources[provider] = {
+                            "provider": provider, "source_page": str(placement.get("source_page") or ""),
+                            "text": "字幕服务由 assrt.net 提供" if provider == "assrt" else f"字幕来源：{provider}",
+                        }
+        if results and not failed and not incomplete:
+            status = "completed"
+        elif added or existing:
+            status = "partial"
+        else:
+            status = next((s for s in ("failed", "metadata_required", "unavailable") if s in failures), "no_match")
         return {"status": status,
-                "added_count": sum(p.get("status") == "placed" for p in placements),
-                "existing_count": sum(p.get("status") == "exists" for p in placements),
+                "added_count": added, "existing_count": existing, "retried_count": retried,
                 "processed_count": len(results), "unmatched_count": failed, "results": results,
                 "results_truncated": False,
-                "attribution": attribution[:5],
+                "attribution": list(sources.values()),
                 "warnings": list(warnings or []), "incomplete": incomplete, "needs_rescan": incomplete}
 
     async def _finish(self, operation, result):
+        rows = result["results"]
         written, existing = result["added_count"], result["existing_count"]
         text = f"外挂字幕处理完成：新增 {written}，已存在 {existing}，未完成 {result['unmatched_count']}。"
-        reasons = {row.get("reason") for row in result["results"]}
+        reasons = {row.get("reason") for row in rows}
         if "inventory_match_unavailable" in reasons:
             text += "\n未取得已核对的季集清单，请确认 Search 已更新至 2.14.0 或更高版本。"
         if reasons & {"method_not_allowed", "upgrade_required", "unverified_video"}:
             text += "\n字幕写入需要文件身份校验，请更新 Rename 和 Download 后重试。"
         if reasons & {"media_changed", "subtitle_read_failed", "unverified_subtitle_snapshot", "subtitle_inspection_failed"}:
             text += "\n部分视频或已有字幕无法核实，已跳过这些文件，请检查后重新扫描。"
-        if not written and not existing:
-            no_sources = result["results"] and all((row.get("search") or {}).get("reason") == "no_eligible_sources" for row in result["results"])
+        if rows and all(row.get("status") == "skipped" for row in rows):
+            text = f"已跳过本批全部 {len(rows)} 个视频，未检索或写入字幕。"
+        elif not written and not existing:
+            no_sources = rows and all((row.get("search") or {}).get("reason") == "no_eligible_sources" for row in rows)
             if no_sources:
                 text += "\n没有适用的已启用字幕来源，请检查来源设置或详情链接来源是否被关闭。"
             else:
                 text += "\n" + {"metadata_required": "部分作品身份、季集或原始语言尚未确认。",
                                   "unavailable": "字幕来源暂时不可用。", "failed": "字幕下载或写入失败。"}.get(result["status"], "未找到通过匹配和内容检查的字幕。")
+                if result["status"] == "no_match" and not operation.get("source_url") and any(
+                        (row.get("search") or {}).get("source_profile") == "balanced" for row in rows):
+                    text += "\n可在 /caption_config 切换到全部来源，或提供字幕详情链接继续查找。"
         provider_issues = {}
-        if not written and not existing and result["status"] == "no_match" and not no_sources and not operation.get("source_url") and any(
-                (row.get("search") or {}).get("source_profile") == "balanced" for row in result["results"]):
-            text += "\n可在 /caption_config 切换到全部来源，或提供字幕详情链接继续查找。"
         issue_labels = {"auth_required": "待补充授权", "user_action_required": "需在来源网站完成操作",
             "unavailable": "暂时不可用", "timeout": "请求超时", "rate_limited": "访问额度受限",
             "access_denied": "来源拒绝访问", "invalid_response": "来源返回格式异常",
             "catalog_incomplete": "目录未完整读取", "unsafe_path": "归档路径无法安全读取",
             "invalid_config": "来源配置需要调整"}
         warnings = set()
-        for row in result["results"]:
-            search = row.get("search") or {}
+        counts, preview = Counter(), []
+        can_resume = False
+        for row in rows:
+            if row.get("status") != "completed":
+                counts[result_label(row)] += 1
+                if len(preview) < 50:
+                    preview.append(row)
+                if row.get("reason") != "media_changed":
+                    can_resume = True
+            search = row.get("search")
+            if not search:
+                continue
             warnings.update(search.get("warnings") or [])
             if search.get("candidate_limit_reached"):
                 warnings.add("candidate_limit_reached")
             for provider in search.get("providers") or []:
                 if provider.get("status") in issue_labels:
                     provider_issues[provider.get("provider", "来源")] = provider
+        if retried := result.get("retried_count"):
+            text += f"\n{retried} 项检索遇到来源临时故障，已自动重试一次。"
         explicit_sources = {p.name for p in self.engine.providers if operation.get("source_url") and
             getattr(p, "supports_detail_url", lambda _: False)(operation["source_url"])}
         visible_issues = sorted(provider_issues.values(), key=lambda p: (
@@ -768,10 +939,11 @@ class CaptionFeature:
             text += "\n已达到本次候选检查上限，结果是已检查候选中的最优项。"
         if "retrieval_budget_reached" in warnings:
             text += "\n已达到本次查找时限，保留已完成内容检查的最优字幕；其余候选未检查完。"
-        paths = [p.get("path") for r in result["results"] for p in r.get("placements", []) if p.get("status") in {"placed", "exists"}]
+        placed_paths = (p["path"] for row in rows for p in row.get("placements", ())
+                        if p.get("path") and p.get("status") in {"placed", "exists"})
+        paths = list(islice(placed_paths, 5)) if written or existing else []
         if paths:
-            text += "\n" + "\n".join(str(path)[-220:] for path in paths[:5])
-        if paths:
+            text += "\n" + "\n".join(str(path)[-220:] for path in paths)
             text += "\n已检查字幕内容与格式；未验证逐句音画同步。"
         for source in result.get("attribution") or []:
             text += "\n" + source["text"][:90]
@@ -783,19 +955,21 @@ class CaptionFeature:
             await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "cleanup", 0, review)
             text += (f"\n有 {len(review)} 份非英语作品双语字幕待确认，尚未删除。"
                      f"\n逐份查看 /caption cleanup {operation['operation_id'][:12]} 1（末位为序号）")
-        rows = result["results"]
         # The journal has every result; keep only a bounded preview in the operation.
-        start = len(rows) // 50 * 50 if operation.get("inventory") else 0
+        start = (operation.get("inventory") or {}).get("saved", 0)
         for pos in range(start, len(rows), 100):
             await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "result", pos, rows[pos:pos+100])
-        failures = [row for row in rows if row.get("status") != "completed"]
-        if failures or operation.get("scan_confirmed") or len(rows) > 1000:
-            counts = Counter(row.get("reason") or row["status"] for row in failures)
+        if counts or operation.get("scan_confirmed") or len(rows) > 1000:
             text += "".join(f"\n{str(reason)[:80]} × {count}" for reason, count in counts.most_common(5))
             text += f"\n查看逐项结果 /caption results {operation['operation_id'][:12]}"
-        if failures and operation.get("scan_confirmed"):
-            text += f"\n继续处理 /caption resume {operation['operation_id'][:12]}"
-        preview = rows if len(rows) <= 50 else (failures[:50] + [r for r in rows[:50] if r["status"] == "completed"])[:50]
+        if operation.get("scan_confirmed"):
+            result["can_resume"] = can_resume
+            if result["can_resume"]:
+                text += f"\n继续处理 /caption resume {operation['operation_id'][:12]}"
+        if len(rows) <= 50:
+            preview = rows
+        elif len(preview) < 50:
+            preview.extend(islice((r for r in rows if r["status"] == "completed"), 50 - len(preview)))
         operation["result"] = dict(result, results=preview, results_truncated=len(preview) < len(rows))
         operation["session"] = {}
         operation.pop("inventory", None)
@@ -805,20 +979,33 @@ class CaptionFeature:
 
     async def callback(self, request):
         payload = str(request.get("payload") or "")
+        if match := re.fullmatch(rf"results:({_TASK_CODE}):([1-9][0-9]{{0,4}})", payload):
+            return await self._results(request, match[1], int(match[2]), edit=True)
+        if match := re.fullmatch(rf"resume:({_TASK_CODE})", payload):
+            return self._start(request, "scan", f"resume {match[1]}")
         if payload.startswith("config:"):
             return _response("旧字幕配置入口已失效，请打开 /config。", session="close")
         if payload.startswith("menu:"):
             return self._menu_callback(request, payload)
         parts = payload.split(":")
-        if len(parts) != 3 or parts[0] not in {"choose", "language"}:
+        if len(parts) not in {3, 4} or parts[0] not in {"choose", "language", "skip"}:
             raise FeatureError("invalid_callback", "unknown caption action")
         operation = next((op for op in self.operations.values() if op["operation_id"][:12] == parts[1] and (op["chat_id"], op["user_id"]) == _owner(request)), None)
         session = (operation or {}).get("session") or {}
         if not operation or operation["state"] != "awaiting_input":
             return _response("此选择已失效，请使用当前字幕面板。")
+        revision = session.get("choice_revision") if parts[0] != "skip" else None
+        if parts[3:] != ([revision] if revision else []):
+            return _response("此选择已失效，请使用当前字幕面板。")
         if session.get("expires", 0) < time.time():
             return self._expired(operation)
-        if parts[0] == "language" and session.get("kind") == "language":
+        if parts[0] == "skip":
+            if (not operation.get("scan_confirmed") or session.get("kind") not in {"metadata", "language"}
+                    or parts[2] != str(operation["revision"])):
+                return _response("此选择已失效，请使用当前字幕面板。")
+            operation["inventory"]["skip_current"] = True
+            resolved = None
+        elif parts[0] == "language" and session.get("kind") == "language":
             if parts[2] not in {"en", "zh", "und-other"}:
                 raise FeatureError("invalid_selection", "invalid original language")
             resolved = deepcopy(session["resolved"])
@@ -839,7 +1026,8 @@ class CaptionFeature:
         else:
             raise FeatureError("invalid_selection", "caption action does not match current step")
         operation["session"] = {}
-        self._change(operation, state="running", stage="caption", control="cancel", status_text="正在查找字幕。", details={})
+        text = "已跳过本部，继续处理。" if parts[0] == "skip" else "正在查找字幕。"
+        self._change(operation, state="running", stage="caption", control="cancel", status_text=text, details={})
         self._spawn(operation, self._run(operation, operation["kind"], operation["input"], resolved=resolved))
         return self._operation_response(operation)
 
@@ -901,10 +1089,10 @@ class CaptionFeature:
 
     def _expired(self, operation):
         operation["cancel_event"].set()
-        operation.pop("inventory", None)
+        resume = self._save_unfinished(operation)
         operation["session"] = {}
         self._change(operation, state="cancelled", stage="expired", control="", details={},
-                     status_text="此选择已过期，请重新发送 /caption；已写入的字幕保留。")
+                     status_text="此选择已过期，已写入的字幕保留。" + (resume or "请重新发送 /caption。"))
         return self._operation_response(operation)
 
     async def _confirm_choice(self, operation, resolution_id, candidate_ref):
@@ -914,7 +1102,9 @@ class CaptionFeature:
         except asyncio.CancelledError:
             await self._cancelled(operation)
         except Exception as exc:
-            await self._report(operation, state="failed", stage="failed", control="", status_text="作品确认失败，请重新发起。", details={"reason": getattr(exc, "code", type(exc).__name__)})
+            text = "作品确认失败。" + (self._save_unfinished(operation) or "请重新发起。")
+            await self._report(operation, state="failed", stage="failed", control="", status_text=text,
+                               details={"reason": getattr(exc, "code", type(exc).__name__)})
 
     async def message(self, request):
         operation = self._active_operation(request)
@@ -927,7 +1117,8 @@ class CaptionFeature:
             value = str(request.get("text") or "").strip()
             kind = session.get("kind")
             if kind == "metadata" and value.isascii() and value.isdigit() and 1 <= int(value) <= len(session["candidates"]):
-                return await self.callback({**request, "payload": f"choose:{operation['operation_id'][:12]}:{int(value) - 1}"})
+                button = operation["details"]["keyboard"][int(value) - 1][0]
+                return await self.callback({**request, "payload": button["callback_data"].removeprefix("caption:")})
             if kind in {"query_input", "path_input"}:
                 try:
                     if kind == "query_input":
@@ -974,13 +1165,15 @@ class CaptionFeature:
         inventory = operation.pop("inventory", None)
         if inventory and inventory.get("confirmed"):
             rows = inventory["results"]
-            processed = len(rows)
-            start = processed // 50 * 50
+            recorded = len(rows)
+            start = inventory.get("saved", 0)
+            # Deferred works may precede finished videos in the original inventory.
+            done = {row["video_path"] for row in rows}
             pending = (item for group in inventory["groups"] for item in group)
             rows.extend({"status": "pending", "video_path": item["path"], "reason": "中断时尚未完成"}
-                        for index, item in enumerate(pending) if index >= processed)
+                        for item in pending if item["path"] not in done)
             self.store.save_rows(operation["operation_id"], "result", start, rows[start:])
-            return (f"\n完成检查 {processed}，尚未完成 {len(rows)-processed}。"
+            return (f"\n已记录 {recorded} 个视频，尚未处理 {len(rows)-recorded} 个。"
                     f"\n查看逐项结果 /caption results {operation['operation_id'][:12]}"
                     f"\n继续处理 /caption resume {operation['operation_id'][:12]}")
         return ""

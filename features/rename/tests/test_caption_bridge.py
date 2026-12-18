@@ -182,6 +182,27 @@ async def test_scanner_paginated_stable_media_only_and_root_bound_cursor():
         await capability(feature,{'method':'scan_library','payload':{'root_path':'/other','cursor':first['next_cursor']}})
 
 
+def test_scan_builds_video_index_only_for_text_subtitles(monkeypatch):
+    from telepiplex_rename import inventory_recognition
+    index = Mock(wraps=inventory_recognition.video_index)
+    monkeypatch.setattr(inventory_recognition, "video_index", index)
+    tree = [_bundled_node("Show.S02E03.mkv", "v"), _bundled_node("Extras/Preview.mkv", "extra"),
+            _bundled_node("Show.S02E03.sup", "image")]
+    row, = caption_inventory(tree, "/tv")
+    assert row["file_id"] == "v" and "sidecars" not in row
+    index.assert_not_called()
+    tree.extend([_bundled_node("Show.S02E03.chi.ass", "1"), _bundled_node("Show.S02E03.cht.srt", "2")])
+    with_subs, = caption_inventory(tree, "/tv")
+    assert [sub["file_id"] for sub in with_subs["sidecars"]] == ["1", "2"]
+    index.assert_called_once()
+
+
+def test_auxiliary_path_cannot_replace_main_video_with_the_same_file_id():
+    tree = [_bundled_node("Movie.2020.mkv", "v"), _bundled_node("Extras/Preview.mkv", "v")]
+    rows = caption_inventory(tree, "/tv")
+    assert rows and all(row["path"] == "/tv/Movie.2020.mkv" for row in rows)
+
+
 def test_read_only_scan_uses_inventory_work_ids_and_unique_sidecars():
     names = [f"测试 (2020) ⋯ Test Work/Test Work Season 01/Test Work S01E{n:02}.mkv" for n in range(1, 25)]
     names += [names[0][:-4] + ".chi.ass", names[0][:-4] + ".variant-02.cht.srt", "Other S01E01.chi.srt",
@@ -674,6 +695,24 @@ def test_canonical_edition_rescan_reuses_identity_and_keeps_distinct_tracks():
     assert all(r["sidecars"][0]["path"] == r["path"][:-4] + ".chi.ass" for r in items)
 
 
+def test_resume_requires_unambiguous_receipts_and_same_file_id_without_a_digest():
+    from telepiplex_rename.caption_bridge import _resume_media
+    pending = [{"file_id": "1", "size": 500}, {"file_id": "2", "size": 500}]
+    media = [{**item, "path": f"/TV/{item['file_id']}.mkv"} for item in pending]
+    receipts = [{"source_id": item["file_id"], "final_path": item["path"]} for item in media]
+    replacement = dict(media[1], file_id="3")
+    assert _resume_media([media[0], replacement], "/TV", pending, receipts) == [
+        media[0], {"changed_path": "/TV/2.mkv"}]
+    for invalid in (receipts[:1], receipts + receipts[:1],
+                    [receipts[0], dict(receipts[1], final_path="/TV/1.mkv")],
+                    [receipts[0], dict(receipts[1], final_path="/TV2/2.mkv")],
+                    [receipts[0], dict(receipts[1], source_id="1")]):
+        with pytest.raises(FeatureError, match="resume destination|organization receipts"):
+            _resume_media(media, "/TV", pending, invalid)
+    with pytest.raises(FeatureError, match="duplicate resume path"):
+        _resume_media(media + media[:1], "/TV", pending, receipts)
+
+
 @async_test
 async def test_same_owner_can_review_and_resume_only_verified_pending_media(tmp_path):
     from telepiplex_rename.jobs import RenameJobStore
@@ -706,12 +745,91 @@ async def test_same_owner_can_review_and_resume_only_verified_pending_media(tmp_
     result = await capability(feature, {"method":"caption_results", "context":{"caller_plugin_id":"caption"},
         "payload":{"token":token, "chat_id":10, "user_id":2, "page":1}})
     assert [r["reason"] for r in result["rows"][:2]] == ["no_match", "尚未处理"]
-    assert result["has_more"] is True
-    assert len(jobs.caption_results(token,10,2,2,lookahead=True)) == 9
-    assert not jobs.caption_results(token, 10, 3, 1)
+    assert result["has_more"] and result["can_resume"]
+    assert len(jobs.caption_results(token, 10, 2, 2)["rows"]) == 9
+    assert jobs.caption_results(token, 10, 3, 1) == {"rows": [], "has_more": False, "can_resume": False}
     tree[42]["sha1"] = "b"*40
-    with pytest.raises(FeatureError, match="changed"):
+    del tree[51]
+    page = await scan(limit=10)
+    rest = await scan(limit=10, cursor=page["next_cursor"])
+    assert len(page["media"] + rest["media"]) == 16
+    assert [r["file_id"] for r in page["media"] + rest["media"]] == [
+        str(i) for i in range(43, 61) if i not in (43, 52)]
+    assert set(page.get("changed", []) + rest.get("changed", [])) == {
+        f"{root}/Test Work S01E43.mkv", f"{root}/Test Work S01E52.mkv"}
+    assert page["total"] == rest["total"] == 18
+    assert not rest["next_cursor"]
+    feature._inventory_file_tree = AsyncMock(return_value=[])
+    missing = await scan()
+    assert missing["media"] == [] and len(missing["changed"]) == 18
+    feature._inventory_file_tree = AsyncMock(side_effect=FeatureError("inventory_tree_incomplete", "incomplete"))
+    with pytest.raises(FeatureError, match="incomplete"):
         await scan()
+
+
+@async_test
+async def test_retry_misses_and_unprocessed_episodes_once_after_organization(tmp_path):
+    from telepiplex_rename.jobs import RenameJobStore
+    from telepiplex_rename.caption_bridge import final_caption_result
+    from telepiplex_rename.service import _caption_completion_note
+
+    tree = [_bundled_node(f"Show.S02E{i:02}.mkv", str(i)) for i in range(1, 5)]
+    # Out-of-order responses. Episode 2 was found, episode 3 never ran.
+    response = {"status": "partial", "processed_count": 3, "incomplete": True, "results": [
+        {"video_file_id": node["file_id"], "video_path": node["path"], "status": status}
+        for node, status in ((tree[3], "unavailable"), (tree[1], "completed"), (tree[0], "no_match"))]}
+    jobs = RenameJobStore(tmp_path / "jobs.db")
+    feature = RenameFeature(config={}, host=SimpleNamespace(call_capability=AsyncMock(return_value=response)), jobs=jobs)
+    event = DownloadCompletedEvent("", "/library", 1, "/tv", "Show", file_tree=tree)
+    payload = {"media_metadata": contract("season")}
+    await feature._prepare_caption(payload, event, "")
+    result = payload["caption_result"]
+    assert [p["file_id"] for p in result["pending"]] == ["3"]
+    root = "/library/中文剧集 (2024) ⋯ English Series"
+    organized = []
+    for node in tree:
+        name = node["name"].replace("Show.", "English Series ")
+        organized.append({**node, "name": name, "relative_path": name, "path": f"{root}/{name}"})
+    files = [{"source_id": item["file_id"], "final_path": item["path"]} for item in organized]
+    assert "resume" not in final_caption_result(result, files[:-1], root)
+    assert "resume" not in final_caption_result(result, files + [files[-1]], root)
+    final = final_caption_result(result, files, root)
+    token = final["resume"]
+    saved = {"chat_id": 10, "user_id": 1, "final_path": root, "caption_result": final,
+             "file_results": {"successful_files": files}}
+    assert jobs.claim("retry")
+    jobs.update("retry", "completed", {"event_payload": saved})
+    note = _caption_completion_note({"event_payload": saved})
+    assert f"/caption resume {token}" in note
+    assert "未补齐 2 个" in note and "尚未处理 1 个" in note
+    rows = jobs.caption_results(token, 10, 1, 1)["rows"]
+    assert [r["status"] for r in rows] == ["unavailable", "no_match", "pending", "completed"]
+    assert len({r["video_path"] for r in rows}) == 4
+    feature._storage_value = AsyncMock(return_value={"file_id": "root", "is_dir": True})
+    feature._inventory_file_tree = AsyncMock(return_value=organized)
+    scan = await capability(feature, {"method": "scan_library", "payload": {
+        "root_path": f"resume {token}", "background": True, "resume": token, "chat_id": 10, "user_id": 1}})
+    assert [r["file_id"] for r in scan["media"]] == ["1", "3", "4"]
+    assert feature._inventory_file_tree.await_count == 1
+
+
+@async_test
+async def test_invalid_batch_does_not_double_count_unacknowledged_rows():
+    tree = [_bundled_node(f"Show.S02E{i:02}.mkv", str(i)) for i in range(1, 3)]
+    row = {"video_path": tree[0]["path"], "video_file_id": "1", "status": "no_match"}
+    host = SimpleNamespace(call_capability=AsyncMock(side_effect=[
+        {"status": "partial", "processed_count": 2, "results": [row, row]},
+        {"value": {"settled": True}},
+    ]))
+    feature = RenameFeature(config={}, host=host)
+    feature._storage_value = AsyncMock(return_value={"file_id": "root", "is_dir": True})
+    feature._inventory_file_tree = AsyncMock(return_value=tree)
+    event = DownloadCompletedEvent("", "/library", 1, "/tv", "Show", file_tree=tree)
+    data = {"media_metadata": contract("season"), "final_path": "/tv"}
+    await feature._prepare_caption(data, event, "")
+    result = data["caption_result"]
+    assert len(result["pending"]) == 2 and result["processed_count"] == 0
+    assert not result.get("items") and not result.get("retry") and not result.get("issue_counts")
 
 def test_bare_ab_versions_require_download_selection():
     from telepiplex_rename.processor import plan_movie_targets

@@ -83,6 +83,65 @@ def test_provider_round_robin_reserves_candidate_budget_for_other_sources():
     assert ("download", "b") in second.requests
 
 
+def test_delayed_retry_only_contacts_the_transient_source_and_shares_candidate_limit(tmp_path, monkeypatch):
+    from telepiplex_caption import service
+    from unittest.mock import AsyncMock
+
+    flaky = FixtureProvider("flaky", status="unavailable")
+    empty = FixtureProvider("empty", status="no_results")
+    quota = FixtureProvider("quota", status="rate_limited")
+    invalid = FixtureProvider("invalid", [_candidate("a", "invalid")], {"a": make_srt(count=1)})
+    providers = [empty, flaky, quota, invalid]
+    feature = service.CaptionFeature(config={"max_candidates": 2}, host=object(), state_path=tmp_path, providers=providers)
+
+    async def recover():
+        flaky.status = "ok"
+        flaky.candidates = (_candidate("b", "flaky"), _candidate("c", "flaky"))
+        flaky.downloads = {"b": make_srt(), "c": make_srt()}
+    wait = AsyncMock(side_effect=recover)
+    monkeypatch.setattr(service, "_wait_for_retry", wait)
+    query = MediaQuery("Example", year=2020, original_language="en")
+    choices, report = asyncio.run(feature._retrieve(query, None, 30))
+    wait.assert_awaited_once()
+    assert len(choices) == 1 and choices[0].candidate.provider == "flaky"
+    assert [len([r for r in p.requests if r[0] == "search"]) for p in providers] == [1, 2, 1, 1]
+    assert [r["status"] for r in report["providers"]] == ["no_results", "ok", "rate_limited", "ok"]
+    assert report["examined_candidates"] == 2 and report["candidate_limit_reached"]
+    assert len([r for r in flaky.requests if r[0] == "download"]) == 1
+    assert report["retried_sources"] == ["flaky"]
+
+
+def test_failed_retry_does_not_turn_a_healthy_empty_search_into_an_outage(tmp_path, monkeypatch):
+    from telepiplex_caption import service
+    from unittest.mock import AsyncMock
+
+    failing = FixtureProvider("unreachable", status="timeout")
+    empty = FixtureProvider("empty", status="no_results")
+    feature = service.CaptionFeature(config={}, host=object(), state_path=tmp_path, providers=[empty, failing])
+    monkeypatch.setattr(service, "_wait_for_retry", AsyncMock())
+    choices, report = asyncio.run(feature._retrieve(MediaQuery("Example", year=2020, original_language="en"), None, 30))
+    assert not choices and report["status"] == "no_match"
+    assert [r["status"] for r in report["providers"]] == ["no_results", "timeout"]
+    assert [len(p.requests) for p in (empty, failing)] == [1, 2]
+
+
+def test_retry_download_reuses_original_candidate_and_leaves_challenges_alone(tmp_path, monkeypatch):
+    from telepiplex_caption import service
+    from unittest.mock import AsyncMock
+
+    flaky = FixtureProvider("file", [_candidate("file", "file")], {"file": ProviderError("timeout", "busy")})
+    gated = FixtureProvider("gated", [_candidate("g", "gated")], {"g": ProviderError("user_action_required", "challenge")})
+    feature = service.CaptionFeature(config={}, host=object(), state_path=tmp_path, providers=[flaky, gated])
+    wait = AsyncMock(side_effect=lambda: flaky.downloads.update(file=make_srt()))
+    monkeypatch.setattr(service, "_wait_for_retry", wait)
+    choices, report = asyncio.run(feature._retrieve(MediaQuery("Example", year=2020, original_language="en"), None, 30))
+    wait.assert_awaited_once()
+    assert [r[0] for r in flaky.requests] == ["search", "download", "download"]
+    assert [r[0] for r in gated.requests] == ["search", "download"]
+    assert len(choices) == 1 and report["status"] == "matched"
+    assert report["providers"][1]["status"] == "user_action_required"
+
+
 def test_legacy_all_enabled_config_defaults_to_four_movie_sources_before_queueing():
     from telepiplex_caption.providers import build_providers
 

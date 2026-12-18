@@ -15,9 +15,9 @@ ROOT = Path(__file__).resolve().parents[1]
 FEATURES = {
     "search": ("telepiplex_search", "2.17.0", "2.7.0"),
     "download": ("telepiplex_download", "2.10.0", "2.7.0"),
-    "rename": ("telepiplex_rename", "2.11.0", "2.7.0"),
+    "rename": ("telepiplex_rename", "2.12.0", "2.7.0"),
     "sync": ("telepiplex_sync", "2.2.1", "2.7.0"),
-    "caption": ("telepiplex_caption", "1.11.0", "2.7.0"),
+    "caption": ("telepiplex_caption", "1.12.0", "2.7.0"),
 }
 LEGACY_FEATURE_DIRS = (
     "media-search",

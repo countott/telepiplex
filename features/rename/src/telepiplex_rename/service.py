@@ -22,6 +22,7 @@ from telepiplex_plugin_sdk.media_metadata_v2 import (
 from telepiplex_plugin_sdk.operation_cache import OperationCache
 from telepiplex_plugin_sdk.operation_receipts import segment_sealed
 
+from .caption_bridge import final_caption_result, verified_caption_batch
 from .config_wizard import retired_config_reply
 from .content_probe import build_metadata_probe
 from .context import runtime_context
@@ -96,7 +97,9 @@ def _caption_completion_note(outcome):
         return f"\n沿用包内字幕 {retained} 份。" if retained else ""
     prefix = f"沿用包内字幕 {retained} 份，" if retained else ""
     text = f"\n外挂字幕：{prefix}新增 {int(result.get('added_count') or 0)}，已存在 {int(result.get('existing_count') or 0)}。"
-    if result.get("status") not in {"completed", "disabled"}:
+    if retried := result.get("retried_count"):
+        text += f"\n{retried} 项检索遇到来源临时故障，已自动重试一次。"
+    if result.get("status") != "completed" and not (result.get("retry") or result.get("pending")):
         text += "部分字幕未找到、未通过检查或来源不可用。"
     if "caption_upgrade_required" in result.get("warnings", []):
         text += "\n请更新 Caption 后再补字幕。"
@@ -104,14 +107,20 @@ def _caption_completion_note(outcome):
         text += f"\n有 {result['review_count']} 份字幕无法确认归属，已原位保留。"
     if result.get("ignored_new_files"):
         text += f"\n复扫发现 {result['ignored_new_files']} 个未登记的新项目，已原位保留。"
+    if result.get("retry"):
+        text += f"\n已检查但未补齐 {len(result['retry'])} 个。"
     if result.get("pending"):
-        text += f"\n尚未完成 {len(result['pending'])} 个：{_pending_ranges(result['pending'])[:450]}"
-        if result.get("resume"):
-            text += f"\n继续补字幕 /caption resume {result['resume']}"
+        text += f"\n尚未处理 {len(result['pending'])} 个：{_pending_ranges(result['pending'])[:450]}"
+    if result.get("resume"):
+        text += f"\n继续补字幕 /caption resume {result['resume']}"
     if result.get("results_id"):
         text += f"\n查看逐项结果 /caption results {result['results_id']}"
     if result.get("issue_counts"):
-        text += "\n" + "、".join(f"{code} × {count}" for code, count in result["issue_counts"].items())[:360]
+        labels = {"no_match": "未找到合格字幕", "unavailable": "来源暂时不可用",
+                  "no_eligible_sources": "没有可用来源", "original_language_unknown": "原始语言未确认",
+                  "metadata_required": "作品待确认", "failed": "处理失败"}
+        text += "\n" + "、".join(f"{labels.get(code, code)} × {count}"
+                                 for code, count in result["issue_counts"].items())[:360]
     for source in result.get("attribution") or []:
         if source.get("provider") == "assrt":
             text += "\n字幕服务由 assrt.net 提供"
@@ -1139,11 +1148,54 @@ class RenameFeature:
                 progress(len(visited_directories), len(tree))
         return tree
 
+    @classmethod
+    def _inventory_plan(cls, file_tree, root_path, root_id, snapshot_id, cancel_event):
+        """Build a preview from the private scan tree without touching live sessions."""
+        by_id, by_path = {}, {}
+        for node in file_tree:
+            node.update(snapshot_id=snapshot_id, snapshot_complete=True, provider="inventory")
+            if node.get("is_dir"):
+                continue
+            if source_id := cls._inventory_item_id(node):
+                by_id[source_id] = node
+            by_path[str(node.get("path") or "")] = node
+
+        inventory = group_inventory(file_tree, root_path, snapshot_id)
+        nodes = {fact.source_id: by_id.get(fact.source_id) or by_path.get(fact.absolute_path)
+                 for fact in inventory.media}
+        pending = []
+        unresolved = 0
+        for group in inventory.groups:
+            if cancel_event is not None and cancel_event.is_set():
+                raise OperationCancelled("rename operation cancelled")
+            if group.status != "ready":
+                unresolved += len(group.source_ids)
+                continue
+            group_tree = [dict(nodes[key]) for key in group.source_ids if nodes[key] is not None]
+            if not group_tree:
+                unresolved += len(group.source_ids)
+                continue
+            pending.append({
+                "job_id": f"inventory:file-first-v1:{group.group_id.removeprefix('group:')}",
+                "source_path": cls._inventory_group_source_path(root_path, group_tree),
+                "resource_name": group.query_candidates[0] if group.query_candidates else group.title_key,
+                "inventory_year": next(iter(group.year_hints), None),
+                "file_tree": group_tree,
+                "source_file_id": root_id,
+                "snapshot_id": snapshot_id,
+                "group_id": group.group_id,
+                "source_ids": list(group.source_ids),
+            })
+        return {
+            "pending": pending, "snapshot_id": snapshot_id, "snapshot_complete": True,
+            "snapshot_file_count": len(inventory.facts), "media_files_total": len(inventory.media),
+            "kept_unresolved": unresolved,
+        }
+
     async def _scan_inventory(self, owner, operation_id):
         session = self.inventory_sessions.get(owner) or {}
         root = session.get("root") or {}
         counts = {"pending": 0, "completed": 0}
-        pending = []
         try:
             root_info = await self._storage_value(
                 "get_file_info", root.get("path")
@@ -1164,79 +1216,20 @@ class RenameFeature:
                 {"file_id": root_id},
                 root_path,
             )
-            for node in file_tree:
-                node["snapshot_id"] = snapshot_id
-                node["snapshot_complete"] = True
-                node["provider"] = "inventory"
-            inventory = group_inventory(file_tree, root_path, snapshot_id)
-            node_by_file_id = {
-                self._inventory_item_id(node): node
-                for node in file_tree
-                if not node.get("is_dir") and self._inventory_item_id(node)
-            }
-            node_by_path = {
-                str(node.get("path") or ""): node
-                for node in file_tree
-                if not node.get("is_dir")
-            }
-            fact_by_source = {
-                fact.source_id: fact for fact in inventory.media
-            }
-            unresolved_files = 0
-            for group in inventory.groups:
-                self._raise_if_cancelled(operation_id)
-                if group.status != "ready":
-                    unresolved_files += len(group.source_ids)
-                    continue
-                group_tree = []
-                for source_id in group.source_ids:
-                    fact = fact_by_source[source_id]
-                    node = (
-                        node_by_file_id.get(source_id)
-                        or node_by_path.get(fact.absolute_path)
-                    )
-                    if node is not None:
-                        group_tree.append(dict(node))
-                if not group_tree:
-                    unresolved_files += len(group.source_ids)
-                    continue
-                resource_name = (
-                    group.query_candidates[0]
-                    if group.query_candidates else group.title_key
-                )
-                group_source_path = self._inventory_group_source_path(
-                    root_path,
-                    group_tree,
-                )
-                pending.append({
-                    "job_id": (
-                        "inventory:file-first-v1:"
-                        f"{group.group_id.removeprefix('group:')}"
-                    ),
-                    "source_path": group_source_path,
-                    "resource_name": resource_name,
-                    "inventory_year": next(iter(group.year_hints), None),
-                    "file_tree": group_tree,
-                    "source_file_id": root_id,
-                    "snapshot_id": snapshot_id,
-                    "group_id": group.group_id,
-                    "source_ids": list(group.source_ids),
-                })
-                counts["pending"] += 1
-            session.update({
-                "stage": "confirmation",
-                "pending": pending,
-                "counts": counts,
-                "snapshot_id": snapshot_id,
-                "snapshot_complete": True,
-                "snapshot_file_count": len(inventory.facts),
-                "media_files_total": len(inventory.media),
-                "kept_unresolved": unresolved_files,
-            })
+            self._raise_if_cancelled(operation_id)
+            plan = await asyncio.to_thread(
+                self._inventory_plan, file_tree, root_path, root_id, snapshot_id,
+                self.operations[operation_id].get("cancel_event"),
+            )
+            self._raise_if_cancelled(operation_id)
+            if self.inventory_sessions.get(owner) is not session:
+                raise OperationCancelled("inventory session replaced")
+            counts["pending"] = len(plan["pending"])
+            session.update(plan, stage="confirmation", counts=counts)
             keyboard = []
-            if pending:
+            if counts["pending"]:
                 keyboard.append([{
-                    "text": f"开始补整理（{len(pending)}）",
+                    "text": f"开始补整理（{counts['pending']}）",
                     "callback_data": "rename:inventory:confirm",
                 }])
             keyboard.append([{
@@ -1246,8 +1239,8 @@ class RenameFeature:
             text = _inventory_ready_text(
                 root_name=str(root.get("name") or "所选目录"),
                 ready_groups=counts["pending"],
-                media_files=len(inventory.media),
-                kept_unresolved=unresolved_files,
+                media_files=plan["media_files_total"],
+                kept_unresolved=plan["kept_unresolved"],
             )
             await self._report_if_active(
                 operation_id,
@@ -1258,7 +1251,8 @@ class RenameFeature:
                 details={"keyboard": keyboard, "counts": counts},
             )
         except (asyncio.CancelledError, OperationCancelled):
-            self.inventory_sessions.pop(owner, None)
+            if self.inventory_sessions.get(owner) is session:
+                self.inventory_sessions.pop(owner)
             await self._report_if_active(
                 operation_id,
                 state="cancelled",
@@ -1267,8 +1261,9 @@ class RenameFeature:
                 control="",
                 details={"counts": counts},
             )
-        except Exception as exc:
-            self.inventory_sessions.pop(owner, None)
+        except Exception:
+            if self.inventory_sessions.get(owner) is session:
+                self.inventory_sessions.pop(owner)
             await self._report_if_active(
                 operation_id,
                 state="failed",
@@ -2184,13 +2179,15 @@ class RenameFeature:
         links = bundled_subtitles(event.file_tree)
         placed = {}
         issues = Counter()
-        rows = []
+        rows, retry = [], []
         index = 0
         covered = set(links.values())
-        result = {"status": "completed", "added_count": 0, "existing_count": 0, "processed_count": 0, "warnings": [], "needs_rescan": False, "attribution": []}
+        result = {"status": "completed", "added_count": 0, "existing_count": 0, "retried_count": 0,
+                  "warnings": [], "needs_rescan": False, "attribution": []}
 
         def remember_result():
-            payload["caption_result"] = {key: deepcopy(result[key]) for key in ("status", "added_count", "existing_count", "warnings", "attribution")}
+            payload["caption_result"] = {key: deepcopy(result[key]) for key in (
+                "status", "added_count", "existing_count", "retried_count", "warnings", "attribution")}
             if links:
                 payload["caption_result"]["retained_count"] = len(links)
             operation = self.operations.get(operation_id)
@@ -2281,30 +2278,25 @@ class RenameFeature:
                     if not isinstance(response, dict):
                         raise FeatureError("invalid_response", "caption returned no batch result")
                     if response.get("status") == "disabled":
-                        if result["processed_count"] or result["added_count"] or result["existing_count"]:
+                        if index or result["added_count"] or result["existing_count"]:
                             result["status"] = "partial"
                             result["warnings"] = (result["warnings"] + ["caption_disabled_after_partial"])[:30]
                         else:
                             result["status"] = "disabled"
                         break
-                    owners = {node["path"]: node for node in batch_payload["file_tree"]}
-                    processed = set()
-                    for row in response.get("results") or []:
-                        owner = owners.get(row.get("video_path"))
-                        if (not owner or owner["path"] in processed or
-                                (row.get("video_file_id") and row["video_file_id"] != owner.get("file_id"))):
-                            raise FeatureError("invalid_response", "caption returned a duplicate or foreign video")
-                        processed.add(owner["path"])
+                    batch = batch_payload["file_tree"]
+                    count, processed, placements = verified_caption_batch(response, batch, placed)
+                    placed.update(placements)
+                    for owner, row in processed.values():
+                        status = row.get("status", "failed")
                         rows.append({"video_path": owner["path"], "video_file_id": owner.get("file_id"),
-                                     "status": row.get("status", "failed"), "reason": row.get("reason") or ""})
-                        if row.get("status") != "completed":
-                            issues[str(row.get("reason") or row.get("status"))] += 1
-                        for receipt in row.get("placements") or []:
-                            if receipt.get("status") in {"placed", "exists"} and receipt.get("path"):
-                                if receipt["path"] in placed:
-                                    raise FeatureError("invalid_response", "duplicate subtitle destination")
-                                placed[receipt["path"]] = owner, receipt
-                    for key in ("added_count", "existing_count", "processed_count"):
+                                     "status": status, "reason": row.get("reason") or ""})
+                        if status != "completed":
+                            issues[str(row.get("reason") or status)] += 1
+                            if (row.get("video_file_id") and status in {"no_match", "unavailable", "failed", "metadata_required"}
+                                    and not any(p.get("status") in {"placed", "exists"} for p in row.get("placements") or [])):
+                                retry.append({key: owner.get(key) for key in ("file_id", "size", "sha1")})
+                    for key in ("added_count", "existing_count", "retried_count"):
                         result[key] += max(0, int(response.get(key) or 0))
                     result["warnings"] = (result["warnings"] + list(response.get("warnings") or []))[:30]
                     known_providers = {source.get("provider") for source in result["attribution"]}
@@ -2312,14 +2304,9 @@ class RenameFeature:
                     result["needs_rescan"] = result["needs_rescan"] or bool(response.get("needs_rescan"))
                     if response.get("status") != "completed":
                         result["status"] = "partial"
-                    count = response.get("processed_count", 0 if response.get("incomplete") else len(owners))
-                    if type(count) is not int or not 0 <= count <= len(owners):
-                        raise FeatureError("invalid_response", "invalid caption progress")
-                    if "results" in response:
-                        if len(processed) != count:
-                            raise FeatureError("invalid_response", "caption progress lacks file receipts")
-                        # A partial batch may report out-of-scope items before earlier videos.
-                        videos[index:index+len(owners)] = sorted(owners.values(), key=lambda v: v["path"] not in processed)
+                    if processed and count < len(batch):
+                        # Receipts can arrive out of order. Keep untouched files in source order.
+                        videos[index + count:index + len(batch)] = [v for v in batch if v["path"] not in processed]
                     index += count
                     if response.get("incomplete") or not count:
                         result["status"] = "partial"
@@ -2333,7 +2320,7 @@ class RenameFeature:
             remember_result()
             raise
         except FeatureError as exc:
-            if exc.code in {"capability_unavailable", "dependent_capability_lost", "not_found", "method_not_allowed"} and not (result["added_count"] or result["existing_count"] or result["processed_count"]):
+            if exc.code in {"capability_unavailable", "dependent_capability_lost", "not_found", "method_not_allowed"} and not (index or result["added_count"] or result["existing_count"]):
                 if links:
                     result["status"] = "disabled"
                     remember_result()
@@ -2349,6 +2336,8 @@ class RenameFeature:
         remember_result()
         if rows:
             payload["caption_result"]["items"] = rows
+        if retry:
+            payload["caption_result"]["retry"] = retry
         payload["caption_result"]["processed_count"] = index
         if issues:
             payload["caption_result"]["issue_counts"] = dict(issues)
@@ -2721,14 +2710,10 @@ class RenameFeature:
                 "file_warnings": list(file_results.get("warnings") or []),
             }
             if isinstance(payload.get("caption_result"), dict):
-                event_payload["caption_result"] = deepcopy(payload["caption_result"])
-                pending = payload["caption_result"].get("pending")
-                if self.jobs and (pending or payload["caption_result"].get("items")):
-                    event_payload["caption_result"]["results_id"] = uuid.uuid4().hex[:16]
-                if pending and organized and self.jobs:
-                    verified_ids = {f["source_id"] for f in file_results.get("successful_files", [])}
-                    if all(p.get("file_id") in verified_ids for p in pending):
-                        event_payload["caption_result"]["resume"] = event_payload["caption_result"]["results_id"]
+                event_payload["caption_result"] = final_caption_result(
+                    payload["caption_result"], file_results.get("successful_files") if organized else [],
+                    result.final_path,
+                ) if self.jobs else deepcopy(payload["caption_result"])
             event_payload["organization_result"] = {
                 "status": "completed" if organized else "failed",
                 "files": deepcopy(file_results.get("files") or []),

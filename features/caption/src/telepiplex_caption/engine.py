@@ -312,9 +312,11 @@ class CaptionEngine:
         return await self._shared(self._search_tasks, (id(provider), "detail", url), fetch,
                                   queued=queued, queueable=True)
 
-    async def retrieve(self, query: MediaQuery, *, source_url: str = "", timeout_seconds: float | None = None) -> tuple[list[Selection], dict]:
+    async def retrieve(self, query: MediaQuery, *, source_url: str = "", timeout_seconds: float | None = None,
+                       only_sources=None, candidate_limit=None) -> tuple[list[Selection], dict]:
         budget = max(0.01, float(timeout_seconds if timeout_seconds is not None else self.config.get("retrieval_timeout_seconds", 180)))
         deadline = time.monotonic() + budget
+        limit = self.limit if candidate_limit is None else min(self.limit, candidate_limit)
         retrieval_limited = False
         if source_url and not any(getattr(p, "supports_detail_url", lambda _: False)(source_url) for p in self.providers):
             raise ValueError("unsupported_subtitle_source_url")
@@ -339,7 +341,8 @@ class CaptionEngine:
         # allowed in config can still be irrelevant to this work or lack input.
         decisions = []
         searched_sources = []
-        for provider in self.providers:
+        providers = [p for p in self.providers if only_sources is None or source_name(p) in only_sources]
+        for provider in providers:
             name = source_name(provider)
             if source_url:
                 settings = getattr(provider, "config", {}) or {}
@@ -501,9 +504,9 @@ class CaptionEngine:
                 # round-robin order is pool rank, configured source, then member.
                 inspections[key] = asyncio.create_task(inspect_bounded(entry, (rank, index)))
 
-        queue_states = [asyncio.Event() for _ in self.providers]
+        queue_states = [asyncio.Event() for _ in providers]
         searches = [asyncio.create_task(search(provider, queue_states[index])) if skipped is None else None
-                    for index, (provider, skipped) in enumerate(zip(self.providers, decisions))]
+                    for index, (provider, skipped) in enumerate(zip(providers, decisions))]
         active = {task for task in searches if task is not None}
         ordinals = {index: ordinal for ordinal, index in enumerate(
             index for index, skipped in enumerate(decisions) if skipped is None)}
@@ -527,7 +530,7 @@ class CaptionEngine:
                     for rank, entry in enumerate(parsed[index][1]):
                         # This is an upper bound on the eventual round-robin
                         # position, even if every other source returns candidates.
-                        if rank * source_count + ordinals[index] + 1 <= self.limit:
+                        if rank * source_count + ordinals[index] + 1 <= limit:
                             start_inspection(index, rank, entry)
             retrieval_limited = bool(pending)
         except TimeoutError:
@@ -540,7 +543,7 @@ class CaptionEngine:
         finally:
             outcomes = [(provider, skipped, "") if skipped is not None else
                         task.result() if task.done() and not task.cancelled() else (provider, None, "timeout")
-                        for provider, skipped, task in zip(self.providers, decisions, searches)]
+                        for provider, skipped, task in zip(providers, decisions, searches)]
             for task in active:
                 if not task.done():
                     task.cancel()
@@ -556,9 +559,9 @@ class CaptionEngine:
             for candidate, reason in rejected:
                 reject(candidate, reason)
             groups.append([(index, rank, entry) for rank, entry in enumerate(pool)])
-        while any(groups) and len(candidates) < self.limit:
+        while any(groups) and len(candidates) < limit:
             for group in groups:
-                if group and len(candidates) < self.limit:
+                if group and len(candidates) < limit:
                     candidates.append(group.pop(0))
         for index, rank, entry in candidates:
             start_inspection(index, rank, entry)

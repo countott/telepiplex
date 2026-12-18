@@ -168,6 +168,17 @@ Movie folders use `Chinese Title (Year) ⋯ Title`; series roots use `Chinese Ti
 
 **Download cleanup and existing-media organization have different rules.** Download keeps videos that meet `minimum_video_size_mib` (default **100 MiB**) and SRT, ASS or SSA files verified by Caption for a specific video under the original-language policy. Non-English titles require Chinese-only subtitles, preferring Simplified Chinese. Subtitle decisions that need work or language evidence wait for Rename to confirm the work. Ambiguous tracks stay in place. The size threshold applies only to videos. Cleanup stops before deletion if no qualifying video exists. Without an active Caption installation, Download removes all non-video files as before. For existing media, `/rename` leaves unmatched files in place and reports them. See [Download cleanup](features/download/README.md).
 
+### Fill gaps in external subtitles
+
+Send `/caption`, choose a folder and confirm the scan. Telepiplex processes titles it can identify first, then asks you to resolve ambiguous titles or missing original languages one at a time. If movie 3 of 100 needs your input, the other 99 can finish first. Use “跳过本部” to leave all videos for that title untouched and come back later.
+
+If no subtitle qualifies and a source is temporarily unavailable, Telepiplex waits two seconds and retries just the affected sources once, within the original time and candidate limits. Empty results, rate limits and requests for authorization do not trigger a retry.
+
+Use `/caption results <token>` in the original chat to see ten items per page, with issues first. Choose “核对未完成项” or send `/caption resume <token>` to review the remaining files. Confirm the selection before subtitle retrieval starts.
+
+- A 12-character token resumes a manual scan. Verified successes are skipped and changed files are reported separately.
+- A 16-character token covers unsuccessful searches and videos still waiting for a search after download and organization. Replaced or missing files are listed separately. You can continue with the verified videos in place. An incomplete directory listing or ambiguous organization records stop the whole attempt.
+
 ### Manage Plex
 
 After installing and configuring `sync`, send `/scan` to scan one or all Plex libraries, or `/sync` to inspect jobs. `/scan` only submits a library scan; it does not create artwork, audio, or subtitle enhancement jobs.
@@ -185,6 +196,7 @@ Telepiplex does not mount 115 storage for Plex. Make media accessible to Plex th
 | `/s`, `/search` | Search by exact media title |
 | `/m`, `/magnet` | Submit a magnet link, for example `/m magnet:?xt=urn:btih:…` |
 | `/rename` | Scan and organize existing media on 115 |
+| `/caption` | Find external subtitles, scan a folder or resume an unfinished batch |
 | `/scan` | Manually scan Plex libraries |
 | `/sync` | Inspect Plex jobs |
 
@@ -291,15 +303,15 @@ The v3 main YAML stores directory references, shared credentials and one automat
 | SDK | `2.7.0` |
 | `download` | `2.10.0` |
 | `search` | `2.17.0` |
-| `rename` | `2.11.0` |
+| `rename` | `2.12.0` |
 | `sync` | `2.2.1` |
-| `caption` | `1.11.0` |
+| `caption` | `1.12.0` |
 
 The post-rename prompt for a series expires after 60 seconds. Pause new downloads while updating Host, Search, Caption, Download and Rename in that order. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
 
 Host 3.16.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.7.0. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
 
-Use the cancel button for pending handoffs, `/caption results <token>` for detailed results and `/caption resume <token>` for verified remaining files. Earlier SDK versions cannot read the new `episode_range` field.
+Use the cancel button for pending handoffs, `/caption results <token>` for detailed results and `/caption resume <token>` for verified remaining files. See the [local test results for iterations 16–20](archive/audits/2026-12-18-iterations-16-20.md) (in Chinese). Earlier SDK versions cannot read the new `episode_range` field.
 
 `main` is the active source branch for Core/Host and all five Features. The Host uses `telepiplex-v<semver>` tags, with release commits verified as contained in remote `main`. The release workflow publishes `ghcr.io/<owner>/telepiplex:<semver>` and `latest`, then creates a GitHub Release titled `Telepiplex <semver>` for that tag explicitly marked **Latest**. An ordinary `main` push does not update official images or Latest entry points.
 
