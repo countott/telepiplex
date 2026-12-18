@@ -1676,6 +1676,17 @@ plugins:
           branch: main
           commit: e714f7432403120ebf63dbee88035ca345858bff
         url: https://github.com/countott/telepiplex/releases/download/search-v2.17.0/search-2.17.0.tpx
+      2.17.1:
+        host_api: '>=1.11,<2.0'
+        provides:
+        - media.search
+        requires:
+        - download.provider
+        sha256: 3c821142d5c1be8c089d98c78d35db5e20b3d533584d471639d557be2ec095d8
+        source:
+          branch: main
+          commit: 164c739eb09f2f7b1827a8807471232b22661cdb
+        url: https://github.com/countott/telepiplex/releases/download/search-v2.17.1/search-2.17.1.tpx
       2.2.0:
         host_api: '>=1.7,<2.0'
         provides:
@@ -2021,5 +2032,5 @@ plugins:
           branch: main
           commit: 164c739eb09f2f7b1827a8807471232b22661cdb
         url: https://github.com/countott/telepiplex/releases/download/sync-v2.2.2/sync-2.2.2.tpx
-release: sync-v2.2.2
+release: search-v2.17.1
 schema_version: 1
