@@ -52,6 +52,33 @@ class Editor:
         return self.manager.store.central_config.read().get('features', {})
 
 
+def test_directory_removal_explains_scope_before_saving(tmp_path, monkeypatch):
+    editor = Editor(tmp_path, monkeypatch)
+    store = editor.manager.store.central_config
+    directory = {'name': '电影', 'path': '/电影'}
+    store.commit(store.prepare_document_patch({'shared': {'directories': {'movies': directory}}}))
+    editor.open('download')
+    editor.field('directories', 'entity:movies')
+    editor.press(editor.buttons()['移除目录配置'])
+    text = editor.update.callback_query.edit_message_text.await_args.args[0]
+    assert '移除目录 movies' in text and '115 中的目录和文件都会保留' in text
+    assert editor.buttons()['确认移除'].endswith(':save')
+    editor.press(editor.buttons()['取消'])
+    assert store.read()['shared']['directories']['movies'] == directory
+
+
+def test_site_id_validation_repeats_the_accepted_format(tmp_path, monkeypatch):
+    editor = Editor(tmp_path, monkeypatch)
+    editor.open('search')
+    editor.field('search_prowlarr', 'search.prowlarr.indexer_ids')
+    editor.enter('1,wrong')
+    text = editor.update.callback_query.edit_message_text.await_args.args[0]
+    assert '1,3' in text and '-2' in text and 'wrong' not in text
+    assert editor.session['stage'] == 'edit'
+    editor.enter('1,3')
+    assert '确认保存 1 项' in editor.buttons()
+
+
 def test_search_parameters_keep_types_and_one_commit_across_providers(tmp_path, monkeypatch):
     editor = Editor(tmp_path, monkeypatch)
     editor.open('search')
@@ -168,6 +195,8 @@ def test_profile_and_boolean_buttons_use_schema_and_host_confirmation(tmp_path, 
     editor = Editor(tmp_path, monkeypatch)
     editor.open('caption')
     editor.field('caption_policy', 'source_profile')
+    editor.enter('unknown')
+    assert '精简常用' in editor.buttons() and '全部来源' in editor.buttons()
     editor.click('profile:unknown')
     assert editor.session['stage'] == 'edit'
     editor.click('profile:all')
@@ -265,7 +294,10 @@ def test_reset_undo_invalid_group_retry_and_no_secret_in_preview(tmp_path, monke
     editor.click('save')
     assert editor.read()['rename']['ai'] == original
     assert len(editor.session['edits']) == 3
-    assert '修正后重试' in editor.update.callback_query.edit_message_text.await_args.args[0]
+    notice = editor.update.callback_query.edit_message_text.await_args.args[0]
+    assert 'API 地址有误，请修改后再保存。' in notice
+    assert '待保存 3 项' in notice
+    assert 'ai.api_url' not in notice
     editor.select('ai.api_url')
     editor.click('undo')
     assert '确认保存 2 项' in editor.buttons()
@@ -341,7 +373,7 @@ def test_basic_group_saves_shared_github_inheritance_and_anonymous_override_toge
     editor.select('providers.mingy.github_token')
     editor.enter('clear')
     summary = editor.update.callback_query.edit_message_text.await_args.args[0]
-    assert '使用共享设置' in summary and '显式清空' in summary
+    assert '使用共享设置' in summary and '清空并匿名访问' in summary
     assert 'old-override' not in summary and 'new-shared-token' not in summary
     editor.press(editor.buttons()['确认保存 3 项'])
     assert editor.read()['caption'] == {

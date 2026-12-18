@@ -75,7 +75,7 @@ class SyncConfigWizardTest(unittest.IsolatedAsyncioTestCase):
         })
 
         self.assertNotIn("config_patch", result)
-        self.assertIn("不匹配", result["actions"][0]["text"])
+        self.assertIn("请使用最新设置面板中的按钮", result["actions"][0]["text"])
 
     async def test_exit_closes_without_submitting_patch(self):
         await self._start()
@@ -89,7 +89,7 @@ class SyncConfigWizardTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["session"]["state"], "close")
         self.assertEqual(
             result["actions"][0]["text"],
-            "已退出 sync 配置。",
+            "已退出 Plex 设置。",
         )
         self.assertNotIn("config_patch", result)
 

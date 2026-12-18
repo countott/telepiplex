@@ -48,29 +48,29 @@ def version_groups(tree, plan, identity, resource):
                 continue
             if (identity.get("media_type") == "series"
                     or any(has_multiple_episode_markers(p.name) or _EPISODE.search(p.stem) for p in names)):
-                raise DownloadCleanupError(ambiguous)
+                raise DownloadCleanupError(ambiguous, reason="ambiguous")
             keys = {title_key(_SUFFIX.split(p.stem, 1)[0]) for p in names}
             if keys == {""}:
                 # A label with no title can only inherit an identified parent.
                 if len({p.parent for p in names}) != 1 or movie_conflict(resource + ".mkv", identity):
-                    raise DownloadCleanupError(ambiguous)
+                    raise DownloadCleanupError(ambiguous, reason="ambiguous")
                 folder = title_key(resource)
                 confirmed = {title_key(identity.get(k)) for k in ("title_en","title_zh","title_original",
                              "english_title","original_title","chinese_title")} - {""}
                 if not (any(t in folder for t in confirmed) or re.search(r".+[ ._(](19|20)\d\d", resource)):
-                    raise DownloadCleanupError(ambiguous)
+                    raise DownloadCleanupError(ambiguous, reason="ambiguous")
             if (len(keys) != 1 or len(groups) > 1 or any(movie_conflict(p.name, identity) for p in names)):
-                raise DownloadCleanupError(ambiguous)
+                raise DownloadCleanupError(ambiguous, reason="ambiguous")
             label = resource
         else:
             prefixes = {title_key(_EPISODE.split(p.stem, 1)[0]) for p in names}
             if len(prefixes) != 1 or (prefixes == {""} and len({p.parent for p in names}) > 1):
-                raise DownloadCleanupError(ambiguous)
+                raise DownloadCleanupError(ambiguous, reason="ambiguous")
             label = f"S{coord[0]:02}E{coord[1]:02}"
         if any(_PART.search(p.stem) for p in names):
-            raise DownloadCleanupError(ambiguous)
+            raise DownloadCleanupError(ambiguous, reason="ambiguous")
         if len({n.get("file_id") for n in group if n.get("file_id")}) != len(group):
-            raise DownloadCleanupError(ambiguous)
+            raise DownloadCleanupError(ambiguous, reason="ambiguous")
         result.append((label, sorted(group, key=lambda n: n["path"])))
     return result
 

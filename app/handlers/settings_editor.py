@@ -14,11 +14,11 @@ from app.runtime.directory_settings import directory_rows, ROLES
 
 HINT = {
     'new': '{"id":"movies","name":"电影","path":"/电影"}',
-    'manual_downloads':'[{"directory_id":"movies","label":"电影"}]，顺序即菜单顺序；省略 label 继承目录名称。',
-    'unorganized_inventory':'{"directory_id":"extra"}；null 停用额外根。',
+    'manual_downloads':'[{"directory_id":"movies","label":"电影"}]\n按菜单顺序列出目录。省略 label 时显示目录名称。',
+    'unorganized_inventory':'{"directory_id":"extra"}\n发送 null 停用额外扫描目录。',
     'standalone_subtitles':'{"directory_id":"subs"}',
-    'media_categories':'四分类对象：每项包含 directory_id、plex_library_id，可省略 label 继承名称。',
-    'media_category_order':'四个分类 kind 的有序 JSON 数组。',
+    'media_categories':'请保留全部四个分类。每项填写 directory_id 和 plex_library_id，省略 label 时显示目录名称。',
+    'media_category_order':'["live_action_movie","animated_movie","live_action_series","animated_series"]\n按需要调整这四个分类的顺序。',
 }
 
 FIELD_LABELS = {
@@ -27,9 +27,18 @@ FIELD_LABELS = {
     'cache_ttl_seconds':'缓存时间（秒）','base_url':'服务地址','passport_url':'授权服务地址',
     'api_url':'API 地址','endpoint':'接口地址','timeout':'请求超时（秒）','app_id':'应用 ID',
     'auth_mode':'授权方式','model':'模型','username':'用户名','password':'密码',
-    'root':'插件安装目录','runtime_root':'运行时目录',
+    'root':'模块安装目录','runtime_root':'运行时目录',
     'minimum_video_size_mib':'最小视频体积（MiB）','source_profile':'字幕来源方案',
     'languages':'语言顺序','indexer_ids':'启用站点 ID','first_wave_indexer_ids':'优先站点 ID',
+    'indexer_timeout':'单个站点超时（秒）','status_timeout':'站点状态查询超时（秒）',
+    'wave_delay':'分批搜索间隔（秒）','result_limit':'最多显示的片源数',
+    'min_interval':'最短请求间隔（秒）','max_queries':'最多查询次数',
+    'rate_limit_cooldown':'限流后等待时间（秒）','cache_ttl':'缓存时间（秒）',
+    'max_concurrency':'同时请求数上限','circuit_breaker_failures':'连续失败几次后暂停',
+    'circuit_breaker_seconds':'暂停时间（秒）',
+    'category_folder':'分类目录','save_directories':'下载目录','output_path':'字幕保存目录',
+    'unorganized_path':'待整理目录','caption_enabled':'自动补字幕',
+    'roots':'本地字幕目录','mapping_file':'字幕映射文件',
 }
 
 
@@ -43,6 +52,40 @@ def _label(row):
     return label
 
 
+def _input_hint(row):
+    spec = row.schema
+    if row.field.endswith('indexer_ids'):
+        extra = '发送 -2 使用全部站点。' if row.field.endswith('.indexer_ids') else '发送 clear 清空优先站点。'
+        return '站点 ID 用逗号分隔，如 1,3。' + extra
+    if row.field.endswith('.languages'):
+        return '按优先级输入语言代码，如 zh,en。'
+    if row.field == 'source_profile' and {'balanced', 'all'}.issubset(spec.get('enum', ())):
+        return '精简常用：按作品筛选\n全部来源：尝试所有适用的已启用来源'
+    if spec.get('type') == 'boolean':
+        return '也可发送 true 或 false。'
+    if row.sensitive:
+        clear = 'clear 改为匿名访问' if row.dependencies else 'clear 清空'
+        return f'输入新值（不回显）· {clear}'
+    if spec.get('enum'):
+        return '可输入 ' + ' 或 '.join(map(str, spec['enum'])) + '。'
+    if row.field.split('.')[-1] in ADDRESS_FIELDS:
+        return '输入完整地址（http:// 或 https://）。'
+    kind = {'integer': '整数', 'number': '数值', 'array': 'JSON 数组',
+            'object': 'JSON 对象'}.get(spec.get('type'), '文本')
+    low, high = spec.get('minimum'), spec.get('maximum')
+    if low is not None and high is not None:
+        hint = f'请输入 {low} 到 {high} 之间的{kind}。'
+    elif low is not None:
+        hint = f'请输入不小于 {low} 的{kind}。'
+    elif high is not None:
+        hint = f'请输入不大于 {high} 的{kind}。'
+    else:
+        hint = f'请输入{kind}。'
+    if row.field == 'minimum_video_size_mib':
+        hint += '\n小于此值的视频会被删除。全部不达标时不删除。'
+    return hint
+
+
 def _new(update,context,target):
     from app.handlers.plugin_handler import retire_feature_settings
     retire_feature_settings(update,context)
@@ -54,6 +97,17 @@ def _new(update,context,target):
 
 def _button(session,text,action):
     return (text,'e:'+session['nonce']+':'+action)
+
+
+def _input_buttons(session, row):
+    buttons = []
+    if row.field == 'source_profile' and {'balanced', 'all'}.issubset(row.schema.get('enum', ())):
+        buttons.append([_button(session, '精简常用', 'profile:balanced'),
+                        _button(session, '全部来源', 'profile:all')])
+    elif row.schema.get('type') == 'boolean':
+        buttons.append([_button(session, '启用', 'bool:on'), _button(session, '停用', 'bool:off')])
+    buttons.append([_button(session, '使用共享设置' if row.dependencies else '恢复默认', 'reset')])
+    return buttons
 
 
 def navigation(session):
@@ -75,7 +129,7 @@ async def open_basics(update, context):
     s['stage'] = 'choose'
     buttons = [[_button(s, label, 'open:' + target)] for target, label in LABELS.items()]
     buttons += [[('迁移诊断与修复', 'go:migration')], navigation(s)]
-    await _show(update, '基础配置 · 未安装的 Feature 也可以预先配置。', buttons)
+    await _show(update, '基础配置 · 可在安装模块前设置', buttons)
     return CONFIG_SHARED
 
 
@@ -84,12 +138,12 @@ async def open_module(update, context, manager, plugin, *, provider_edits=None, 
     context.user_data.pop('host_config_plugins', None)
     s = _new(update, context, 'module')
     s.update(module=plugin, stage='module')
-    text = HOST_MODULES[plugin] + '设置\n请选择配置分组。'
+    text = HOST_MODULES[plugin] + '设置'
     sections = NAVIGATION[plugin]
     if provider_edits:
         s.update(edits=provider_edits, cross_provider=True)
         sections = SEARCH_PARAMETERS
-        text = (notice or '接口参数已暂存，可继续选择来源。') + '\n' + _summary(s)
+        text = (notice or '其他来源') + '\n' + _summary(s)
     buttons = [[_button(s, LABELS[target], 'open:' + target)] for target in sections]
     if provider_edits:
         buttons.append([_button(s, f'确认保存 {len(provider_edits)} 项', 'save_providers')])
@@ -137,11 +191,23 @@ async def _render_directory_page(update, session, *, fresh=False):
     return CONFIG_SHARED
 
 
+def _display_value(row, value):
+    text = str(value)
+    if not row.sensitive:
+        if row.schema.get('type') == 'boolean':
+            return {'True': '已启用', 'False': '已停用'}.get(text, text)
+        if row.field == 'source_profile':
+            return {'balanced': '精简常用', 'all': '全部来源'}.get(text, text)
+        if row.field == 'search.prowlarr.indexer_ids' and text == '-2':
+            return '全部站点'
+    return text
+
+
 def _setting_buttons(session):
     pending = session.get('repairs') or session.get('edits', {})
     rows = []
     for index, row in enumerate(session['rows']):
-        suffix = '待保存' if (row.target,row.field) in pending else row.status+'（'+row.display[:54]+'）'
+        suffix = '待保存' if (row.target,row.field) in pending else row.status+'（'+_display_value(row, row.display)[:54]+'）'
         rows.append([_button(session, _label(row)+' · '+suffix, 'row'+str(index))])
     if session.get('repairs'):
         rows.append([_button(session,'确认保存 '+str(len(pending))+' 项修复','save_repairs')])
@@ -153,12 +219,14 @@ def _preview(row, value, reset):
     if reset:
         return '使用共享设置' if row.dependencies else '恢复默认'
     if row.sensitive:
-        return '已修改（隐藏）' if value else '显式清空'
+        if value:
+            return '已修改（隐藏）'
+        return '清空并匿名访问' if row.dependencies else '清空'
     if row.field.split('.')[-1] in ADDRESS_FIELDS:
         return display_address(value) if value else '清空地址'
     if isinstance(value, list):
         return ', '.join(map(str, value)) or '空'
-    return str(value) or '空'
+    return _display_value(row, value) or '空'
 
 
 def _short(value):
@@ -172,7 +240,8 @@ def _summary(session):
     for row, value, reset in edits.values():
         prefix = LABELS[row.target] + ' · ' if session.get('cross_provider') else ''
         label = _short(prefix + _label(row))
-        before = _short(row.status + ' ' + row.display if row.status == '默认' else row.display)
+        display = _display_value(row, row.display)
+        before = _short(row.status + ' ' + display if row.status == '默认' else display)
         after = _short(_preview(row, value, reset))
         lines.append(f'• {label}：{before} → {after}')
     return '\n'.join(lines)
@@ -192,7 +261,7 @@ async def _settings_panel(update, session, notice='', *, fresh=False):
     if notice:
         text += '\n' + notice
     if edits:
-        text += '\n' + _summary(session) + '\n可继续选择字段，确认后一起保存。'
+        text += '\n' + _summary(session)
         buttons.append([_button(session, f'确认保存 {len(edits)} 项', 'save')])
         if _can_switch_provider(session):
             buttons.append([_button(session, '选择其他来源', 'stage_provider')])
@@ -222,7 +291,7 @@ async def _stage_repair(update, session, value, reset=False):
     original = pending[key][0] if key in pending else row
     pending[key] = (original, value, reset)
     session.update(stage='rows', nonce=secrets.token_hex(5))
-    await _show(update, '修复已暂存。可继续修改其他字段，然后一起保存。',
+    await _show(update, '修复待保存',
                 _setting_buttons(session)+[[_button(session,'取消','cancel')]])
     return CONFIG_SHARED
 
@@ -240,7 +309,7 @@ async def open_section(update,context,manager,target, *, fresh=False, module=Non
                 text += '\n'+label+'：'+('、'.join(status.get(key,[])) or '无')
             buttons = [[_button(s,'只运行预检','preview'),_button(s,'重新预检并迁移','retry')], [('修复原配置','go:recovery')]]
         elif target == 'recovery':
-            text='修复原配置后，返回迁移诊断重新预检。私有冲突字段可恢复默认以移除重复值。'
+            text='请先修复冲突的设置，再返回“迁移诊断”重新预检。选择“恢复默认”可移除模块中重复的值。'
             buttons=[[(key.split('_')[1],'go:'+key)] for key in RECOVERY if key!='repair_categories'] if manager.store.central_config.read().get('config_version')!=3 else []
             buttons+=[[('公共凭据','go:shared_tmdb')],[('目录','go:directories')],[('迁移诊断','go:migration')]]
         elif target == 'shared_tmdb':
@@ -249,7 +318,7 @@ async def open_section(update,context,manager,target, *, fresh=False, module=Non
         elif target == 'directories':
             doc = manager.store.central_config.read()
             rows = directory_rows(doc)
-            text = LABELS[target]+'\n修改目录会影响全部引用；修改用途只重新绑定该用途。'
+            text = LABELS[target]+'\n改目录影响所有引用。只改一处，请选对应用途。'
             if not rows:
                 text += '\n主配置尚未迁移，可以编辑原配置后重试。'
                 buttons = [[('原四分类与 Plex 库','go:repair_categories')],[('其他原配置','go:recovery')]]
@@ -272,7 +341,7 @@ async def open_section(update,context,manager,target, *, fresh=False, module=Non
             return await open_module(update, context, manager, module, provider_edits=provider_edits,
                                      notice='该分组暂时不可用，已保留其他修改。')
         clear_host_draft(update, context)
-        await _show(update,'该配置分组的契约或配置不可用；请检查安装包、内置描述或主配置。')
+        await _show(update,'无法打开这组设置。请检查 config.yaml 和模块版本后再试。')
         return ConversationHandler.END
     if 'rows' in s and target not in RECOVERY:
         return await _settings_panel(update, s, fresh=fresh)
@@ -357,7 +426,7 @@ async def editor_action(update,context,manager,action):
     if s['stage']=='rows' and op=='preview' and s['target']=='migration':
         result=manager.preview_semantic_migration()
         fields=result['blockers'] or result['notices']
-        await _show(update,'预检未写入主配置。\n'+('、'.join(fields) if fields else '未发现阻塞字段。'),
+        await _show(update,'预检完成，未修改主配置。\n'+('、'.join(fields) if fields else '未发现阻止迁移的设置。'),
                     [[_button(s,'重新预检并迁移','retry')],[('修复原配置','go:recovery')]])
         return CONFIG_SHARED
     if s['stage']=='rows' and op=='retry' and s['target']=='migration':
@@ -382,37 +451,24 @@ async def editor_action(update,context,manager,action):
                 if row.field.startswith('entity:'):
                     s['stage']='entity'
                     entity=json.loads(row.current)
-                    text=f'{row.display}\n名称：{entity["name"]}\n115 路径：{entity["path"]}\n以上用途将一起更新。'
-                    buttons=[[_button(s,'修改 115 路径','path'),_button(s,'修改目录名称','name')],[_button(s,'删除目录','delete')]]
+                    text=f'{row.display}\n名称：{entity["name"]}\n115 路径：{entity["path"]}\n修改将同步到所有用途。'
+                    buttons=[[_button(s,'修改 115 路径','path'),_button(s,'修改目录名称','name')],[_button(s,'移除目录配置','delete')]]
                     return await _directory_panel(update,s,text,buttons)
-                text = row.display+'\n当前：'+(row.current if row.field!='new' else '新增')+'\n请输入 JSON：'+HINT.get(row.field,'')
+                text = row.display
+                if row.field != 'new':
+                    text += '\n当前设置\n' + row.current
+                text += '\n请发送 JSON\n' + HINT.get(row.field,'')
                 if row.field in ROLES:
                     text+='\n可用目录 ID：'+('、'.join(r.field[7:] for r in s['rows'] if r.field.startswith('entity:')) or '请先新增目录')
                     buttons=[[_button(s,'恢复默认用途','reset')]]
                     if row.field in ('unorganized_inventory','standalone_subtitles'):
                         buttons=[[_button(s,r.field[7:],'bind'+str(idx))] for idx,r in enumerate(s['rows']) if r.field.startswith('entity:')]+buttons
                         if row.field=='unorganized_inventory':
-                            buttons.append([_button(s,'停用额外盘点根','unbind')])
+                            buttons.append([_button(s,'停用额外扫描目录','unbind')])
                 return await _directory_panel(update,s,text,buttons)
             else:
-                spec=row.schema
-                fmt = {'string':'文本','integer':'整数','number':'数值','boolean':'true 或 false',
-                       'array':'JSON 数组','object':'JSON 对象'}.get(spec.get('type'),' / '.join(spec.get('enum',[])))
-                text=f'{_label(row)} · {row.status}：{row.display}\n请输入{fmt}'
-                if 'minimum' in spec or 'maximum' in spec:
-                    text+=f'，范围 {spec.get("minimum","−∞")}–{spec.get("maximum","+∞")}。'
-                if row.sensitive:
-                    text+='。敏感值不会回显；发送 clear 显式清空。'
-                buttons=[[_button(s,'使用共享设置' if s['target']=='caption_github' and row.field.startswith('providers.') else '恢复默认','reset')]]
-                if row.field == 'source_profile' and {'balanced','all'}.issubset(spec.get('enum',())):
-                    text += '\n精简常用按作品选择来源，全部来源尝试所有适用的已启用来源。'
-                    buttons.insert(0, [_button(s, '精简常用', 'profile:balanced'), _button(s, '全部来源', 'profile:all')])
-                elif spec.get('type') == 'boolean':
-                    buttons.insert(0, [_button(s,'启用','bool:on'),_button(s,'停用','bool:off')])
-                elif row.field.endswith('indexer_ids'):
-                    text += '\n输入正整数 ID，用逗号分隔。' + ('-2 表示全部站点。' if row.field.endswith('.indexer_ids') else 'clear 清空优先站点。')
-                elif row.field.endswith('.languages'):
-                    text += '\n可输入逗号分隔的语言代码，例如 zh,en。'
+                text=f'{_label(row)} · {row.status}：{_display_value(row, row.display)}\n{_input_hint(row)}'
+                buttons = _input_buttons(s, row)
                 if pending:
                     text += '\n待保存：' + _short(_preview(*pending))
                     buttons.append([_button(s, '撤销本项', 'undo')])
@@ -465,23 +521,23 @@ async def editor_action(update,context,manager,action):
             else:
                 raise ValueError('Empty configuration draft')
             text=central_config_saved_feedback(outcome)
-            if outcome.details.get('restart_host'):
-                text+='\n重启 Host 后使用新目录。'
         except Exception as exc:
-            fields=getattr(exc,'details',{}).get('config_error_paths',[])
-            text=('配置在编辑期间已变化，本次修改未保存。请重新打开配置。'
-                  if getattr(exc,'code','')=='config_conflict' else '保存失败；请检查配置后重试。')
-            if fields:
-                text+=' 字段：'+'、'.join(fields)[:240]
+            if getattr(exc, 'code', '') == 'config_conflict':
+                text = '设置在编辑期间已变化，未保存。请重新打开 /config。'
+            else:
+                fields = getattr(exc, 'details', {}).get('config_error_paths', [])
+                labels = (FIELD_LABELS.get(str(field).split('.')[-1]) for field in fields)
+                target = '、'.join(dict.fromkeys(filter(None, labels)))
+                text = f'{target}有误，请修改后再保存。' if target else '未能保存，请检查设置。'
             if (staged and getattr(exc, 'code', '') == 'invalid_config'
                     and host_draft(update, context) is s):
                 if s['target'] == 'module':
                     return await open_module(update, context, manager, module, provider_edits=staged, notice=text)
-                return await _settings_panel(update, s, text + '\n修改已保留，可修正后重试。')
+                return await _settings_panel(update, s, text)
             if (s['target'] in RECOVERY and getattr(exc,'code','')!='config_conflict'
                     and host_draft(update, context) is s):
                 s.update(stage='rows', nonce=secrets.token_hex(5))
-                await _show(update, text+'\n已保留暂存的修复，可继续修改后再保存。',
+                await _show(update, text+'\n草稿已保留。',
                             _setting_buttons(s)+[[_button(s,'取消','cancel')]])
                 return CONFIG_SHARED
         if host_draft(update, context) is s:
@@ -495,8 +551,30 @@ async def editor_action(update,context,manager,action):
 async def _confirm_directory(update,s):
     s.pop('directory_panel',None)
     s.update(stage='editor_confirm',nonce=secrets.token_hex(5))
-    buttons = [_button(s,'确认保存','save'),_button(s,'取消','cancel')]
-    text = '确认将这项修改保存到主配置？'
+    row, value = s['row'], s.get('value')
+    confirm = '确认保存'
+    if row.field.startswith('entity:') and value is None:
+        confirm = '确认移除'
+        text = f'从配置中移除目录 {row.field[7:]}？\n115 中的目录和文件都会保留。'
+    elif s.get('reset'):
+        text = f'将“{row.display}”恢复为默认设置？'
+    elif row.field == 'unorganized_inventory' and value is None:
+        text = '停用额外扫描目录？\n目录中的文件会保留。'
+    elif row.field.startswith('entity:'):
+        text = (f'修改目录 {row.field[7:]}？\n名称：{value["name"]}\n115 路径：{value["path"]}'
+                '\n所有用途同步更新，115 文件不移动。')
+    else:
+        text = f'保存“{row.display}”的设置？'
+        if isinstance(value, dict) and isinstance(value.get('directory_id'), str):
+            text += '\n目录 ID：' + value['directory_id'][:64]
+        elif row.field == 'new' and isinstance(value, dict) and all(
+            isinstance(value.get(key), str) for key in ('id', 'name', 'path')
+        ):
+            text = (f'添加目录配置 {value["id"]}？\n名称：{value["name"]}\n115 路径：{value["path"]}'
+                    '\n保存后可分配用途。')
+    buttons = [_button(s,confirm,'save'),_button(s,'取消','cancel')]
+    if len(text) > 1800:
+        return await _directory_panel(update, s, text, [buttons[:1]])
     if s.get('module'):
         buttons.append(_button(s,'返回','back'))
     await _show(update,text,[buttons])
@@ -557,7 +635,14 @@ async def editor_message(update,s):
             if not Draft202012Validator(spec).is_valid(value):
                 raise ValueError
     except (ValueError,TypeError):
-        await _show(update,'输入格式或范围无效，请重新输入。',[navigation(s)])
+        row = s['row']
+        if s['target'] == 'directories':
+            hint = '请发送符合以下格式的 JSON。\n' + HINT.get(row.field, '')
+            buttons = []
+        else:
+            hint = _input_hint(row)
+            buttons = _input_buttons(s, row)
+        await _show(update, '输入无效。' + hint, buttons + [navigation(s)])
         return CONFIG_SHARED
     if s['target'] == 'directories':
         s['value'] = value

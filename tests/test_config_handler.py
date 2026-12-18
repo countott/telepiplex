@@ -114,7 +114,7 @@ class ConfigHandlerTest(unittest.IsolatedAsyncioTestCase):
 
         markup = update.effective_message.reply_text.await_args.kwargs.get("reply_markup")
         labels = [button.text for row in markup.inline_keyboard for button in row] if markup else []
-        self.assertIn("配置 caption", labels)
+        self.assertIn("外挂字幕设置", labels)
 
     async def test_custom_config_feature_is_listed_and_handed_to_current_route(self):
         from app.handlers.config_handler import config_command, select_config_plugin
@@ -129,7 +129,8 @@ class ConfigHandlerTest(unittest.IsolatedAsyncioTestCase):
             await config_command(update, context)
 
         menu = update.effective_message.reply_text.await_args.args[0]
-        self.assertIn("download", menu)
+        self.assertEqual(menu, "设置")
+        self.assertEqual(context.user_data["host_config_plugins"], ["download"])
         self.assertNotIn("secret-value", menu)
 
         update.callback_query.data = "host-config-plugin:0"
@@ -280,7 +281,7 @@ class ConfigHandlerTest(unittest.IsolatedAsyncioTestCase):
 
         menu = update.effective_message.reply_text.await_args.args[0]
         self.assertIn("search", menu)
-        self.assertIn("invalid_config", menu)
+        self.assertIn("配置有误，请检查设置", menu)
         self.assertNotIn("secret-value", menu)
         self.assertEqual(context.user_data["host_config_plugins"], ["download"])
 
@@ -382,7 +383,7 @@ class ConfigHandlerTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(state, -1)
         message = update.callback_query.edit_message_text.await_args.args[0]
-        self.assertEqual(message, "配置向导暂时不可用。")
+        self.assertEqual(message, "暂时无法打开设置。请在 /plugin 检查模块状态后重试。")
         self.assertNotIn("secret-value", message)
 
     async def test_unauthorized_command_does_not_read_manager(self):

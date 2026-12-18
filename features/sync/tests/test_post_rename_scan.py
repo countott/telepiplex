@@ -48,6 +48,6 @@ def test_missing_route_opens_existing_library_choice_without_scanning(tmp_path):
         feature.service._route_library = Mock(side_effect=LookupError("unmapped"))
         result = await feature.command({"command": "scan", "chat_id": 10, "user_id": 1,
                                         "post_rename": {"final_path": "/TV/Show"}})
-        assert "请选择要扫描的 Plex 媒体库" in result["actions"][0]["text"]
+        assert "选择媒体库后立即提交 Plex 扫描" in result["actions"][0]["text"]
         assert feature.service.scan_requests == []
     asyncio.run(run())

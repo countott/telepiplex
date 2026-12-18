@@ -4,16 +4,17 @@
 
 [简体中文](README.md) · [Quick start](#quick-start) · [Everyday use](#everyday-use) · [Features](#feature-modules) · [MIT License](LICENSE)
 
-Telepiplex is a self-hosted media management tool. Send an exact title or a media page link, confirm the work and episode range, then choose a release and destination. It connects media search, 115 offline downloads, and file organization in one trackable task. You can also organize existing files on 115 and manage Plex libraries through a separate module.
+Send your Telegram bot a title or a link to a movie or show. Choose a release and a destination, then confirm the download. Telepiplex shows progress as it downloads to 115 and organizes your files. You can also organize existing files, find subtitles, or request a Plex library scan.
 
-A single Docker container runs the persistent Host. Business capabilities are installed and updated independently as Feature modules, with everyday controls in Telegram.
+Self-host Telepiplex in a single Docker container. Install and update individual modules from Telegram.
 
 ```mermaid
 flowchart LR
     A[Title or media page link] --> B[Confirm work and episode range]
     B --> C[Choose release and destination]
     C --> D[115 offline download]
-    D --> E[Identify and organize files]
+    D --> S[Find external subtitles with the optional caption module]
+    S --> E[Identify and organize files]
     E --> F[Report organization results]
     G[Existing files on 115] --> E
     H[Manually request Plex scan] --> I[Plex library]
@@ -40,7 +41,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.16.0 supports old and new Features together. The new packages require Host API 1.11 and bundle SDK 2.7.0.
+Host 3.16.1 supports old and new Features together. The new packages require Host API 1.11 and bundle SDK 2.7.0.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -97,11 +98,11 @@ The active Host configuration is `/config/config.yaml` inside the container. Pro
 
 Open your Bot in Telegram and send `/start`. Send `/plugin` to open module management.
 
-Use the buttons to install `download`, `search`, and `rename` in that order. Only dependency-satisfied, ready candidates receive an Install button; missing dependencies are listed on the page. Install and Update buttons target that Feature's newest stable, Host-compatible release. Telepiplex never installs automatically.
+Install `download` first, then `search` to find releases and download them to 115. Add `rename` to organize files automatically. The Install button appears once all required modules are available. If a dependency is missing, install the module listed next to it first. Install and Update use the latest stable version compatible with your Host. Telepiplex never installs automatically.
 
 You can fill in the main configuration before installing modules. You can also send `/config` to edit shared or module settings and confirm changes to the same file.
 
-Upgrade Host to 3.16.0 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
+Upgrade Host to 3.16.1 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
 
 Edit several fields within an ordinary settings group. The panel marks pending fields and previews the changes with sensitive values hidden. Select a field again to revise or undo it. Confirm once to validate and save the group. Cancel all changes or send `/q` to discard them. Correct validation errors in place. If someone changed the same field, reopen the group to review the latest values.
 
@@ -140,7 +141,11 @@ Send an exact title, optionally with a year or explicit episode range:
 
 You can also send a work page link from Douban, Wikipedia, Wikidata, TVDB, TMDB, or AniList directly to the conversation. Do not prefix links with `/s`.
 
-Follow the prompts to confirm the work, select a range, and choose a release and 115 destination. Download progress appears in Telegram. When the download completes, an enabled rename Feature handles organization. If rename is not installed or enabled, the download completes with an explicit notice that automatic organization was skipped.
+Confirm the title and episode range, then select a release number. Check the original title and destination folder before choosing “确认下载” (Confirm download). After the download, `rename` organizes your files if enabled. Otherwise, Telepiplex shows the destination and tells you it skipped automatic organization.
+
+If you know the release name, try `/pr Interstellar 2014 2160p`. This searches the exact text you enter and skips title confirmation. Select the release and destination, then confirm the download.
+
+If you have a magnet link, send `/m` followed by the full link. **Choosing a folder immediately submits the download.** If the folder list is empty, open `/config`, choose “115 目录与用途” and set up “手动下载菜单”.
 
 When at least two consecutive episodes have aired starting with episode 1, you can search for a pack or an individual episode. If 8 of 22 episodes have aired, the pack option accepts only releases that explicitly cover episodes 1–8 of that season. Search again for later episodes. Exiting the release preview ends the search without submitting a download.
 
@@ -148,7 +153,7 @@ Search requires an accurate media title. Descriptive discovery, typo inference, 
 
 ### Organize existing media
 
-Send `/rename`, choose an existing 115 directory, and confirm the work as prompted. Organization uses evidence from the actual files; source folders do not need to follow a naming convention.
+Send `/rename` and choose a folder on 115. Review the scan results before selecting “开始整理” (Start organizing). Telepiplex renames and moves files it can identify. Unidentified files stay in their original folders.
 
 Typical output looks like this. Actual names come from confirmed metadata:
 
@@ -174,14 +179,16 @@ Send `/caption`, choose a folder and confirm the scan. Telepiplex processes titl
 
 If no subtitle qualifies and a source is temporarily unavailable, Telepiplex waits two seconds and retries just the affected sources once, within the original time and candidate limits. Empty results, rate limits and requests for authorization do not trigger a retry.
 
-Use `/caption results <token>` in the original chat to see ten items per page, with issues first. Choose “核对未完成项” or send `/caption resume <token>` to review the remaining files. Confirm the selection before subtitle retrieval starts.
+Send the full command from the result message in the same chat. `/caption results <token>` lists ten videos per page, with unfinished items first. Choose “核对未完成项” or send `/caption resume <token>` to review the remaining files. Tap “开始补字幕” to start.
 
 - A 12-character token resumes a manual scan. Verified successes are skipped and changed files are reported separately.
 - A 16-character token covers unsuccessful searches and videos still waiting for a search after download and organization. Replaced or missing files are listed separately. You can continue with the verified videos in place. An incomplete directory listing or ambiguous organization records stop the whole attempt.
 
 ### Manage Plex
 
-After installing and configuring `sync`, send `/scan` to scan one or all Plex libraries, or `/sync` to inspect jobs. `/scan` only submits a library scan; it does not create artwork, audio, or subtitle enhancement jobs.
+After installing and configuring `sync`, send `/scan`. Choosing one or all libraries immediately submits a scan request to Plex. Check progress in Plex. Manual scans do not create artwork, audio, or subtitle enhancement jobs.
+
+Send `/sync` to see recent import jobs. Add a job number, for example `/sync 12`, to view its status or resume choosing artwork, audio, or subtitles.
 
 Telepiplex does not mount 115 storage for Plex. Make media accessible to Plex through your existing setup. Organization does not automatically trigger a Plex scan. See the [sync documentation](features/sync/README.md) for the MCP management interface.
 
@@ -189,16 +196,18 @@ Telepiplex does not mount 115 storage for Plex. Make media accessible to Plex th
 
 | Command | Purpose |
 | --- | --- |
-| `/start` | Show currently available functionality |
-| `/plugin` | Install, update, and manage Features |
-| `/config` | Configure installed Features |
+| `/start` | See available commands |
+| `/plugin` | Install, update, and manage modules |
+| `/config` | Set up connections, authorization, and folders, including before installation |
+| `/reload` | Reload settings after editing the configuration file |
 | `/auth` | Set up 115 authorization |
 | `/s`, `/search` | Search by exact media title |
+| `/pr` | Search using the original text and skip title confirmation |
 | `/m`, `/magnet` | Submit a magnet link, for example `/m magnet:?xt=urn:btih:…` |
 | `/rename` | Scan and organize existing media on 115 |
 | `/caption` | Find external subtitles, scan a folder or resume an unfinished batch |
 | `/scan` | Manually scan Plex libraries |
-| `/sync` | Inspect Plex jobs |
+| `/sync` | Check Plex import jobs or resume a selection by job number |
 
 Menus reflect enabled modules whose dependencies are available. One interaction can be active per user at a time. Use the current message's cancellation controls while a task runs. **Exit** closes an interaction before execution. **Cancel task** stops subsequent work and reports remote changes already made. **Cancel and roll back** is offered only when the completed changes have verifiable inverse operations. Canceling a download does not delete downloaded files.
 
@@ -299,17 +308,19 @@ The v3 main YAML stores directory references, shared credentials and one automat
 
 | Component | Version |
 | --- | --- |
-| Host | `3.16.0` |
+| Host | `3.16.1` |
 | SDK | `2.7.0` |
-| `download` | `2.10.0` |
-| `search` | `2.17.0` |
-| `rename` | `2.12.0` |
-| `sync` | `2.2.1` |
-| `caption` | `1.12.0` |
+| `download` | `2.10.1` |
+| `search` | `2.17.1` |
+| `rename` | `2.12.1` |
+| `sync` | `2.2.2` |
+| `caption` | `1.12.1` |
 
-The post-rename prompt for a series expires after 60 seconds. Pause new downloads while updating Host, Search, Caption, Download and Rename in that order. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
+Telegram now shows shorter search results and confirmations. When a task finishes, it shows where the files went and calls out anything that still needs attention.
 
-Host 3.16.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.7.0. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
+The post-rename prompt for a series expires after 60 seconds. Pause new downloads while updating Host, Search, Caption, Download, Rename and Sync in that order. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
+
+Host 3.16.1 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.7.0. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
 
 Use the cancel button for pending handoffs, `/caption results <token>` for detailed results and `/caption resume <token>` for verified remaining files. See the [local test results for iterations 16–20](archive/audits/2026-12-18-iterations-16-20.md) (in Chinese). Earlier SDK versions cannot read the new `episode_range` field.
 
@@ -322,6 +333,8 @@ Each Feature release updates `catalog.yaml` and its checksum on the `catalog` br
 The five modules are new technical identities whose original tags were `download-v1.0.0`, `search-v1.0.0`, `rename-v1.0.0`, `sync-v1.0.0`, and `caption-v0.1.0`. These are historical starting tags, not current version recommendations. Old `plugin_id` installations do not migrate automatically to the new identities. Retired-branch maintenance is recorded in the [archive notes](archive/branches/2026-07-26-feature-telepiplex-core.md).
 
 ### Development and verification
+
+See the [Telegram writing guide (Chinese)](docs/telegram-copy.md) for prompts, buttons, and command descriptions.
 
 | Directory | Contents |
 | --- | --- |

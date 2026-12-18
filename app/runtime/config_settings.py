@@ -10,16 +10,17 @@ from jsonschema import Draft202012Validator
 from app.runtime.central_config import CentralConfigError, _ABSENT, _get, _set, _equal, _mapped
 from app.runtime.config_projection import ADAPTERS, GITHUB, ProjectionContract, invalid, project_feature_config
 from app.runtime.config_role_edits import canonical_path, make_change, check_timeout_edit
+from app.runtime.telegram_text import MODULE_NAMES
 
 
 LABELS = {'directories': '115 目录与用途', 'shared_tmdb': '共享 TMDB 凭据',
-          'caption_policy': '字幕开关与来源方案', 'caption_github': '字幕 GitHub 默认与来源',
+          'caption_policy': '字幕开关与来源方案', 'caption_github': '字幕来源的 GitHub 设置',
           'caption_credentials': '字幕来源凭据', 'search_prowlarr': 'Prowlarr 连接与搜索参数',
           'search_wikipedia': 'Wikipedia', 'search_douban': '豆瓣', 'download_cleanup': '最小视频体积',
           'search_tvdb': 'TVDB 连接', 'search_anilist': 'AniList 连接',
-          'search_tmdb_endpoint': 'Search TMDB 接口', 'sync_plex': 'Plex 连接',
+          'search_tmdb_endpoint': 'TMDB 搜索接口', 'sync_plex': 'Plex 连接',
           'sync_fanart': 'Fanart 连接', 'rename_ai': 'AI 整理', 'download_connection': '115 服务连接',
-          'runtime': 'Host 插件目录（重启后生效）'}
+          'runtime': '模块目录（重启后生效）'}
 RECOVERY = {
     'repair_categories': ('category_folder',),
     'repair_caption': ('output_path','providers.local_archive.roots','providers.local_archive.mapping_file'),
@@ -29,7 +30,7 @@ RECOVERY = {
     'repair_search': ('metadata.tmdb.api_key','category_folder'),
 }
 # The order is the Host menu order. Sync still owns its legacy entry point.
-HOST_MODULES = {'download': '115 下载', 'search': '媒体搜索', 'rename': '媒体整理', 'caption': '外挂字幕'}
+HOST_MODULES = {key: MODULE_NAMES[key] for key in ('download', 'search', 'rename', 'caption')}
 SHORTCUTS = {plugin + '_config': plugin for plugin in HOST_MODULES if plugin != 'download'}
 NAVIGATION = {
     'search': ('search_prowlarr','shared_tmdb','search_tmdb_endpoint','search_tvdb','search_anilist',
@@ -204,7 +205,7 @@ def setting_rows(manager, target, *, document=None, contract=None):
             continue
         inherited = target == 'caption_github' and not shared_github and version == 3
         status = ('匿名' if inherited and path[-1]=='github_token' and raw == '' else
-                  '显式设置' if raw is not _ABSENT else '继承共享设置' if inherited else '默认')
+                  '自定义' if raw is not _ABSENT else '继承共享设置' if inherited else '默认')
         value = raw
         if value is _ABSENT and inherited:
             value = _get(doc, ('features','caption','provider_defaults','github',path[-1]))

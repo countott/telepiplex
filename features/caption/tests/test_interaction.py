@@ -12,7 +12,7 @@ def test_candidates_follow_rename_layout_and_caption_callbacks():
     ], "0123456789abcdef")
     assert "1. 想见你 (Someday or One Day)\n   2019｜中国台湾｜剧集" in text
     assert "2. 想见你 (Someday or One Day)\n   2022｜中国大陆、中国台湾｜电影" in text
-    assert "点击作品按钮或回复编号" in text
+    assert "请选择作品或回复编号" in text
     assert details["keyboard"] == [
         [{"text": "1. 想见你", "callback_data": "caption:choose:0123456789ab:0"}],
         [{"text": "2. 想见你", "callback_data": "caption:choose:0123456789ab:1"}],

@@ -469,7 +469,7 @@ async def test_disable_after_uploaded_batch_retains_counts_source_credit_and_ref
     assert 'caption_disabled_after_partial' in result['warnings']
     assert feature._inventory_file_tree.await_count == 1
     note = _caption_completion_note({'event_payload': payload})
-    assert '新增 1，已存在 2' in note
+    assert '新增字幕 1 份 · 已有字幕 2 份' in note
     assert '字幕服务由 assrt.net 提供' in note
     assert attribution[0]['source_page'] in note
 
@@ -488,7 +488,7 @@ def test_failed_media_organization_keeps_successful_subtitle_attribution_in_term
     report = outcome['terminal_operation_report']
     assert report['state'] == 'failed'
     assert report['status_text'].startswith('目标冲突，媒体整理失败。')
-    assert '外挂字幕：新增 1' in report['status_text']
+    assert '新增字幕 1 份' in report['status_text']
     assert '字幕服务由 assrt.net 提供' in report['status_text']
     assert source_page in report['status_text']
 
@@ -531,7 +531,7 @@ async def _assert_caption_retained_after_processor_exit(error, expected_state):
         assert saved['result']['event_payload']['operation_id'] == 'caption-op'
         report = host.reports[-1]
         assert report['state'] == expected_state
-        assert '外挂字幕：新增 1，已存在 0' in report['status_text']
+        assert '保留新字幕 1 份' in report['status_text']
         assert '字幕服务由 assrt.net 提供' in report['status_text']
         assert source_page in report['status_text']
         assert report['status_text'] == saved['result']['message']
@@ -601,7 +601,7 @@ async def test_rollback_terminal_keeps_caption_credit_and_explains_retained_side
         report = feature._report_operation.call_args.kwargs
         assert report['state'] == state
         assert report['details']['caption_result'] == result
-        assert '已获取的外挂字幕保留。' in report['status_text']
+        assert '保留新字幕 1 份' in report['status_text']
         assert '字幕服务由 assrt.net 提供' in report['status_text']
         assert source_page in report['status_text']
 
@@ -801,8 +801,18 @@ async def test_retry_misses_and_unprocessed_episodes_once_after_organization(tmp
     jobs.update("retry", "completed", {"event_payload": saved})
     note = _caption_completion_note({"event_payload": saved})
     assert f"/caption resume {token}" in note
-    assert "未补齐 2 个" in note and "尚未处理 1 个" in note
-    rows = jobs.caption_results(token, 10, 1, 1)["rows"]
+    assert "3 个视频尚未补齐字幕" in note
+    assert note.count(token) == 1
+    assert "unavailable" not in note
+    finished = {"event_payload": saved, "organized": True, "cleanup_complete": True}
+    note = _caption_completion_note(finished)
+    assert f"查看并继续 /caption results {token}" in note
+    assert note.count(token) == 1
+    details = jobs.caption_results(token, 10, 1, 1)
+    assert details["can_resume"]
+    assert "继续" not in _caption_completion_note({**finished, "cleanup_complete": False})
+    assert token not in _caption_completion_note(finished, cancelled=True)
+    rows = details["rows"]
     assert [r["status"] for r in rows] == ["unavailable", "no_match", "pending", "completed"]
     assert len({r["video_path"] for r in rows}) == 4
     feature._storage_value = AsyncMock(return_value={"file_id": "root", "is_dir": True})

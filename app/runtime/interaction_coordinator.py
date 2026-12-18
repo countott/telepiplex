@@ -2436,7 +2436,7 @@ class InteractionCoordinator:
                             "handoff_error_code": normalized_error,
                         })
                         status_text = (
-                            f"{operation.status_text}\n任务交接失败，需要手动检查。"
+                            f"{operation.status_text}\n未能启动下一步。请先检查已下载的文件和模块状态。"
                         )[:4096]
                         self._connection.execute(
                             "UPDATE operations SET state = 'failed', stage = ?, "
@@ -3355,9 +3355,15 @@ class InteractionCoordinator:
                     details = dict(current.details)
                     details["interrupted_at_stage"] = current.stage
                     details["manual_check_required"] = True
-                    status_text = (
-                        f"{current.status_text}\n执行器未恢复，任务已中断。"
-                    )[:4096]
+                    status_text = {
+                        "download": "下载中断，请先查看 115 离线任务。",
+                        "rename": "整理中断，请先核对原目录和目标目录。",
+                        "caption": "字幕任务中断，已保存的字幕会保留。",
+                        "search": ("提交结果未知，请先查看 115 离线任务。"
+                                   if current.stage in {"submitting_download", "resolving_release"}
+                                   else "搜索中断，请用 /s 重试。"),
+                        "sync": "任务中断，请先查看 Plex。",
+                    }.get(current.plugin_id, "任务已中断，请用 /plugin 查看模块状态。")
                     now = time.time()
                     self._connection.execute(
                         "UPDATE operations SET state = 'interrupted', status_text = ?, "

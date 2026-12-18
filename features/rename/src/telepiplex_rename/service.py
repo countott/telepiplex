@@ -76,60 +76,74 @@ def _attach_recovered_context(payload, resolved):
         payload.pop("subtitle_context", None)
 
 
-def _pending_ranges(items):
-    coords = sorted({c for item in items if (c := episode_coordinates(item.get("name", "")))[0] is not None})
-    ranges = []
-    for season, episode in coords:
-        if ranges and ranges[-1][0] == season and ranges[-1][2] + 1 == episode:
-            ranges[-1][2] = episode
-        else:
-            ranges.append([season, episode, episode])
-    return "、".join(f"S{s:02}E{a:02}" + (f"–E{b:02}" if b != a else "")
-                    for s, a, b in ranges) or "、".join(item.get("name", "") for item in items)
+def _pending_range(items):
+    # Only compress a complete, consecutive sequence. The detail page lists mixed files.
+    coords = [episode_coordinates(item.get("name", "")) for item in items]
+    if not coords or any(s is None or e is None for s, e in coords):
+        return ""
+    season, start = min(coords)
+    end = start + len(coords) - 1
+    if set(coords) != {(season, ep) for ep in range(start, end + 1)}:
+        return ""
+    return f"S{season:02}E{start:02}" + (f"–E{end:02}" if start != end else "")
 
 
-def _caption_completion_note(outcome):
+def _caption_completion_note(outcome, *, cancelled=False):
     result = (outcome.get("event_payload") or {}).get("caption_result") or {}
     if not result:
         return ""
-    retained = int(result.get("retained_count") or 0)
-    if result.get("status") == "disabled":
-        return f"\n沿用包内字幕 {retained} 份。" if retained else ""
-    prefix = f"沿用包内字幕 {retained} 份，" if retained else ""
-    text = f"\n外挂字幕：{prefix}新增 {int(result.get('added_count') or 0)}，已存在 {int(result.get('existing_count') or 0)}。"
-    if retried := result.get("retried_count"):
-        text += f"\n{retried} 项检索遇到来源临时故障，已自动重试一次。"
-    if result.get("status") != "completed" and not (result.get("retry") or result.get("pending")):
-        text += "部分字幕未找到、未通过检查或来源不可用。"
-    if "caption_upgrade_required" in result.get("warnings", []):
-        text += "\n请更新 Caption 后再补字幕。"
+    lines, counts = [], []
+    if retained := result.get("retained_count"):
+        counts.append(f"沿用包内字幕 {retained} 份")
+    if added := result.get("added_count"):
+        counts.append(f"保留新字幕 {added} 份" if cancelled else f"新增字幕 {added} 份")
+    if existing := result.get("existing_count"):
+        counts.append(f"已有字幕 {existing} 份")
+    if counts:
+        lines.append(" · ".join(counts))
+
+    # A video can appear in both retry and issue_counts. Describe it only once.
+    issues = result.get("issue_counts") or {}
+    pending = len(result.get("pending") or [])
+    retry = len(result.get("retry") or [])
+    if "caption_upgrade_required" in (result.get("warnings") or ()):
+        lines.append("请在 /plugin 更新外挂字幕模块后再试。")
+    elif issues or pending or retry:
+        missing = max(sum(issues.values()), retry) + pending
+        if set(issues) == {"target_conflict"} and not pending:
+            lines.append(f"{missing} 份字幕与现有文件重名，未覆盖。")
+        elif set(issues) == {"no_match"} and not pending:
+            lines.append(f"{missing} 个视频没找到匹配字幕。")
+        elif pending == missing and (episodes := _pending_range(result["pending"])):
+            lines.append(f"{episodes} 尚未补字幕。")
+        else:
+            lines.append(f"{missing} 个视频尚未补齐字幕。")
+    elif result.get("status") not in {"completed", "disabled"} and not result.get("review_count"):
+        lines.append("字幕未补齐。")
     if result.get("review_count"):
-        text += f"\n有 {result['review_count']} 份字幕无法确认归属，已原位保留。"
+        lines.append(f"{result['review_count']} 份字幕归属不明，留在原处。")
     if result.get("ignored_new_files"):
-        text += f"\n复扫发现 {result['ignored_new_files']} 个未登记的新项目，已原位保留。"
-    if result.get("retry"):
-        text += f"\n已检查但未补齐 {len(result['retry'])} 个。"
-    if result.get("pending"):
-        text += f"\n尚未处理 {len(result['pending'])} 个：{_pending_ranges(result['pending'])[:450]}"
-    if result.get("resume"):
-        text += f"\n继续补字幕 /caption resume {result['resume']}"
-    if result.get("results_id"):
-        text += f"\n查看逐项结果 /caption results {result['results_id']}"
-    if result.get("issue_counts"):
-        labels = {"no_match": "未找到合格字幕", "unavailable": "来源暂时不可用",
-                  "no_eligible_sources": "没有可用来源", "original_language_unknown": "原始语言未确认",
-                  "metadata_required": "作品待确认", "failed": "处理失败"}
-        text += "\n" + "、".join(f"{labels.get(code, code)} × {count}"
-                                 for code, count in result["issue_counts"].items())[:360]
+        lines.append(f"{result['ignored_new_files']} 个新增文件留在原目录。")
+
+    # The results page has its own resume button for mixed batches.
+    token = result.get("results_id") if not cancelled else None
+    can_resume = not cancelled and outcome.get("organized", True) and outcome.get("cleanup_complete", True)
+    resume = result.get("resume") if can_resume else None
+    if resume and token == resume and len(result.get("items") or []) > 1 and outcome.get("organized"):
+        lines.append(f"查看并继续 /caption results {token}")
+    elif resume:
+        lines.append(f"继续 /caption resume {resume}")
+    elif token and (issues or pending or retry or result.get("status") == "partial"):
+        lines.append(f"明细 /caption results {token}")
     for source in result.get("attribution") or []:
         if source.get("provider") == "assrt":
-            text += "\n字幕服务由 assrt.net 提供"
-        else:
-            text += "\n字幕来源：" + str(source.get("provider") or "未知")
+            lines.append("字幕服务由 assrt.net 提供")
+        elif provider := source.get("provider"):
+            lines.append(f"字幕来源：{provider}")
         url = str(source.get("source_page") or "")
         if url.startswith("https://") and "\n" not in url:
-            text += "\n" + url[:300]
-    return text
+            lines.append(url[:300])
+    return "\n" + "\n".join(lines) if lines else ""
 
 
 def _retain_caption_terminal_context(outcome, payload, operation_id):
@@ -139,17 +153,17 @@ def _retain_caption_terminal_context(outcome, payload, operation_id):
             "operation_id": operation_id,
             "caption_result": deepcopy(result),
         })
-        outcome["message"] += _caption_completion_note(outcome)
+        outcome["message"] += _caption_completion_note(outcome, cancelled=True)
 
 
 _STORAGE_STAGES = {
-    "get_file_info": ("conflict_validation", "正在验证目标文件冲突。"),
-    "get_file_info_batch": ("conflict_validation", "正在批量验证文件身份与目标冲突。"),
-    "get_file_info_by_id": ("planning", "正在读取文件身份。"),
-    "get_file_list": ("planning", "正在构建整理计划。"),
-    "get_file_tree": ("planning", "正在读取媒体文件树。"),
-    "get_files_from_dir": ("planning", "正在构建整理计划。"),
-    "is_directory": ("planning", "正在验证目录结构。"),
+    "get_file_info": ("conflict_validation", "正在检查目标目录是否有同名文件…"),
+    "get_file_info_batch": ("conflict_validation", "正在核对文件并检查重名…"),
+    "get_file_info_by_id": ("planning", "正在核对文件信息…"),
+    "get_file_list": ("planning", "正在确定文件名和保存位置…"),
+    "get_file_tree": ("planning", "正在读取目录和文件…"),
+    "get_files_from_dir": ("planning", "正在确定文件名和保存位置…"),
+    "is_directory": ("planning", "正在检查目录结构…"),
     "create_directory": ("directory_preparation", "正在准备目标目录。"),
     "create_dir_recursive": ("directory_preparation", "正在准备目标目录。"),
     "rename": ("rename", "正在重命名媒体文件。"),
@@ -179,24 +193,25 @@ def _inventory_completion_text(
     file_counts: dict,
     partial: int = 0,
 ) -> str:
-    finished = int(success) + int(partial)
-    lines = [
-        f"补整理完成：作品 {finished}/{total}",
-        (
-            f"媒体文件：{file_counts['media_files_total']}｜"
-            f"已整理：{file_counts['organized_files']}｜"
-            f"已规范：{file_counts['canonical_no_ops']}"
-        ),
-    ]
-    kept = int(file_counts.get("kept_unresolved") or 0)
-    if kept:
-        lines.append(f"无法确认：{kept}（保留在原目录）")
-    conflicts = int(file_counts.get("target_conflicts") or 0)
-    if conflicts:
-        lines.append(f"目标重名：{conflicts}（保留原文件）")
-    failed_files = int(file_counts.get("failed_files") or 0)
-    if failed or failed_files:
-        lines.append(f"失败：作品 {failed}｜文件 {failed_files}")
+    if success == total and not partial and not failed:
+        if (
+            file_counts.get("organized_files")
+            and file_counts["organized_files"] == file_counts.get("media_files_total")
+            and not (file_counts.get("target_conflicts") or file_counts.get("failed_files"))
+        ):
+            return f"已整理 {total} 部作品。"
+        return _file_result_summary(file_counts) or f"已整理 {total} 部作品。"
+
+    lines = []
+    if failed:
+        lines.append(f"{failed} 部作品未能整理。")
+    summary = _file_result_summary(file_counts)
+    if summary:
+        lines.append(summary)
+    elif partial:
+        lines.append(f"{partial} 部作品只整理了部分文件。")
+    if failed and not file_counts.get("failed_files"):
+        lines.append("核对文件后用 /rename 重扫。")
     return "\n".join(lines)
 
 
@@ -207,38 +222,41 @@ def _inventory_ready_text(
     media_files: int,
     kept_unresolved: int,
 ) -> str:
-    return "\n".join((
-        f"{root_name or '所选目录'}扫描完成。",
-        f"可整理作品：{int(ready_groups)}",
-        f"媒体文件：{int(media_files)}",
-        f"无法确认：{int(kept_unresolved)}（保留在原目录）",
-    ))
+    lines = [f"{root_name or '所选目录'} · {media_files} 个媒体文件"]
+    if kept_unresolved:
+        lines.append(f"无法确认 {kept_unresolved} 个，保留在原目录。")
+    if ready_groups:
+        lines.append(f"将为 {ready_groups} 部作品改名并移动文件。")
+    elif media_files:
+        lines.append("没有可整理的作品，请核对文件名。")
+    else:
+        lines[0] = f"{root_name or '所选目录'} · 没有媒体文件"
+    return "\n".join(lines)
 
 
 def _organization_status_text(
     media_file_count: int,
     progress_phase: int = 0,
-    *,
-    completed: bool = False,
-    folder_name: str = "",
-    kept_unresolved: int = 0,
 ) -> str:
-    if completed:
-        text = f"已整理：{folder_name or '目标目录'}"
-        if kept_unresolved:
-            text += (
-                f"\n另有 {int(kept_unresolved)} 个文件无法确认，"
-                "保留在原目录。"
-            )
-        return text
     if int(media_file_count) <= 1:
         return "正在整理"
     completed_cells = max(0, min(3, int(progress_phase)))
     return "正在整理\n" + "▰" * completed_cells + "▱" * (3 - completed_cells)
 
 
-def _organization_folder_name(final_path: str) -> str:
-    return PurePosixPath(str(final_path or "").rstrip("/")).name
+def _organization_report(outcome):
+    files = outcome.get("file_results") or {}
+    path = str(outcome.get("final_path") or "")
+    text = _file_result_summary(files, path=path) if files else ""
+    if not text:
+        if outcome.get("organized"):
+            text = f"已整理到 {path}" if path else "已整理。"
+        else:
+            text = outcome.get("message") or "整理未完成，请核对原目录和目标目录。"
+    if outcome.get("cleanup_complete") is False and not files.get("cleanup"):
+        text += "\n原目录尚未清理。"
+    note = _caption_completion_note(outcome)
+    return text if text.endswith(note) else text + note
 
 
 def _visible_video_file_count(file_tree) -> int:
@@ -645,8 +663,8 @@ class RenameFeature:
                 or event_payload.get("_inventory_batch_id")
             ):
                 outcome["message"] = (
-                    "存量整理批次在 Feature 重启时中断；"
-                    "请重新执行 /rename 扫描，当前项可安全重试。"
+                    "模块重启，整理已中断。"
+                    "请发送 /rename 重新扫描。"
                 )
                 if self.jobs:
                     self.jobs.update(job["job_id"], "failed", outcome)
@@ -748,21 +766,21 @@ class RenameFeature:
     def _inventory_menu(self, request: dict) -> dict:
         if request.get("args"):
             return {
-                "actions": [{"kind": "send_message", "text": "用法：/rename"}],
+                "actions": [{"kind": "send_message", "text": "直接发送 /rename 选目录。"}],
             }
         roots = self._inventory_roots()
         if not roots:
             return {
                 "actions": [{
                     "kind": "send_message",
-                    "text": "没有可扫描的目录。",
+                    "text": "没有可扫描的目录。请在 /config 的“115 目录与用途”中设置分类目录或额外扫描目录。",
                 }],
             }
         operation = self._new_operation(
             request,
             state="awaiting_input",
             stage="inventory_root_selection",
-            status_text="选择要扫描的目录。",
+            status_text="选择 115 目录。先扫描，确认后整理。",
             control="exit",
             kind="inventory",
         )
@@ -783,7 +801,7 @@ class RenameFeature:
         return {
             "actions": [{
                 "kind": "send_message",
-                "text": "选择要扫描的目录：",
+                "text": "选择 115 目录。先扫描，确认后整理。",
                 "data": {"keyboard": keyboard},
             }],
             "session": {"state": "open"},
@@ -823,7 +841,7 @@ class RenameFeature:
                 "awaiting_metadata", "ready_metadata", "processing"
             }:
                 outcome = dict(current_job.get("result") or {})
-                outcome["message"] = "用户已退出存量媒体补整理。"
+                outcome["message"] = "已退出媒体整理。"
                 self.jobs.update(current_job_id, "cancelled", outcome)
             self.inventory_sessions.pop(owner, None)
             terminal = self._advance_operation(
@@ -862,7 +880,7 @@ class RenameFeature:
                 operation_id,
                 state="running",
                 stage="inventory_scan",
-                status_text="正在扫描。",
+                status_text="正在扫描 115 目录…",
                 control="cancel",
             )
             task = self.runtime.spawn(
@@ -899,7 +917,7 @@ class RenameFeature:
                 operation_id,
                 state="running",
                 stage="inventory_batch",
-                status_text=f"正在补整理：0/{len(pending)}",
+                status_text=f"正在整理作品 0/{len(pending)}",
                 control="cancel",
                 details={
                     "total": len(pending),
@@ -1229,7 +1247,7 @@ class RenameFeature:
             keyboard = []
             if counts["pending"]:
                 keyboard.append([{
-                    "text": f"开始补整理（{counts['pending']}）",
+                    "text": f"开始整理（{counts['pending']} 部）",
                     "callback_data": "rename:inventory:confirm",
                 }])
             keyboard.append([{
@@ -1268,7 +1286,7 @@ class RenameFeature:
                 operation_id,
                 state="failed",
                 stage="inventory_scan",
-                status_text="扫描失败，请重试。",
+                status_text="扫描失败。请检查 115 授权和目录访问权限，再发送 /rename。",
                 control="",
                 details={"counts": counts},
             )
@@ -1342,7 +1360,7 @@ class RenameFeature:
                     operation_id,
                     state="running",
                     stage="inventory_batch",
-                    status_text=f"正在补整理第 {index + 1}/{len(pending)} 部作品（已完成 {index} 部）",
+                    status_text=f"整理中 · {index + 1}/{len(pending)} 部",
                     control="cancel",
                     details={
                         "total": len(pending),
@@ -1467,7 +1485,7 @@ class RenameFeature:
                 operation_id,
                 state="cancelled",
                 stage="inventory_batch",
-                status_text="补整理已停止；已完成变更保留。",
+                status_text="整理已停止，已完成的改动保留。",
                 control="",
             )
         except Exception as exc:
@@ -1476,7 +1494,7 @@ class RenameFeature:
                 operation_id,
                 state="failed",
                 stage="inventory_batch",
-                status_text="补整理失败，请重新扫描。",
+                status_text="整理中断。请先核对目录中的文件，再发送 /rename 重新扫描。",
                 control="",
                 details={"manual_check_required": True},
             )
@@ -1554,7 +1572,7 @@ class RenameFeature:
             operation_id,
             state="running",
             stage="metadata_resolution",
-            status_text="正在确认媒体身份",
+            status_text="正在核对作品信息…",
             control="cancel",
             details={},
         )
@@ -1661,7 +1679,7 @@ class RenameFeature:
                 state="running",
                 stage="inventory_batch" if is_inventory else "organizing",
                 status_text=(
-                    "正在补整理。"
+                    "正在整理文件…"
                     if is_inventory
                     else _organization_status_text(
                         _visible_video_file_count(
@@ -1694,7 +1712,7 @@ class RenameFeature:
         except (asyncio.CancelledError, OperationCancelled):
             cancelled = {
                 **outcome,
-                "message": "用户已取消媒体候选确认。",
+                "message": "已取消作品选择。",
             }
             if self.jobs:
                 self.jobs.update(job_id, "cancelled", cancelled)
@@ -1702,7 +1720,7 @@ class RenameFeature:
                 operation_id,
                 state="cancelled",
                 stage="metadata_resolution",
-                status_text="已取消身份确认。文件未移动。",
+                status_text="已取消作品选择。文件未移动。",
                 control="",
                 details={},
             )
@@ -1723,7 +1741,7 @@ class RenameFeature:
                     state="awaiting_input",
                     stage="metadata_confirmation",
                     status_text=(
-                        "媒体来源暂时不可用，可重新选择候选重试。\n"
+                        "读取失败，请重选作品。\n"
                         + text
                     ),
                     control="exit",
@@ -1747,9 +1765,9 @@ class RenameFeature:
                 state="failed",
                 stage="metadata_resolution",
                 status_text=(
-                    "身份确认已过期，请重新扫描。"
+                    "作品选择已过期。请发送 /rename 重新扫描。"
                     if expired
-                    else "身份确认失败，请重新扫描。"
+                    else "无法确认作品。请核对文件名后发送 /rename 重新扫描。"
                 ),
                 control="",
                 details={"error_code": code},
@@ -1757,7 +1775,7 @@ class RenameFeature:
 
     @staticmethod
     def _metadata_confirmation_view(job_id: str, outcome: dict) -> tuple[str, dict]:
-        lines = ["请选择文件树对应的作品："]
+        lines = ["选择作品或回复编号"]
         keyboard = []
         poster_items = []
         callback_token = str(
@@ -1921,14 +1939,14 @@ class RenameFeature:
                 "actions": [{
                     "kind": "send_message",
                     "text": (
-                        "请点击当前 rename 存量整理面板中的按钮，"
-                        "或直接回复候选编号。"
+                        "请使用最新整理消息中的按钮。"
+                        "选择作品时也可回复编号。"
                     ),
                 }],
                 "session": {"state": "open"},
             }
         return {
-            "actions": [{"kind": "send_message", "text": "配置会话已失效，请重新开始。"}],
+            "actions": [{"kind": "send_message", "text": "操作已过期。请发送 /rename 重新扫描。"}],
             "session": {"state": "close"},
         }
 
@@ -2029,7 +2047,7 @@ class RenameFeature:
                     payload.get("download_root") or payload.get("final_path") or ""
                 ),
                 "message": (
-                    "⚠️ 整理进程在完成前中断，已停止自动重放，请人工检查。"
+                    "整理已中断，请核对原目录和目标目录。"
                 ),
                 "user_id": int(payload.get("user_id") or 0),
                 "job_id": job_id,
@@ -2064,7 +2082,7 @@ class RenameFeature:
                             payload.get("download_root")
                             or payload.get("final_path") or ""
                         ),
-                        "message": "Host 已结束协调任务，未开始媒体文件变更。",
+                        "message": "任务已结束，未修改媒体文件。",
                         "user_id": int(payload.get("user_id") or 0),
                         "job_id": job_id,
                     })
@@ -2393,7 +2411,7 @@ class RenameFeature:
                                             + r"\.(?:srt|ssa|ass|vtt)", PurePosixPath(path).name)
                         or (receipt.get("size") and str(node.get("size")) != str(receipt["size"]))
                         or (receipt.get("sha1") and receipt["sha1"].lower() != str(node.get("sha1") or node.get("file_sha1") or "").lower())):
-                    raise FeatureError("media_changed", "补字幕后文件身份变化，已停止整理。")
+                    raise FeatureError("media_changed", "补字幕后文件发生变化，已停止整理。请核对原目录。")
                 node.update(bundled_video_id=owner["file_id"], language_code=receipt["language"])
             filtered = frozen_caption_tree(event.file_tree, tree, placed)
             if len(filtered) != len(tree):
@@ -2836,7 +2854,7 @@ class RenameFeature:
                 "final_path": event.final_path if event else str(
                     payload.get("final_path") or ""
                 ),
-                "message": "整理已停止；已完成变更保留。",
+                "message": "整理已停止，已完成的改动保留。",
                 "user_id": user_id,
                 "job_id": job_id,
             }
@@ -2860,7 +2878,7 @@ class RenameFeature:
                 outcome = {
                     "organized": False,
                     "final_path": str(payload.get("final_path") or ""),
-                    "message": "Host 已结束协调任务，未开始媒体文件变更。",
+                    "message": "任务已结束，未修改媒体文件。",
                     "user_id": user_id,
                     "job_id": job_id,
                 }
@@ -2893,11 +2911,11 @@ class RenameFeature:
                 "stopped_at": stopped_at,
             }
             if error_code in {"download_tree_incomplete", "unsupported_file_tree_transport"}:
-                error_message = "文件树完整性或传输格式检查未通过，未改名或移动文件。"
+                error_message = "文件列表不全，未移动文件。请用 /rename 重扫。"
             elif stopped_at == "metadata_resolution":
-                error_message = "无法确认媒体身份，未移动文件。"
+                error_message = "无法确认作品，未移动文件。请核对片名、年份和季集。"
             else:
-                error_message = "整理失败，部分变更可能已完成，请检查目录。"
+                error_message = "整理中断，部分文件可能已移动。请核对目录。"
             outcome = {
                 "organized": False,
                 "final_path": event.final_path if event else str(
@@ -2990,25 +3008,7 @@ class RenameFeature:
         organized = facts["organized"]
         media_metadata = (outcome.get("event_payload") or {}).get("media_metadata") or {}
         is_series = (media_metadata.get("identity") or {}).get("media_type") == "series"
-        file_results = dict(outcome.get("file_results") or {})
-        terminal_text = _organization_status_text(
-            int(file_results.get("media_files_total") or 0),
-            completed=True,
-            folder_name=_organization_folder_name(
-                str(outcome.get("final_path") or "")
-            ),
-            kept_unresolved=int(file_results.get("kept_unresolved") or 0),
-        )
-        if organized and not facts["cleanup_complete"]:
-            terminal_text = (
-                "已整理，但源目录清理未完成。\n"
-                f"目标目录：{outcome.get('final_path') or ''}"
-            )
-        if not (complete or organized):
-            terminal_text = outcome.get("message") or "媒体整理未满足完整成功条件。"
-        elif file_results:
-            terminal_text += "\n" + _file_result_summary(file_results)
-        terminal_text += _caption_completion_note(outcome)
+        terminal_text = _organization_report(outcome)
         terminal_report = self._advance_operation(
             operation_id,
             state="completed" if complete else "failed",
@@ -3046,8 +3046,7 @@ class RenameFeature:
         quarantined.update({
             "terminal_recovery_required": True,
             "message": (
-                "持久化整理结果缺少终态协调凭据；"
-                "为避免在文件变更后生成新 revision，已停止自动重放。"
+                "无法确认上次的整理结果，请核对原目录和目标目录。"
             ),
         })
         if self.jobs:
@@ -3170,27 +3169,10 @@ class RenameFeature:
             and not outcome.get("terminal_operation_report")
             and not outcome.get("inventory_batch_id")
         ):
-            file_results = dict(outcome.get("file_results") or {})
-            text = (
-                _organization_status_text(
-                    int(file_results.get("media_files_total") or 0),
-                    completed=True,
-                    folder_name=_organization_folder_name(
-                        str(outcome.get("final_path") or "")
-                    ),
-                    kept_unresolved=int(
-                        file_results.get("kept_unresolved") or 0
-                    ),
-                )
-                if outcome.get("organized")
-                else str(outcome.get("message") or "整理失败，请检查目录。")
-            )
             try:
-                if outcome.get("organized") and file_results:
-                    text += "\n" + _file_result_summary(file_results)
                 await self.host.notify_user(
                     int(outcome["user_id"]),
-                    text + _caption_completion_note(outcome),
+                    _organization_report(outcome),
                     idempotency_key=f"{job_id}:rename-notice",
                 )
             except Exception as exc:
@@ -3249,12 +3231,11 @@ class RenameFeature:
         text = str(presentation.get("text") or "").strip()
         if not text:
             return False
-        search_suffix = "已确认身份，开始搜索"
-        organize_suffix = "已确认身份，开始整理"
-        if text.endswith(search_suffix):
-            text = text[:-len(search_suffix)] + organize_suffix
-        elif not text.endswith(organize_suffix):
-            text = f"{text}\n{organize_suffix}"
+        # Older search versions included progress in the shared poster.
+        for suffix in ("已确认身份，开始搜索", "已确认身份，开始整理"):
+            text = text.removesuffix(suffix).rstrip()
+        if not text.endswith("开始整理"):
+            text = f"{text}\n开始整理"
         operation = self.operations.get(operation_id)
         if operation is None or operation.get("state") in {
             "completed", "cancelled", "rolled_back",
@@ -3286,7 +3267,7 @@ class RenameFeature:
                 break
             operation.update({
                 "state": "interrupted",
-                "status_text": "Host 未接受当前 Feature 的任务所有权。",
+                "status_text": "整理未启动。请先查看当前任务消息。",
                 "control": "",
                 "next_plugin_id": "",
             })
@@ -3326,7 +3307,7 @@ class RenameFeature:
                     _visible_video_file_count(payload.get("file_tree"))
                 )
                 if has_valid_metadata
-                else "正在确认媒体身份"
+                else "正在核对作品信息…"
             ),
             "control": "cancel",
             "revision": revision,
@@ -3356,7 +3337,7 @@ class RenameFeature:
             status_text=(
                 _organization_status_text(media_file_count)
                 if has_valid_metadata
-                else "正在确认媒体身份"
+                else "正在核对作品信息…"
             ),
             control="cancel",
             details={},
@@ -3441,7 +3422,7 @@ class RenameFeature:
                     "awaiting_metadata", "ready_metadata", "processing"
                 }:
                     outcome = dict(current_job.get("result") or {})
-                    outcome["message"] = "用户已退出存量媒体补整理。"
+                    outcome["message"] = "已退出媒体整理。"
                     self.jobs.update(current_job_id, "cancelled", outcome)
             terminal = self._advance_operation(
                 operation_id,
@@ -3465,7 +3446,7 @@ class RenameFeature:
                 operation_id,
                 state="rolling_back",
                 stage=operation.get("stage") or "rename",
-                status_text="正在回滚整理。",
+                status_text="正在恢复原文件名…",
                 control="",
             )
             forward_task = operation.get("task")
@@ -3529,17 +3510,15 @@ class RenameFeature:
         caption_result = (self.operations.get(operation_id) or {}).get("caption_result")
         if isinstance(caption_result, dict):
             outcome["caption_result"] = deepcopy(caption_result)
-        caption_note = _caption_completion_note({"event_payload": outcome})
-        if caption_note and int((caption_result or {}).get("added_count") or 0) > 0:
-            caption_note = "\n已获取的外挂字幕保留。" + caption_note
+        caption_note = _caption_completion_note({"event_payload": outcome}, cancelled=True)
         await self._report_operation(
             operation_id,
             state=outcome["state"],
             stage="rollback",
             status_text=(
-                "已取消并回滚全部可验证的重命名。"
+                "已取消整理，已核实的文件名已恢复。"
                 if outcome["state"] == "rolled_back"
-                else "回滚未能完整完成，请按剩余路径人工检查。"
+                else "部分文件未恢复原名，请核对目录。"
             ) + caption_note,
             control="",
             details=outcome,
@@ -3614,7 +3593,7 @@ class RenameFeature:
             operation = self.operations[operation_id]
             operation.update({
                 "state": "interrupted",
-                "status_text": "Host 未接受当前 Feature 的任务所有权。",
+                "status_text": "整理未启动。请先查看当前任务消息。",
                 "control": "",
                 "next_plugin_id": "",
             })
@@ -3718,7 +3697,7 @@ class RenameFeature:
         return PostDownloadResult(
             True,
             final_path=event.final_path,
-            message="无法确认媒体身份，文件保留在原目录。",
+            message="无法确认作品，文件保留在原目录。请核对片名和年份。",
             should_stop=True,
             metadata=event.metadata,
         )

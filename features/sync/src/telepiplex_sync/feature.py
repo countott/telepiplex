@@ -14,15 +14,12 @@ from .adapters.plex import PlexAdapter
 from .adapters.tmdb import TmdbAdapter
 from .config_wizard import SyncConfigWizard
 from .jobs import PlexJobRepository
-from .sync_service import LibrarySyncService, PlexOperationCancelled
+from .sync_service import JOB_STATUS, SELECTION_NAMES, LibrarySyncService, PlexOperationCancelled
 
 
 _PLEX_STAGE_TEXT = {
-    "scan_preparing": "Plex：正在入库\n▱▱▱",
-    "scanning": "Plex：正在入库\n▰▱▱",
-    "artwork": "Plex：正在入库\n▰▰▱",
-    "audio": "Plex：正在入库\n▰▰▰",
-    "subtitle": "Plex：正在入库\n▰▰▰",
+    "scan_preparing": "Plex 正在准备入库…",
+    **{stage: f"Plex {JOB_STATUS[stage]}…" for stage in ("scanning", "artwork", "audio", "subtitle")},
 }
 
 
@@ -103,7 +100,7 @@ class SyncFeature:
                 operation_id,
                 state="failed",
                 stage="scan_preparing",
-                status_text="Plex 入库启动失败。",
+                status_text="无法入库，请在 /config 核对 Plex 连接。",
                 control="",
             )
             raise
@@ -112,7 +109,7 @@ class SyncFeature:
                 operation_id,
                 state="failed",
                 stage="scan_preparing",
-                status_text="Plex 入库失败：媒体信息不完整。",
+                status_text="未能入库，请先核对作品信息。",
                 control="",
             )
             result = {"accepted": True, "state": "rejected"}
@@ -191,9 +188,9 @@ class SyncFeature:
                         state=terminal_state,
                         stage=terminal_state,
                         status_text=(
-                            "Plex 入库完成。"
+                            LibrarySyncService.format_job_summary(job)
                             if terminal_state == "completed"
-                            else "Plex 入库启动失败。"
+                            else "无法入库，请在 /config 核对 Plex 连接。"
                         ),
                         control="",
                     )
@@ -218,10 +215,10 @@ class SyncFeature:
         try:
             service = await self._ensure_service()
         except Exception:
-            return self._message(f"⚠️ Plex Feature 暂不可用：{self.service_error or 'configuration error'}")
+            return self._message("无法连接 Plex，请在 /config 核对连接设置。")
         if command == "scan":
             if request.get("args"):
-                return self._message("用法：/scan")
+                return self._message("发送 /scan 选择媒体库。")
             if isinstance(request.get("post_rename"), dict):
                 return await self._post_rename_scan(request, service)
             return await self._scan_menu(service)
@@ -234,18 +231,19 @@ class SyncFeature:
                 5,
             )
             if not jobs:
-                return self._message("当前没有 Plex 管理任务。")
-            lines = ["最近 Plex 任务："]
+                return self._message("暂无 Plex 入库任务。用 /scan 扫描媒体库。")
+            lines = ["最近的 Plex 入库任务"]
             lines.extend(
-                f"#{job['id']} {job['state']} {job['payload'].get('resource_name') or ''}"
+                f"#{job['id']} {JOB_STATUS.get(job['state'], '状态未知')} · {job['payload'].get('resource_name') or '未命名'}"
                 for job in jobs
             )
+            lines.append(f"查看详情 /sync {jobs[0]['id']}")
             return self._message("\n".join(lines))
         if not text.isdecimal():
-            return self._message("用法：/sync [Job ID]")
+            return self._message("用 /sync 查入库列表，/sync 12 查任务。")
         job = await asyncio.to_thread(service.get_job, int(text))
         if not job or not self._job_owned_by_request(job, request):
-            return self._message(f"⚠️ Plex 任务不存在：#{text}")
+            return self._message(f"当前对话没有任务 #{text}。用 /sync 查入库列表。")
         waiting = await asyncio.to_thread(
             service.pending_selection, job["id"]
         )
@@ -270,14 +268,14 @@ class SyncFeature:
             return await self._scan_callback(request, service, payload)
         if payload.startswith("choice:"):
             return await self._choice_callback(request, service, payload)
-        return self._message("⚠️ Plex callback 无效。")
+        return self._message("按钮已失效。用 /sync 查看任务。")
 
     async def message(self, request: dict) -> dict:
         if self.config_wizard.has_session(request):
             return self._decorate_config_result(
                 request, self.config_wizard.message(request)
             )
-        return self._message("⚠️ Plex 配置会话已失效。")
+        return self._message("设置已过期。请重新打开 /config。")
 
     async def _post_rename_scan(self, request, service):
         payload = request["post_rename"]
@@ -333,11 +331,12 @@ class SyncFeature:
             "callback_data": "sync:scan:cancel",
         })
         keyboard.append(navigation)
-        text = (
-            f"请选择要扫描的 Plex 媒体库（{page + 1}/{page_count}）："
-            if libraries
-            else "当前没有可扫描的 Plex 媒体库。"
-        )
+        if libraries:
+            text = "选择媒体库后立即提交 Plex 扫描。"
+            if page_count > 1:
+                text += f"（{page + 1}/{page_count}）"
+        else:
+            text = "没有可扫描的媒体库，请检查 Plex 权限。"
         action = {
             "kind": "edit_message" if edit else "send_message",
             "text": text,
@@ -358,7 +357,7 @@ class SyncFeature:
             try:
                 page = int(payload.rsplit(":", 1)[1])
             except (TypeError, ValueError):
-                return self._message("⚠️ Plex 扫描页码无效。")
+                return self._message("列表已变化。请重新发送 /scan。")
             return await self._scan_menu(service, page=page, edit=True)
 
         selected = payload.split(":", 1)[1]
@@ -378,7 +377,7 @@ class SyncFeature:
                 return {
                     "actions": [{
                         "kind": "edit_message",
-                        "text": "当前没有可扫描的 Plex 媒体库。",
+                        "text": "没有可扫描的媒体库，请检查 Plex 权限。",
                     }]
                 }
             library_ids = None
@@ -389,7 +388,7 @@ class SyncFeature:
                 return {
                     "actions": [{
                         "kind": "edit_message",
-                    "text": "媒体库列表已变化，请重新扫描。",
+                    "text": "媒体库列表已变化。请发送 /scan 重新选择。",
                     }]
                 }
             library_ids = [selected]
@@ -399,7 +398,7 @@ class SyncFeature:
             request,
             state="running",
             stage="scanning",
-            status_text=f"正在扫描：{target_text}",
+            status_text=f"正在提交 Plex 扫描 · {target_text}",
             control="cancel",
             kind="manual_scan",
         )
@@ -416,7 +415,7 @@ class SyncFeature:
         return {
             "actions": [{
                 "kind": "edit_message",
-                "text": f"正在扫描：{target_text}",
+                "text": f"正在提交 Plex 扫描 · {target_text}",
             }],
             "operation": operation,
         }
@@ -462,7 +461,7 @@ class SyncFeature:
                 operation_id,
                 state="failed",
                 stage="scanning",
-                status_text="扫描失败，请重试。",
+                status_text="提交结果未知，请先查看 Plex 扫描进度。",
                 control="",
             )
 
@@ -470,59 +469,46 @@ class SyncFeature:
     def _scan_summary(result):
         succeeded = list((result or {}).get("succeeded") or [])
         failed = list((result or {}).get("failed") or [])
-        lines = ["扫描完成。"]
-        if succeeded:
-            lines.append(
-                "已提交：" + "、".join(
-                    str(library.get("title") or library.get("id") or "")
-                    for library in succeeded
-                )
-            )
-        if failed:
-            lines.append(
-                "失败：" + "；".join(
-                    (
-                        str(library.get("title") or library.get("id") or "")
-                        + (
-                            f"（{library.get('error')}）"
-                            if library.get("error")
-                            else ""
-                        )
-                    )
-                    for library in failed
-                )
-            )
         if not succeeded and not failed:
-            lines.append("没有可扫描的媒体库。")
+            return "没有可扫描的媒体库，请检查 Plex 权限。"
+
+        def names(libraries):
+            return "、".join(str(lib.get("title") or lib.get("id") or "未命名媒体库") for lib in libraries)
+
+        lines = []
+        if succeeded:
+            lines.append(f"已向 Plex 提交扫描：{names(succeeded)}")
+        if failed:
+            lines.append(f"提交失败：{names(failed)}。用 /scan 重试。")
         return "\n".join(lines)
 
     async def _choice_callback(self, request, service, payload):
         parts = payload.split(":")
         if len(parts) < 4:
-            return self._message("⚠️ Plex 选择已失效。")
+            return self._message("选择已失效。用 /sync 重新打开任务。")
         try:
             job_id = int(parts[1])
         except (TypeError, ValueError):
-            return self._message("⚠️ Plex 选择已失效。")
+            return self._message("选择已失效。用 /sync 重新打开任务。")
         selection_nonce = str(parts[2] or "")
         if not selection_nonce:
-            return self._message("⚠️ Plex 选择已失效。")
+            return self._message("选择已失效。用 /sync 重新打开任务。")
         job = await asyncio.to_thread(service.get_job, job_id)
         if not job or not self._job_owned_by_request(job, request):
-            return self._message("⚠️ Plex 选择已失效。")
+            return self._message("选择已失效。用 /sync 重新打开任务。")
         waiting = await asyncio.to_thread(
             service.pending_selection,
             job_id,
             selection_nonce=selection_nonce,
         )
         if not waiting:
-            return self._message("⚠️ Plex 选择已失效。")
+            return self._message("选择已失效。用 /sync 重新打开任务。")
         operation = self._selection_operation(request, job, waiting)
         operation_id = operation["operation_id"]
         action = parts[3]
         candidates = list(waiting.get("candidates") or [])
         if not candidates:
-            return self._message("⚠️ Plex 当前没有可选候选。")
+            return self._message("当前没有可选项。请发送 /sync 查看任务状态。")
 
         if action in {"prev", "next"} and len(parts) == 4:
             current = int(waiting.get("candidate_index") or 0)
@@ -554,19 +540,19 @@ class SyncFeature:
             }
 
         if action != "pick" or len(parts) != 5:
-            return self._message("⚠️ Plex 选择已失效。")
+            return self._message("选择已失效。用 /sync 重新打开任务。")
         try:
             index = int(parts[4])
         except (TypeError, ValueError):
-            return self._message("⚠️ Plex 选择已失效。")
+            return self._message("选择已失效。用 /sync 重新打开任务。")
         if index < 0 or index >= len(candidates):
-            return self._message("⚠️ Plex 选择已失效。")
+            return self._message("选择已失效。用 /sync 重新打开任务。")
 
         view = self._advance_operation(
             operation_id,
             state="running",
             stage=str(waiting["kind"]),
-            status_text="已确认选择，继续入库。",
+            status_text="正在继续入库…",
             control="cancel",
             details={"job_id": job_id},
         )
@@ -590,7 +576,7 @@ class SyncFeature:
                 if str(waiting.get("kind") or "") == "artwork"
                 else "edit_message"
             ),
-            "text": "已确认选择，继续入库。",
+            "text": "正在继续入库…",
         }
         if progress["kind"] == "edit_photo":
             progress["data"] = {
@@ -627,11 +613,6 @@ class SyncFeature:
 
     @staticmethod
     def _selection_text(job, waiting):
-        kind_labels = {
-            "artwork": "海报",
-            "audio": "音轨",
-            "subtitle": "字幕",
-        }
         kind = str(waiting.get("kind") or "")
         candidates = list(waiting.get("candidates") or [])
         index = min(
@@ -640,17 +621,17 @@ class SyncFeature:
         )
         name = (
             (job.get("payload") or {}).get("resource_name")
-            or f"Job {job.get('id')}"
+            or f"Plex 任务 #{job.get('id')}"
         )
         if candidates and kind == "artwork":
-            position = f"（{index + 1}/{len(candidates)}）"
+            position = f"（{index + 1}/{len(candidates)}）" if len(candidates) > 1 else ""
         elif candidates:
             page_count = max((len(candidates) + 7) // 8, 1)
             page = min(index // 8, page_count - 1)
-            position = f"（第 {page + 1}/{page_count} 页）"
+            position = f"（{page + 1}/{page_count}）" if page_count > 1 else ""
         else:
             position = ""
-        return f"{name}\n选择{kind_labels.get(kind, '候选')}{position}。"
+        return f"{name}\n选择{SELECTION_NAMES.get(kind, '选项')}{position}"
 
     def _selection_details(self, job, waiting):
         action = self._selection_action(job, waiting)
@@ -822,7 +803,7 @@ class SyncFeature:
                     (self.operations.get(operation_id) or {}).get("stage")
                     or "selection"
                 ),
-                status_text="选择确认失败，请重试。",
+                status_text="选择未保存，请用 /sync 重试。",
                 control="",
             )
 
@@ -922,7 +903,7 @@ class SyncFeature:
                     (self.operations.get(operation_id) or {}).get("stage")
                     or "scan_preparing"
                 ),
-                status_text="Plex 入库失败，请检查 Plex。",
+                status_text="Plex 入库失败。请检查 Plex 连接和媒体库路径。",
                 control="",
             )
         finally:
@@ -1002,7 +983,7 @@ class SyncFeature:
                 raise
             operation.update({
                 "state": "interrupted",
-                "status_text": "Host 已结束协调任务，未开始 Plex 操作。",
+                "status_text": "未对 Plex 做出更改。",
                 "control": "",
             })
             operation["ownership_pending"] = False
@@ -1011,7 +992,7 @@ class SyncFeature:
         if not isinstance(response, dict) or response.get("accepted") is not True:
             operation.update({
                 "state": "interrupted",
-                "status_text": "Host 已结束协调任务，未开始 Plex 操作。",
+                "status_text": "未对 Plex 做出更改。",
                 "control": "",
             })
         operation["ownership_pending"] = False
@@ -1092,7 +1073,9 @@ class SyncFeature:
             operation_id,
             state="completed",
             stage="completed",
-            status_text="Plex 入库完成。",
+            status_text=(LibrarySyncService.format_job_summary(results[0])
+                         if len(results) == 1 and results[0].get("state") == "completed"
+                         else "Plex 入库完成。"),
             control="",
             details={"completed_effects": list(_PLEX_STAGE_TEXT)},
         )
@@ -1119,16 +1102,15 @@ class SyncFeature:
             operation_id,
             state="cancelled",
             stage=operation.get("stage") or "cancelled",
-            status_text=self._cancelled_status(effects),
+            status_text=("已停止提交，Plex 可能仍在扫描。"
+                         if operation.get("kind") == "manual_scan" else self._cancelled_status(effects)),
             control="",
             details={"completed_effects": effects},
         )
 
     @staticmethod
     def _cancelled_status(effects=()):
-        return (
-            "Plex 入库已停止；已完成变更保留。"
-        )
+        return "Plex 入库已停止，之前的更改会保留。"
 
     def _is_cancelled(self, operation_id):
         operation = self.operations.get(operation_id)
@@ -1216,7 +1198,7 @@ class SyncFeature:
             operation_id,
             state="cancelling",
             stage=operation.get("stage") or "running",
-            status_text="正在取消 Plex 入库。",
+            status_text="正在停止 Plex 任务…",
             control="cancel",
             details=dict(operation.get("details") or {}),
         )
@@ -1236,7 +1218,7 @@ class SyncFeature:
     async def _cancel_owner_interaction(self, request, action):
         operation = self._operation_for_owner(self._owner_key(request))
         if operation is None:
-            return self._message("⚠️ Plex 交互已失效。")
+            return self._message("操作已失效。请使用最新任务消息中的按钮。")
         photo_url = str(
             (operation.get("details") or {}).get("photo_url") or ""
         )
@@ -1348,7 +1330,7 @@ class SyncFeature:
             operation = self.operations[operation_id]
             operation.update({
                 "state": "interrupted",
-                "status_text": "Host 未接受当前 Feature 的任务所有权。",
+                "status_text": "未能启动 Plex 任务。请查看当前任务消息。",
                 "control": "",
             })
             raise FeatureError(
@@ -1428,7 +1410,7 @@ class SyncFeature:
             "user_id": user_id,
             "state": "interrupted",
             "stage": str((job or {}).get("state") or "interrupted"),
-            "status_text": "Plex 入库已中断；已完成变更保留。",
+            "status_text": "Plex 入库中断，之前的更改会保留。",
             "control": "",
             "revision": revision,
             "details": {
@@ -1447,7 +1429,7 @@ class SyncFeature:
         if not user_id or self.loop is None:
             return False
         if confirmation:
-            message += f"\n请使用 /sync 查看任务 #{confirmation.get('job_id')} 并人工确认。"
+            message += f"\n发送 /sync {confirmation.get('job_id')} 继续选择。"
         future = asyncio.run_coroutine_threadsafe(
             self.host.notify_user(int(user_id), str(message)),
             self.loop,

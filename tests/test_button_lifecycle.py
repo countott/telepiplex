@@ -195,12 +195,12 @@ class ButtonLifecycleTest(unittest.IsolatedAsyncioTestCase):
         started, release = asyncio.Event(), asyncio.Event()
 
         async def edit(**kwargs):
-            if "正在处理任务控制" in kwargs.get("text", ""):
+            if "正在处理请求" in kwargs.get("text", ""):
                 started.set()
                 await release.wait()
 
         async def dispatch(*args, **kwargs):
-            await started.wait()
+            await asyncio.wait_for(started.wait(), 1)
             return {"actions": [], "operation": self.fixture.report(
                 state="cancelled", status_text="已取消。", control="", revision=2,
                 segment={"role": "identity", "presentation_kind": "text"},

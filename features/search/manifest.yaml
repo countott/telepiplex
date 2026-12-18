@@ -1,6 +1,6 @@
 plugin_id: search
 name: search
-version: 2.17.0
+version: 2.17.1
 host_api: ">=1.11,<2.0"
 entry_point: telepiplex_search.runtime:main
 provides:
@@ -12,11 +12,11 @@ subscribes: []
 publishes: []
 commands:
   - name: search
-    description: 搜索片源
+    description: 按片名找片源
   - name: s
-    description: 搜索片源
+    description: 搜片名，可加年份或季集
   - name: pr
-    description: 原文搜索片源
+    description: 原文搜索，跳过作品确认
   - name: search_config
     description: 配置媒体搜索
 callbacks:

@@ -43,10 +43,8 @@ class IdentityPresentationTest(unittest.TestCase):
         self.assertEqual(first["photo_url"], "https://img.example/blossoms.jpg")
         self.assertEqual(
             first["text"],
-            "繁花 (Blossoms Shanghai)\n"
-            "2023｜中国大陆｜剧集｜全剧\n"
-            "来源：豆瓣、TVDB\n"
-            "已确认身份，开始搜索",
+            "繁花 (Blossoms Shanghai) 2023\n"
+            "剧集｜全剧｜中国大陆｜豆瓣、TVDB",
         )
         self.assertRegex(first["milestone_id"], r"^media-[0-9a-f]{24}$")
 
@@ -69,8 +67,7 @@ class IdentityPresentationTest(unittest.TestCase):
 
         self.assertEqual(result["title"], "Dune")
         self.assertEqual(result["title_status"], "latin_fallback")
-        self.assertIn("2021｜地区未知｜电影｜电影", result["text"])
-        self.assertIn("来源：豆瓣", result["text"])
+        self.assertEqual(result["text"], "Dune 2021\n电影｜豆瓣")
 
     def test_verified_chinese_title_is_marked_separately_from_display_fallback(self):
         from telepiplex_search.identity_presentation import (

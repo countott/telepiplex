@@ -1,7 +1,7 @@
 plugin_id: download
 config_write_mode: host_rpc_v1
 name: download
-version: 2.10.0
+version: 2.10.1
 host_api: ">=1.11,<2.0"
 entry_point: telepiplex_download.runtime:main
 provides:
@@ -18,9 +18,9 @@ publishes:
   - download.failed
 commands:
   - name: magnet
-    description: 投递磁力链接
+    description: 磁力下载到 115
   - name: m
-    description: 投递磁力链接
+    description: 磁力下载到 115
   - name: auth
     description: 配置 115 授权
   - name: q

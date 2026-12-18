@@ -20,6 +20,32 @@ from telepiplex_sync.sync_service import (
 ROOT = Path(__file__).resolve().parents[1]
 
 
+class PlexStatusTextTest(unittest.TestCase):
+    def test_each_job_state_reports_what_is_known(self):
+        for state, label in {
+            "queued": "等待入库", "scanning": "正在扫描", "artwork": "正在处理海报",
+            "audio": "正在处理音轨", "subtitle": "正在处理字幕",
+            "awaiting_selection": "等待你选择", "completed": "入库完成",
+            "cancelled": "已停止", "interrupted": "已中断", "failed": "入库失败",
+        }.items():
+            with self.subTest(state=state):
+                text = LibrarySyncService.format_job_summary({"state": state})
+                self.assertIn(label, text)
+                self.assertEqual("失败" in text, state == "failed")
+
+    def test_manual_scan_acknowledges_requests_without_claiming_completion(self):
+        movie, series = {"title": "电影"}, {"title": "剧集"}
+        for succeeded, failed in [([movie], []), ([], [series]), ([movie], [series]), ([], [])]:
+            with self.subTest(succeeded=succeeded, failed=failed):
+                text = SyncFeature._scan_summary({"succeeded": succeeded, "failed": failed})
+                self.assertNotIn("扫描完成", text)
+                self.assertEqual("已向 Plex 提交扫描：电影" in text, bool(succeeded))
+                self.assertEqual(text.count("提交失败"), int(bool(failed)))
+                self.assertEqual(len(text.splitlines()), max(1, int(bool(succeeded)) + int(bool(failed))))
+                self.assertEqual("/scan" in text, bool(failed))
+                self.assertEqual("没有可扫描" in text, not (succeeded or failed))
+
+
 class FakeHost:
     def __init__(self):
         self.notifications = []
@@ -309,7 +335,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
         first = persisted["step_results"]["subtitle"]["targets"]["first"]
         self.assertTrue((first.get("parts") or [first])[0]["changed"])
         self.assertEqual(self.feature.operations[operation_id]["state"], "cancelled")
-        self.assertIn("已完成变更保留", self.feature.operations[operation_id]["status_text"])
+        self.assertIn("之前的更改会保留", self.feature.operations[operation_id]["status_text"])
 
     async def test_cancellation_at_waiting_transition_finalizes_job_and_keeps_completed_jobs(self):
         from copy import deepcopy
@@ -532,7 +558,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
             }})
 
         self.assertEqual(host.reports[-1]["state"], "failed")
-        self.assertEqual(host.reports[-1]["status_text"], "Plex 入库启动失败。")
+        self.assertEqual(host.reports[-1]["status_text"], "无法入库，请在 /config 核对 Plex 连接。")
 
     async def test_plex_non_numeric_argument_returns_usage_without_ai_task(self):
         result = await self.feature.command({
@@ -542,7 +568,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
             "user_id": 1,
         })
 
-        self.assertEqual(result["actions"][0]["text"], "用法：/sync [Job ID]")
+        self.assertEqual(result["actions"][0]["text"], "用 /sync 查入库列表，/sync 12 查任务。")
         self.assertEqual(self.runtime.tasks, {})
 
     async def test_scan_menu_lists_live_libraries_and_scan_all(self):
@@ -1043,7 +1069,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.jobs.get(job["id"])["state"], "cancelled")
         text = cancelled["operation"]["status_text"]
-        self.assertEqual(text, "Plex 入库已停止；已完成变更保留。")
+        self.assertEqual(text, "Plex 入库已停止，之前的更改会保留。")
         self.assertEqual(service.resume_incomplete_jobs(), 0)
         self.assertEqual(self.jobs.get(job["id"])["state"], "cancelled")
 
@@ -1081,7 +1107,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
         })
 
         self.assertNotIn(f"#{job['id']}", listed["actions"][0]["text"])
-        self.assertIn("不存在", inspected["actions"][0]["text"])
+        self.assertIn("当前对话没有任务", inspected["actions"][0]["text"])
         self.assertIn("已失效", chosen["actions"][0]["text"])
         self.assertIn("已失效", cancelled["actions"][0]["text"])
         self.assertEqual(self.jobs.get(job["id"])["state"], "awaiting_selection")
@@ -1341,7 +1367,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cancelled["operation"]["state"], "cancelled")
         self.assertEqual(
             cancelled["operation"]["status_text"],
-            "Plex 入库已停止；已完成变更保留。",
+            "Plex 入库已停止，之前的更改会保留。",
         )
 
     async def test_confirm_selection_checks_cancel_before_any_plex_mutation(self):
@@ -1448,7 +1474,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
         report = self.feature.host.reports[-1]
         self.assertEqual(report["operation_id"], operation_id)
         self.assertEqual(report["state"], "cancelled")
-        self.assertEqual(report["status_text"], "Plex 入库已停止；已完成变更保留。")
+        self.assertEqual(report["status_text"], "Plex 入库已停止，之前的更改会保留。")
 
     async def test_choice_pick_confirms_and_continues_same_operation(self):
         job = self.make_waiting_job("artwork", [
@@ -1497,7 +1523,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             result["actions"][0]["text"],
-            "⚠️ Plex 选择已失效。",
+            "选择已失效。用 /sync 重新打开任务。",
         )
 
     async def test_media_job_waiting_selection_reports_photo_choice(self):
@@ -1567,7 +1593,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             result["actions"][0]["text"],
-            "⚠️ Plex callback 无效。",
+            "按钮已失效。用 /sync 查看任务。",
         )
 
     async def test_cancelled_job_stops_after_current_plex_step(self):
@@ -1667,7 +1693,7 @@ class SyncFeatureRuntimeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.reports[-1]["state"], "interrupted")
         self.assertEqual(
             host.reports[-1]["status_text"],
-            "Plex 入库已中断；已完成变更保留。",
+            "Plex 入库中断，之前的更改会保留。",
         )
 
     async def test_coordinated_interruption_reports_before_service_initializes(self):
@@ -1782,7 +1808,7 @@ class FeatureSourceContractTest(unittest.TestCase):
         }
 
         self.assertEqual(commands["scan"], "扫描 Plex 媒体库")
-        self.assertEqual(manifest["version"], "2.2.1")
+        self.assertEqual(manifest["version"], "2.2.2")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertEqual(manifest["state_schema_version"], 2)
 
@@ -1792,13 +1818,13 @@ class FeatureSourceContractTest(unittest.TestCase):
         )
         source = (ROOT / "README.md").read_text(encoding="utf-8")
 
-        self.assertEqual(package["project"]["version"], "2.2.1")
+        self.assertEqual(package["project"]["version"], "2.2.2")
         self.assertEqual(
             package["project"]["dependencies"][0],
             "telepiplex-plugin-sdk==2.7.0",
         )
-        self.assertIn("/tmp/sync-2.2.1.tpx", source)
-        self.assertNotIn("dist/sync-2.2.1.tpx", source)
+        self.assertIn("/tmp/sync-2.2.2.tpx", source)
+        self.assertNotIn("dist/sync-2.2.2.tpx", source)
         self.assertIn("独立手动", source)
         self.assertNotIn("media.organized", source)
         self.assertIn("`/scan`", source)

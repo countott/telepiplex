@@ -13,7 +13,7 @@ from .release_identity import stable_release_id
 PAGE_SIZE = 5
 SORT_LABELS = {
     "age": "时间", "title": "标题", "size": "大小",
-    "peers": "Peers", "indexer": "索引器", "grabs": "抓取数",
+    "peers": "做种与下载", "indexer": "站点", "grabs": "抓取数",
     "files": "文件数", "category": "分类", "protocol": "协议",
 }
 
@@ -96,27 +96,30 @@ def result_view(plan_id, stored, *, prefix=""):
     label = SORT_LABELS[stored["raw_sort"]]
     arrow = "↓" if stored["raw_descending"] else "↑"
     lines = [prefix] if prefix else []
-    lines += [f"原文搜索：{clipped_text(stored['plan']['raw_query'])}", f"排序：{label} {arrow}", ""]
+    lines.append(clipped_text(stored["plan"]["raw_query"]))
+    page_label = f" · {page + 1}/{pages} 页" if pages > 1 else ""
+    lines.append(f"{label} {arrow} · {len(results)} 条{page_label}")
     choices = []
     for number, item in enumerate(results[page * PAGE_SIZE:(page + 1) * PAGE_SIZE], 1):
         size = _number(item.get("size"))
         size_text = f"{size / 1024**3:.2f} GB" if size is not None else "大小未知"
         seeders = _number(item.get("seeders"))
         published = _date(item.get("publish_date"))
-        date_text = published.strftime("%Y-%m-%d") if published else "时间未知"
-        lines += [
-            f"{number}. {clipped_text(item.get('title') or '未命名资源')}",
-            f"{size_text} · 做种 {int(seeders) if seeders is not None else '未知'} · {date_text}",
-            clipped_text(item.get("indexer") or "未知索引器", 60),
-        ]
+        facts = [size_text]
+        if seeders is not None:
+            facts.append(f"做种 {int(seeders)}")
+        if published:
+            facts.append(published.strftime("%Y-%m-%d"))
+        if item.get("indexer"):
+            facts.append(clipped_text(item["indexer"], 60))
+        lines.append(f"{number}. {clipped_text(item.get('title') or '未命名片源')}")
+        lines.append(" · ".join(facts))
         if selectable(item):
             choices.append({"text": str(number), "callback_data": f"search:release:{plan_id}:{raw_release_id(item)}"})
         else:
-            lines.append("无法投递：缺少下载链接或协议不受支持")
-        lines.append("")
+            lines[-1] += " · 无可用链接" if not item.get("download_url") and not item.get("magnet_url") else " · 协议不支持"
     if not results:
-        lines.append("没有可用的搜索结果。")
-    lines.append(f"第 {page + 1}/{pages} 页 · 共 {len(results)} 条")
+        lines.append("无可用片源。退出后用 /pr 重搜。")
     keyboard = [choices] if choices else []
     navigation = []
     for target, label in ((page - 1, "上一页"), (page + 1, "下一页")):

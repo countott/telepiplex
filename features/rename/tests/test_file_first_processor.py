@@ -118,7 +118,7 @@ def test_automatic_download_deletes_verified_empty_release_root():
         "deleted_paths": [root],
         "failures": [],
     }
-    assert "媒体整理结果" in result.message
+    assert result.message == f"已整理到 {result.final_path}"
     assert "TVDB 整理完成" not in result.message
 
 
@@ -289,7 +289,7 @@ def test_honey_partial_inventory_keeps_auxiliary_and_explains_chapters_once(
     assert "S01E26 [Chapter.F]" in result.message
     assert "NCED" not in result.message
     assert "NCOP" not in result.message
-    assert "可能存在不同分集顺序" in result.message
+    assert "请核对分集顺序" in result.message
     explain.assert_called_once()
     assert {
         item["source_name"]
@@ -327,7 +327,7 @@ def test_target_conflict_is_local_and_source_is_not_moved_to_unorganized():
     assert storage.renames == []
     assert storage.moves == []
     assert storage.deleted == []
-    assert "目标冲突" in result.message
+    assert "重名，未覆盖" in result.message
     assert result.file_results["media_files_total"] == 1
     assert result.file_results["kept_unresolved"] == 0
     assert result.file_results["target_conflicts"] == 1
@@ -365,7 +365,7 @@ def test_one_failed_episode_does_not_stop_the_next_episode():
     assert result.handled is True
     assert renamed_first in storage.files
     assert target_second in storage.files
-    assert "失败 1" in result.message
+    assert "1 个文件整理失败" in result.message
     assert result.file_results == {
         "pipeline_version": "file-first-v1",
         "media_files_total": 2,

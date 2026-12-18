@@ -20,7 +20,7 @@ except ModuleNotFoundError:  # pragma: no cover - package-imported test/runtime 
 from app.runtime.interaction_coordinator import TERMINAL_STATES, OperationRecord
 from app.runtime.poster_grid import build_identity_poster, build_poster_grid
 from app.runtime.search_timeouts import expire_interaction, interrupt_search
-from app.runtime.telegram_text import bounded_photo_caption
+from app.runtime.telegram_text import CALLBACK_ACK, PROCESS_RELEASE, TASK_STATUS, VERIFY_WORK, bounded_photo_caption
 from app.utils.log_sanitizer import sanitize_log_text
 
 
@@ -1306,7 +1306,7 @@ async def operation_control_callback(update, context):
             message_id=message_id,
             segment_generation=int(match.group("segment_generation"), 16),
             callback_generation=int(match.group("callback_generation"), 16),
-            callback_token=data, busy_text="正在处理任务控制…",
+            callback_token=data, busy_text="正在处理请求…",
         )
     if claimed is None:
         await repair_rejected_callback(update, context)
@@ -1351,18 +1351,18 @@ async def _dispatch_operation_control(update, context):
     query = update.callback_query
     match = _CONTROL_RE.fullmatch(str(getattr(query, "data", "") or ""))
     if match is None:
-        await query.answer("任务控制请求无效")
+        await query.answer("操作无效，请使用最新任务消息中的按钮。")
         return
     coordinator = context.application.bot_data.get(COORDINATOR_KEY)
     if coordinator is None:
-        await query.answer("任务协调器不可用")
+        await query.answer("暂时无法操作任务，请稍后再试。")
         return
     record = coordinator.get(match.group("operation_id"))
     if record is None or (
         record.chat_id != int(update.effective_chat.id)
         or record.user_id != int(update.effective_user.id)
     ):
-        await query.answer("任务状态已变化")
+        await query.answer("任务状态已变化。请查看最新任务消息。")
         return
     if record.state in TERMINAL_STATES:
         await query.answer("任务已结束")
@@ -1392,18 +1392,18 @@ async def _dispatch_operation_control(update, context):
             "state": "rolling_back",
             "stage": "config_apply",
             "status_text": (
-                "回滚请求已接受；正在停止配置切换并恢复原配置。"
+                "正在取消保存并恢复原配置…"
             ),
             "control": "",
             "revision": record.revision + 1,
             "details": dict(record.details),
         })
-        await query.answer("正在回滚配置...")
+        await query.answer("正在恢复原配置…")
         await render_operation(context.application, None, rolling)
         return
     try:
         async with asyncio.timeout(3):
-            await query.answer("处理中...")
+            await query.answer(CALLBACK_ACK)
     except Exception:
         # Telegram can expire the acknowledgement while the control is valid.
         pass
@@ -1525,7 +1525,7 @@ async def _dispatch_operation_control(update, context):
         try:
             await context.application.bot.send_message(
                 chat_id=record.chat_id,
-                text="任务控制未执行，请稍后重试。",
+                text="未能确认操作结果。请查看最新任务消息后再试。",
             )
         except Exception:
             pass
@@ -1866,7 +1866,7 @@ async def _deliver_callback_feedback(update, application, record, segment, *, ac
     if acknowledge:
         try:
             async with asyncio.timeout(3):
-                await query.answer("处理中...")
+                await query.answer(CALLBACK_ACK)
         except Exception:
             pass
     try:
@@ -1888,10 +1888,10 @@ def _segment_callback_busy_text(segment, callback_data="") -> str:
     if callback_data.startswith("search:release_back:"):
         return "正在返回搜索结果…"
     if segment.role == "identity":
-        return "正在确认媒体身份…"
+        return VERIFY_WORK
     if segment.role == "search":
-        return "正在处理所选片源…"
-    return "正在处理…"
+        return PROCESS_RELEASE
+    return CALLBACK_ACK
 
 
 async def render_operation(application, _router, record: OperationRecord):
@@ -1905,7 +1905,7 @@ async def render_operation(application, _router, record: OperationRecord):
                 try:
                     await application.bot.edit_message_text(
                         chat_id=record.chat_id, message_id=pending,
-                        text=record.status_text if record.plugin_id == "download" else "文件已下载，整理已接管。",
+                        text=record.status_text if record.plugin_id == "download" else "下载完成，正在整理文件。",
                         reply_markup=None)
                 except Exception:
                     pass  # A stale callback cannot regain ownership.
@@ -2271,9 +2271,7 @@ def _ack_segment_controls_cleared(coordinator, operation_id, message_id):
 
 
 async def _send_new_segment_message(application, router, record, segment):
-    text = record.status_text or (
-        f"任务状态：{record.state}\n阶段：{record.stage or '-'}"
-    )
+    text = record.status_text or TASK_STATUS.get(record.state, "暂时无法确认任务状态。")
     markup = operation_markup(record, router, segment=segment)
     if segment.presentation_kind == "text":
         return (
@@ -2317,9 +2315,7 @@ async def _send_new_segment_message(application, router, record, segment):
 
 
 async def _edit_segment_message(application, record, segment, *, markup):
-    text = record.status_text or (
-        f"任务状态：{record.state}\n阶段：{record.stage or '-'}"
-    )
+    text = record.status_text or TASK_STATUS.get(record.state, "暂时无法确认任务状态。")
     if segment.presentation_kind == "text":
         if segment.message_kind == "photo":
             caption, parse_mode = bounded_photo_caption(
@@ -2566,9 +2562,7 @@ async def _render_operation_locked(application, _router, record: OperationRecord
         )
     if record.message_id is not None and not coordinator.owns_message(record.operation_id, record.message_id):
         return None
-    text = record.status_text or (
-        f"任务状态：{record.state}\n阶段：{record.stage or '-'}"
-    )
+    text = record.status_text or TASK_STATUS.get(record.state, "暂时无法确认任务状态。")
     markup = operation_markup(record, _router)
     poster_items = _operation_poster_items(record.details)
     photo_url = _operation_photo_url(record.details)

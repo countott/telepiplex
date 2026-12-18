@@ -39,7 +39,7 @@ def specification_row(item):
     report = format_release_report(
         "Feature", None, [item], {"total_indexers": 1, "final": True},
     )
-    return report.splitlines()[3]
+    return next(line for line in report.splitlines() if line.startswith("① "))
 
 
 def release_title(tokens, separator, casing="original"):
@@ -246,14 +246,14 @@ def test_twelve_dense_format_results_keep_all_rows_and_callback_targets():
     report = format_release_report("Feature", None, ranked, {"total_indexers": 1, "final": True})
     lines = report.splitlines()
     assert len(report) <= 4096
-    assert len(lines) == 3 + 12 * 2
+    assert len(lines) == 2 + 12 * 2
     for index in range(12):
-        row = lines[3 + index * 2]
+        row = lines[2 + index * 2]
         assert row.startswith("①②③④⑤⑥⑦⑧⑨⑩⑪⑫"[index] + " ")
         assert len(row) <= 180
         assert "2160p · REMUX · DV · HDR10+ · HEVC · 12bit" in row
         assert "8ch沉浸" in row
-        assert lines[4 + index * 2] == f"   {30 + index} GB｜活种"
+        assert lines[3 + index * 2] == f"   {30 + index} GB｜活种"
     buttons = [button for row in release_keyboard("formats", ranked)[:-1] for button in row]
     assert [button["callback_data"] for button in buttons] == [
         "search:release:formats:" + stable_release_id(item) for item in ranked

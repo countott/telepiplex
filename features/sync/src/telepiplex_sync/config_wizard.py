@@ -45,11 +45,10 @@ class SyncConfigWizard:
             "actions": [{
                 "kind": "send_message",
                 "text": (
-                    "sync 配置\n\n"
                     f"Plex：{'已配置' if plex.get('token') else '未配置'}\n"
                     f"TMDB：{'已配置' if tmdb.get('api_key') else '未配置'}\n"
-                    f"Fanart：{'已配置' if fanart.get('api_key') else '未配置'}\n\n"
-                    "请选择要修改的配置。内部参数请直接编辑 YAML。"
+                    f"Fanart：{'已配置' if fanart.get('api_key') else '未配置'}\n"
+                    "其他参数见 config.yaml"
                 ),
                 "data": {"keyboard": [
                     [{"text": "Plex", "callback_data": "sync:config:plex"}],
@@ -70,11 +69,11 @@ class SyncConfigWizard:
         action = payload.split(":", 1)[1]
         if action == "cancel":
             self.sessions.pop(key, None)
-            return self._message("已退出 sync 配置。", "close", edit=True)
+            return self._message("已退出 Plex 设置。", "close", edit=True)
         target = {"tmdb":"shared_tmdb","shared_tmdb":"shared_tmdb","plex":"sync_plex","fanart":"sync_fanart"}.get(action) or self._old_target(session)
         if target:
             return self._navigate(key,target)
-        return self._message("⚠️ 配置操作与当前步骤不匹配。", "open")
+        return self._message("请使用最新设置面板中的按钮。", "open")
 
     def message(self, request):
         key = _owner(request)
@@ -93,7 +92,7 @@ class SyncConfigWizard:
 
     def _navigate(self,key,target):
         self.sessions.pop(key,None)
-        result = self._message("请使用 /config 编辑此项基础配置。","close")
+        result = self._message("请在 /config 的基础配置中修改这项设置。","close")
         result["config_navigation"] = target
         return result
 

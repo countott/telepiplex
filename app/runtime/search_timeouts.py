@@ -15,12 +15,12 @@ CONTROL_TIMEOUT = 60  # Allow the normal 30 s callback request to finish.
 CLEANUP_TIMEOUT = 3
 _LOGGER = logging.getLogger(__name__)
 _MESSAGES = {
-    "prompt_timeout": "等待输入超时，本次交互已结束。已完成的操作保留，可以重新发起任务。",
-    "input_timeout": "等待输入超时，本次搜索已结束。可以重新发起搜索。",
-    "search_stalled": "搜索长时间没有进展，等待超时。请重新搜索。",
-    "cancel_timeout": "等待取消确认超时，本次搜索已中断。可以开始新任务。",
-    "callback_timeout": "按钮处理超时，本次搜索已中断。可以开始新任务。",
-    "exit_unconfirmed": "未收到退出确认，本次搜索已中断。可以开始新任务。",
+    "prompt_timeout": "等待超时，请重新发送命令。",
+    "input_timeout": "等待超时，用 /s 重新搜索。",
+    "search_stalled": "搜索超时，稍后用 /s 重试。",
+    "cancel_timeout": "取消超时，搜索已停止。",
+    "callback_timeout": "操作超时，搜索已停止。",
+    "exit_unconfirmed": "搜索已结束。",
 }
 
 

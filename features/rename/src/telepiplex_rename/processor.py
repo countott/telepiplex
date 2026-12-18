@@ -410,12 +410,12 @@ def _partial_completion_explanation(
     if not isinstance(explanation, dict):
         explanation = {
             "source": "rules",
-            "summary": "这些文件坐标无法与已确认的官方分集唯一对应，已保持原位。",
+            "summary": "无法将这些文件和官方集号一一对应，文件保留在原目录。",
             "possible_causes": [
-                "资源可能采用 DVD、absolute、alternate 或平台自定义分集顺序。",
+                "文件可能按 DVD 版、全剧连续集号或平台播出顺序编号。",
             ],
             "user_checks": [
-                "核对资源发行说明和元数据平台的可选分集顺序后再手动处理。",
+                "请对照发行说明和剧集列表核对集号，再手动整理。",
             ],
         }
     file_first["ambiguity_explanation"] = explanation
@@ -896,7 +896,7 @@ def process_tvdb_episode(event: DownloadCompletedEvent) -> PostDownloadResult:
         return PostDownloadResult(
             True,
             final_path=event.final_path,
-            message="⚠️ media_metadata 无效或版本不受支持；文件保持原位。",
+            message="无法读取作品资料，文件保持原位。请在 /plugin 检查搜索和整理模块版本。",
             should_stop=True,
             metadata=event.metadata,
         )
@@ -914,8 +914,8 @@ def process_tvdb_episode(event: DownloadCompletedEvent) -> PostDownloadResult:
                 True,
                 final_path=event.final_path,
                 message=(
-                    "⚠️ 下载后文件映射未能确认；相关文件保持原位，"
-                    "未移动整个目录。"
+                    "作品或集号不明，"
+                    "文件保持原位。"
                 ),
                 should_stop=True,
                 metadata=event.metadata,
@@ -926,40 +926,8 @@ def process_tvdb_episode(event: DownloadCompletedEvent) -> PostDownloadResult:
     successful = int(file_first.get("organized_files") or 0) + int(
         file_first.get("canonical_no_ops") or 0
     )
-    conflicts = int(file_first.get("target_conflicts") or 0)
-    failed = int(file_first.get("failed_files") or 0)
-    kept = int(file_first.get("kept_unresolved") or 0)
-    cleanup = file_first.get("cleanup") or {}
-    cleanup_failed = int(cleanup.get("failed_directories") or 0)
-    cleanup_incomplete = cleanup.get("complete") is False
     final_path = rename_plan["target_root"] if successful else event.final_path
-    prefix = (
-        "📂"
-        if not kept and not conflicts and not failed and not cleanup_incomplete
-        else "⚠️"
-    )
-    message = (
-        f"{prefix} 媒体整理结果：`{rename_plan['series_name'] or rename_plan['target_root'].split('/')[-1]}`\n"
-        f"{_file_result_summary(file_first)}\n\n"
-        f"保存目录：`{final_path}`"
-    )
-    if rename_plan.get("tvdb_series_id"):
-        message += f"\nTVDB：`{rename_plan['tvdb_series_id']}`"
-    if rename_plan.get("warnings"):
-        message += f"\n提示：{'; '.join(rename_plan['warnings'][:2])}"
-    if file_first.get("completion_kind") == "partial_completed":
-        unresolved_names = [
-            item.get("source_name")
-            for item in file_first.get("unresolved_files") or []
-            if item.get("source_name")
-        ]
-        if unresolved_names:
-            message += "\n待确认（保持原位）：" + "、".join(unresolved_names[:8])
-            if len(unresolved_names) > 8:
-                message += f" 等 {len(unresolved_names)} 个文件"
-        explanation = file_first.get("ambiguity_explanation") or {}
-        if explanation.get("summary"):
-            message += f"\n歧义说明：{explanation['summary']}"
+    message = _file_result_summary(file_first, path=final_path)
     return PostDownloadResult(
         True,
         final_path=final_path,
@@ -1060,26 +1028,53 @@ def _standalone_contract_naming_metadata(event: DownloadCompletedEvent):
     return result
 
 
-def _file_result_summary(file_first: dict) -> str:
-    cleanup = file_first.get("cleanup") or {}
-    text = (
-        f"文件总计：{file_first.get('media_files_total', 0)} 个（含字幕）\n"
-        f"已整理 {file_first.get('organized_files', 0)}｜已规范 {file_first.get('canonical_no_ops', 0)}\n"
-        f"原位保留：无法确认 {file_first.get('kept_unresolved', 0)}｜"
-        f"目标冲突 {file_first.get('target_conflicts', 0)}\n"
-        f"处理失败 {file_first.get('failed_files', 0)}\n"
-        f"源文件夹：已删除 {cleanup.get('deleted_directories', 0)}｜"
-        f"保留 {cleanup.get('retained_directories', 0)}｜"
-        f"清理失败 {cleanup.get('failed_directories', 0)}"
-    )
-    if cleanup.get("already_absent_directories"):
-        text += f"｜原本已不存在 {cleanup['already_absent_directories']}"
-    for retained in (cleanup.get("retained_paths") or [])[:2]:
-        text += f"\n源文件夹保留：{retained.get('path', '')}（仍有文件）"
-    for failure in (cleanup.get("failures") or [])[:2]:
-        reason = "列表未能核实，暂未删除" if failure.get("state") == "lookup_failed" else "删除尚未确认"
-        text += f"\n未清理源文件夹：{failure.get('path', '')}（{reason}）"
-    return text
+def _file_result_summary(files: dict, *, path: str = "") -> str:
+    """Show actual changes and exceptions. Keep the full accounting in file_results."""
+    changed = int(files.get("organized_files") or 0)
+    unchanged = int(files.get("canonical_no_ops") or 0)
+    kept = int(files.get("kept_unresolved") or 0)
+    conflicts = int(files.get("target_conflicts") or 0)
+    failed = int(files.get("failed_files") or 0)
+    lines = []
+    if changed:
+        if changed == 1 and path and not (unchanged or kept or conflicts or failed):
+            lines.append(f"已整理到 {path}")
+        else:
+            lines.append(f"已整理 {changed} 个文件" + (f" · {path}" if path else ""))
+    elif unchanged and path:
+        lines.append(f"无需更改 · {path}")
+    if unchanged and (changed or not path):
+        lines.append(f"{unchanged} 个文件无需更改。")
+    if kept:
+        lines.append(f"{kept} 个文件无法识别，留在原目录。")
+        names = [item["source_name"] for item in files.get("unresolved_files") or [] if item.get("source_name")]
+        if names:
+            lines.append("、".join(names[:2])[:180] + ("…" if len(names) > 2 else ""))
+        if (files.get("ambiguity_explanation") or {}).get("summary"):
+            lines.append("请核对分集顺序。")
+    if conflicts:
+        lines.append(f"{conflicts} 个文件重名，未覆盖。")
+    if failed:
+        lines.append(f"{failed} 个文件整理失败，请核对原目录和目标目录。")
+    if path and not changed and not unchanged and (kept or conflicts or failed):
+        lines.append(path)
+
+    cleanup = files.get("cleanup") or {}
+    # Removing empty source folders is routine. Only surface what still needs attention.
+    retained = int(cleanup.get("retained_directories") or 0)
+    if retained and not (kept or conflicts or failed):
+        paths = [item["path"] for item in cleanup.get("retained_paths") or [] if item.get("path")]
+        if len(paths) == retained and retained <= 2:
+            lines.append("仍有文件留在 " + "、".join(paths))
+        else:
+            lines.append(f"{retained} 个原目录仍有文件，已保留。")
+    failures = cleanup.get("failures") or []
+    if failures or cleanup.get("failed_directories"):
+        paths = [item["path"] for item in failures if item.get("path")]
+        lines.append("未能确认原目录是否已清理" + ("：" + "、".join(paths[:2]) if paths else "。"))
+    elif cleanup.get("complete") is False and not retained and not (kept or conflicts or failed):
+        lines.append("原目录尚未清理。")
+    return "\n".join(lines)
 
 
 def process_generic_media(event: DownloadCompletedEvent) -> PostDownloadResult:
@@ -1087,27 +1082,12 @@ def process_generic_media(event: DownloadCompletedEvent) -> PostDownloadResult:
     result = _attempt_media_auto_rename(event, naming_auto_metadata)
     if not result:
         return PostDownloadResult(False, final_path=event.final_path)
-    target_path, plan, file_first, selection_reason = result
+    target_path, _, file_first, _ = result
     successful = int(file_first.get("organized_files") or 0) + int(
         file_first.get("canonical_no_ops") or 0
     )
-    conflicts = int(file_first.get("target_conflicts") or 0)
-    failed = int(file_first.get("failed_files") or 0)
-    kept = int(file_first.get("kept_unresolved") or 0)
-    cleanup = file_first.get("cleanup") or {}
-    cleanup_failed = int(cleanup.get("failed_directories") or 0)
-    cleanup_incomplete = cleanup.get("complete") is False
     final_path = target_path if successful else event.final_path
-    prefix = (
-        "📂"
-        if not kept and not conflicts and not failed and not cleanup_incomplete
-        else "⚠️"
-    )
-    message = (
-        f"{prefix} 电影整理结果：`{plan.file_name}`\n"
-        f"{_file_result_summary(file_first)}\n\n"
-        f"保存目录：`{final_path}`"
-    )
+    message = _file_result_summary(file_first, path=final_path)
     return PostDownloadResult(
         True,
         final_path=final_path,

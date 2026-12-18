@@ -134,7 +134,7 @@ class CompletionIntegrityTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(terminal['state'], 'cancelled')
             self.assertEqual(terminal['details'].get('cleanup_deleted_paths'), ['/Downloads/ad.txt'])
             self.assertEqual(terminal['details']['downloaded_content'], 'remaining_preserved')
-            self.assertIn('已清理 1 个文件', terminal['status_text'])
+            self.assertIn('已删除 1 个文件，其余文件已保留', terminal['status_text'])
             stored = jobs.get('integrity-job')
             self.assertEqual(stored['state'], 'cancelled')
             self.assertEqual(stored['result'].get('cleanup_deleted_paths'), ['/Downloads/ad.txt'])

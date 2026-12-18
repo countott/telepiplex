@@ -656,6 +656,7 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         event_type, payload, _kwargs = self.host.events[0]
         self.assertEqual(event_type, "download.failed")
         self.assertEqual(payload["error_code"], "download_cleanup_failed")
+        self.assertIn("最小视频体积", self.host.reports[-1]["status_text"])
         self.assertEqual(client.deleted_files, [])
 
     async def test_v2_is_copied_before_background_work_and_malformed_v2_has_no_side_effect(self):
@@ -859,7 +860,7 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
                     operation="add_offline_task",
                 ),
                 "open115_submit_rejected",
-                "更换候选",
+                "请查看原任务进度",
             ),
             (
                 Open115Error(
@@ -867,12 +868,12 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
                     operation="/open/offline/get_task_list",
                 ),
                 "open115_request_failed",
-                "网络",
+                "离线任务",
             ),
             (
                 OSError("unexpected local failure"),
                 "download_failed",
-                "Download 日志",
+                "115 离线任务",
             ),
         )
 
@@ -885,6 +886,14 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(failure.code, expected_code)
                 self.assertIn(remedy_fragment, failure.remedy)
                 self.assertIn(str(error), failure.detail)
+                self.assertIn(remedy_fragment, failure.user_text())
+                self.assertNotIn(str(error), failure.user_text())
+                self.assertNotIn(failure.code, failure.user_text())
+                self.assertEqual(failure.details()["error_code"], expected_code)
+                if failure.provider_code == "10008":
+                    self.assertIn("115 已有这项下载", failure.user_text())
+                    self.assertNotIn("10008", failure.user_text())
+                    self.assertEqual(failure.details()["provider_code"], "10008")
 
     def test_offline_submit_rejection_preserves_provider_response(self):
         from telepiplex_download.client import Open115Client, Open115Error
@@ -1091,7 +1100,7 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
 
                 reattached = [
                     report for report in host.reports
-                    if "已接入现有下载" in report["status_text"]
+                    if "115 已有这项下载" in report["status_text"]
                 ]
                 self.assertEqual(len(reattached), 1)
                 self.assertIn(f"{percent:.1f}%", reattached[0]["status_text"])
@@ -1501,7 +1510,7 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.notifications, [])
         self.assertEqual(
             self.host.reports[-1]["status_text"],
-            "已下载，未自动整理\n保存目录：/Downloads/Show.S01E01.mkv",
+            "已下载，未自动整理\n/Downloads/Show.S01E01.mkv",
         )
         self.assertEqual(self.host.reports[-1]["state"], "completed")
         self.assertNotIn("next_plugin_id", self.host.reports[-1])
@@ -1659,7 +1668,7 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(
             self.host.reports[-1]["status_text"],
-            "下载已停止；已下载内容保留。",
+            "已取消处理，已下载文件保留。\n请在 115 确认下载是否已停止。",
         )
 
     async def test_source_can_cancel_before_rename_accepts_handoff(self):
@@ -2362,6 +2371,8 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(command["session"]["state"], "open")
         self.assertEqual(command["operation"]["state"], "awaiting_input")
+        self.assertIn("选择 115 目录后立即提交下载", command["operation"]["status_text"])
+        self.assertEqual(command["operation"]["status_text"], command["actions"][0]["text"])
         callback_data = command["actions"][0]["data"]["keyboard"][0][0]["callback_data"]
         self.assertEqual(callback_data, "download:path:0")
 
@@ -2442,13 +2453,13 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
             "payload": "auth:direct", "user_id": 1, "chat_id": 10,
         })
         self.assertEqual(direct["session"]["state"], "open")
-        self.assertIn("Access token", direct["actions"][0]["text"])
+        self.assertIn("Access Token", direct["actions"][0]["text"])
 
         access = await self.feature.message({
             "text": "access-new", "user_id": 1, "chat_id": 10,
         })
         self.assertEqual(access["session"]["state"], "open")
-        self.assertIn("Refresh token", access["actions"][0]["text"])
+        self.assertIn("Refresh Token", access["actions"][0]["text"])
         self.assertEqual(self.feature.config_store.writes, [])
 
         completed = await self.feature.message({
@@ -2590,8 +2601,8 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("access-new", str(response))
         self.assertNotIn("refresh-new", str(response))
         self.assertNotIn("secret-value", str(response))
-        self.assertIn("使用 /q 退出", response["actions"][0]["text"])
-        self.assertNotIn("使用 /q 取消", response["actions"][0]["text"])
+        self.assertEqual(response["operation"]["control"], "exit")
+        self.assertIn("重发 Refresh Token", response["actions"][0]["text"])
 
     async def test_partial_token_write_failure_restores_exact_snapshot(self):
         class PartialWriteStore(FakeConfigStore):
@@ -3116,18 +3127,18 @@ class FeatureSourceContractTest(unittest.TestCase):
         commands = [item["name"] for item in manifest["commands"]]
         self.assertNotIn("config", commands)
         self.assertIn("auth", commands)
-        self.assertEqual(manifest["version"], "2.10.0")
+        self.assertEqual(manifest["version"], "2.10.1")
         self.assertEqual(manifest["optional_requires"], ["subtitle.caption"])
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertEqual(manifest["config_schema_version"], 1)
         self.assertEqual(manifest["state_schema_version"], 1)
-        self.assertEqual(project["project"]["version"], "2.10.0")
+        self.assertEqual(project["project"]["version"], "2.10.1")
         self.assertEqual(
             project["project"]["dependencies"][0],
             "telepiplex-plugin-sdk==2.7.0",
         )
-        self.assertIn("/tmp/download-2.10.0.tpx", readme)
-        self.assertNotIn("dist/download-2.10.0.tpx", readme)
+        self.assertIn("/tmp/download-2.10.1.tpx", readme)
+        self.assertNotIn("dist/download-2.10.1.tpx", readme)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

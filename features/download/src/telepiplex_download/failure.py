@@ -33,16 +33,12 @@ class DownloadFailure:
     provider_code: str = ""
     provider_operation: str = ""
 
-    def user_text(self) -> str:
-        provider_suffix = (
-            f"（115：{self.provider_code}）" if self.provider_code else ""
-        )
-        return "\n".join((
-            f"❌ {self.summary}",
-            f"原因：{self.detail}",
-            f"处理：{self.remedy}",
-            f"错误码：{self.code}{provider_suffix}",
-        ))
+    def user_text(self, *, deleted_count: int = 0) -> str:
+        # Provider responses may contain private URLs. The operation retains the diagnostics.
+        text = self.summary + self.remedy
+        if deleted_count:
+            text += f"\n已删除 {deleted_count} 个文件。"
+        return text
 
     def details(self) -> dict:
         result = {
@@ -75,9 +71,9 @@ def classify_download_failure(exc: Exception, *, stage: str) -> DownloadFailure:
     if isinstance(exc, (TreeCapacityError, SnapshotError)) or provider_code == "file_tree_incomplete":
         return DownloadFailure(
             code="download_tree_capacity_exceeded" if isinstance(exc, TreeCapacityError) else "download_tree_incomplete",
-            summary="下载已完成，但文件列表校验未通过，尚未开始整理。" if safe_stage == "cleaning_files" and provider_code == "file_tree_incomplete" else "下载文件完整性或容量检查未通过，未交给 rename。",
+            summary="文件过多，未能整理。" if isinstance(exc, TreeCapacityError) else "文件列表不完整，未能整理。",
             detail=detail,
-            remedy="请核对 115 中已下载的文件；列表持续不一致时稍后重试整理，无需重复下载。" if provider_code == "file_tree_incomplete" else "请检查下载目录或拆分资源后重试；已执行的清理记录见任务详情。",
+            remedy="请分目录整理。" if isinstance(exc, TreeCapacityError) else "请在 115 核对文件后用 /rename 重扫。",
             stage=safe_stage, provider_code=provider_code,
             provider_operation=provider_operation,
         )
@@ -86,20 +82,20 @@ def classify_download_failure(exc: Exception, *, stage: str) -> DownloadFailure:
     if isinstance(exc, SubtitleInspectionError):
         return DownloadFailure(
             code="subtitle_inspection_failed",
-            summary="下载已完成，字幕检查未通过，尚未清理或整理文件。",
+            summary="字幕检查失败，文件已保留。",
             detail=detail,
-            remedy="请核对下载目录和字幕读取权限，文件仍在原处，无需重新下载。",
+            remedy="请检查字幕读取权限。",
             stage=safe_stage,
         )
     if isinstance(exc, DownloadCleanupError):
+        summary, remedy = {
+            "no_video": ("没有符合要求的视频。", "请核对 /config 中的最小视频体积。"),
+            "ambiguous": ("无法确定要保留哪个视频。", "文件已保留，请在 115 核对。"),
+            "changed": ("文件已变化，未删除。", "请在 115 重新核对。"),
+        }.get(exc.reason, ("文件清理未完成。", "请先在 115 核对剩余文件。"))
         return DownloadFailure(
-            code="download_cleanup_failed",
-            summary="下载文件清理未完成，未交给 rename。",
-            detail=detail,
-            remedy=(
-                "请检查片源内容，或调整 download 配置中的最小视频体积后重试。"
-            ),
-            stage=safe_stage,
+            code="download_cleanup_failed", summary=summary, detail=detail,
+            remedy=remedy, stage=safe_stage,
         )
 
     if provider_code in _AUTH_CODES or any(
@@ -107,9 +103,9 @@ def classify_download_failure(exc: Exception, *, stage: str) -> DownloadFailure:
     ):
         return DownloadFailure(
             code="open115_auth_failed",
-            summary="115 授权已失效，离线任务未提交。",
+            summary="115 授权已失效。",
             detail=detail,
-            remedy="请发送 /auth 重新授权 115，然后重试。",
+            remedy="请用 /auth 重新授权。",
             stage=safe_stage,
             provider_code=provider_code,
             provider_operation=provider_operation,
@@ -123,11 +119,11 @@ def classify_download_failure(exc: Exception, *, stage: str) -> DownloadFailure:
     ):
         return DownloadFailure(
             code="open115_directory_failed",
-            summary="115 保存目录不可用，离线任务未提交。",
+            summary="115 保存目录不可用。",
             detail=detail,
             remedy=(
-                "请打开 /config，检查 download 保存目录及该目录的 "
-                "115 写入权限，然后重试。"
+                "请在 /config 核对目录和"
+                "写入权限。"
             ),
             stage=safe_stage,
             provider_code=provider_code,
@@ -137,10 +133,12 @@ def classify_download_failure(exc: Exception, *, stage: str) -> DownloadFailure:
     if isinstance(exc, Open115Error) and provider_operation == "add_offline_task":
         return DownloadFailure(
             code="open115_submit_rejected",
-            summary="115 拒绝了离线任务。",
+            summary="115 已有这项下载。" if provider_code == "10008" else "115 未接受这项离线下载。",
             detail=detail,
             remedy=(
-                "请检查资源是否重复、受限或无效；必要时更换候选后重试。"
+                "请查看原任务进度。"
+                if provider_code == "10008" else
+                "请检查链接或更换片源。"
             ),
             stage=safe_stage,
             provider_code=provider_code,
@@ -150,9 +148,9 @@ def classify_download_failure(exc: Exception, *, stage: str) -> DownloadFailure:
     if isinstance(exc, Open115Error):
         return DownloadFailure(
             code="open115_request_failed",
-            summary="115 Open API 请求失败。",
+            summary="未能确认 115 下载状态。",
             detail=detail,
-            remedy="请检查网络与 115 Open API 可用性，稍后重试。",
+            remedy="重试前请先查看离线任务。",
             stage=safe_stage,
             provider_code=provider_code,
             provider_operation=provider_operation,
@@ -160,8 +158,8 @@ def classify_download_failure(exc: Exception, *, stage: str) -> DownloadFailure:
 
     return DownloadFailure(
         code="download_failed",
-        summary="115 下载任务失败。",
+        summary="下载未完成。",
         detail=detail,
-        remedy="请根据上述原因处理后重试；若仍失败，请查看 Download 日志。",
+        remedy="重试前请先查看 115 离线任务。",
         stage=safe_stage,
     )

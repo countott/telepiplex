@@ -1,6 +1,6 @@
 plugin_id: caption
 name: caption
-version: 1.12.0
+version: 1.12.1
 host_api: ">=1.11,<2.0"
 entry_point: telepiplex_caption.runtime:main
 provides:
@@ -14,7 +14,7 @@ subscribes: []
 publishes: []
 commands:
   - name: caption
-    description: 查找外挂字幕或扫描媒体库补字幕
+    description: 查找或补全字幕
     menu_visible: true
   - name: caption_config
     description: 配置外挂字幕来源与保存目录

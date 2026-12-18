@@ -60,7 +60,7 @@ class RawSearch:
         operation = feature._operation_for_owner(owner) if reuse_owner else None
         state = "running" if query else "awaiting_input"
         stage = "prowlarr_search" if query else "raw_query_input"
-        text = "正在直接搜索片源…" if query else "请输入原始查询词，或使用 /pr <query>。"
+        text = "正在直接搜索片源…" if query else "输入原文，跳过作品确认\n例：Interstellar 2014 2160p"
         changes = dict(
             state=state, stage=stage, status_text=text,
             control="cancel" if query else "exit",
@@ -138,7 +138,7 @@ class RawSearch:
                     if not done:
                         await feature._report_operation(
                             operation_id, state="running", stage="prowlarr_search",
-                            status_text=f"正在直接搜索片源… 已等待 {int(time.monotonic() - started)} 秒",
+                            status_text=f"搜索片源 · {int(time.monotonic() - started)} 秒",
                             control="cancel", details={},
                         )
                 results = await pending
@@ -155,7 +155,7 @@ class RawSearch:
             else:
                 await feature._report_operation(
                     operation_id, state="completed", stage="prowlarr_search",
-                    status_text="没有找到结果，请调整原始查询词后重新发送 /pr。",
+                    status_text="没找到片源。用 /pr 减少关键词重搜。",
                     control="", details={},
                 )
                 feature._release_plan(plan_id)
@@ -180,14 +180,14 @@ class RawSearch:
             )
             operation = feature.operations[operation_id]
             if not operation.get("_host_report_rejected"):
-                reason = "请检查搜索服务后重试 /pr。"
+                reason = "暂时无法搜索，稍后用 /pr 重试。"
                 if isinstance(exc, ProwlarrConfigError):
-                    reason = "请先通过 /search_config 配置搜索服务。"
+                    reason = "请先在 /search_config 配置搜索服务。"
                 elif isinstance(exc, TimeoutError) or (isinstance(exc, ProwlarrRequestError) and exc.kind == "timeout"):
                     reason = "查询超时，请稍后重试 /pr。"
                 await feature._report_operation(
                     operation_id, state="failed", stage="prowlarr_search",
-                    status_text=f"原文搜索失败。{reason}", control="", details={},
+                    status_text=reason, control="", details={},
                 )
         finally:
             if pending is not None and not pending.done():
@@ -235,7 +235,7 @@ class RawSearch:
             ]
             if not directories:
                 return self.present(plan_id, stored, action=result_view(
-                    plan_id, stored, prefix="尚未配置保存目录，请先配置分类目录。",
+                    plan_id, stored, prefix="缺少保存目录。退出后在 /config 设置分类目录。",
                 ))
             stored.update(raw_selected_release=value, raw_directories=directories)
             keyboard = [[{
@@ -247,7 +247,7 @@ class RawSearch:
                 {"text": "退出", "callback_data": f"search:cancel:{plan_id}"},
             ])
             return self.present(plan_id, stored, stage="raw_destination", action={
-                "text": f"已选片源：{clipped_text(item['title'])}\n\n选择保存目录：",
+                "text": f"选择 115 保存目录，下一步确认下载\n{clipped_text(item['title'])}",
                 "data": {"keyboard": keyboard},
             })
         if action == "raw_back" and stage == "raw_destination" and not arguments:
@@ -280,7 +280,7 @@ class RawSearch:
         stored.pop("selected_release_id", None)
         return {
             "actions": [result_view(
-                plan_id, stored, prefix="所选片源无法取得下载链接，已移除，请改选其他片源。",
+                plan_id, stored, prefix="无法获取下载链接，已移除这个片源。",
             )],
             "release_resolution_recovered": True,
         }

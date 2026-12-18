@@ -17,6 +17,7 @@ from app.handlers.shared_config_handler import (
     CONFIG_SHARED, clear_host_draft, host_draft, shared_config_callback, shared_config_message,
 )
 from app.runtime.command_catalog import HOST_RESERVED_COMMANDS
+from app.runtime.telegram_text import configure_module_label
 from app.runtime.config_settings import HOST_MODULES, SHORTCUTS
 
 
@@ -45,23 +46,23 @@ def _state_label(state: dict) -> str:
     if name == "configurable":
         return "可配置"
     if name == "invalid_config":
-        return "invalid_config"
+        return "配置有误，请检查设置"
     if name == "invalid_schema":
-        return "invalid_schema"
+        return "无法读取配置格式，请检查模块版本"
     if name == "invalid_declaration":
         return "配置入口声明无效"
     if name == "not_configurable":
         return "未提供独立配置向导"
     if name == "route_unavailable":
         missing = "、".join(state.get("missing_capabilities") or [])
-        return f"route_unavailable：{missing}" if missing else "route_unavailable"
-    return str(state.get("error_code") or name or "unknown")
+        return f"缺少依赖：{missing}" if missing else "模块未运行，请检查 /plugin"
+    return "暂时无法读取配置，请稍后再试"
 
 
 async def _show_config_menu(update, context, *, edit: bool):
     manager = context.application.bot_data.get(MANAGER_KEY)
     if manager is None:
-        text = "❌ Feature 插件管理器尚未初始化。"
+        text = "模块管理暂不可用。请稍后再试。"
         if edit and update.callback_query:
             await update.callback_query.edit_message_text(text)
         else:
@@ -85,8 +86,9 @@ async def _show_config_menu(update, context, *, edit: bool):
                 "configurable": False,
                 "error_code": getattr(exc, "code", "config_state_failed"),
             }
-        version = str(state.get("version") or status.get("version") or "-")
-        lines.append(f"• {plugin_id} {version}（{_state_label(state)}）")
+        # Configurable modules already have a button. Only explain exceptions here.
+        if state.get("state") != "configurable":
+            lines.append(f"• {plugin_id}（{_state_label(state)}）")
         if state.get("configurable") or (central and plugin_id in HOST_MODULES and
                                          state.get("state") in {"route_unavailable", "invalid_config"}):
             plugin_ids.append(plugin_id)
@@ -94,14 +96,15 @@ async def _show_config_menu(update, context, *, edit: bool):
     clear_config_session(update, context)
     retire_feature_settings(update,context)
     context.user_data["host_config_plugins"] = plugin_ids
+    text = "设置"
     if lines:
-        text = "Feature 配置状态：\n\n" + "\n".join(lines)
-    else:
-        text = "当前没有已安装的 Feature。"
+        text += "\n" + "\n".join(lines)
+    elif not plugin_ids:
+        text = "尚未安装模块。可先配置，或用 /plugin 安装。" if central else "用 /plugin 安装模块后再配置。"
 
     rows = [
         [InlineKeyboardButton(
-            f"配置 {plugin_id}",
+            configure_module_label(plugin_id),
             callback_data=(f"host-config-direct:{plugin_id}" if central and plugin_id in HOST_MODULES
                            else f"host-config-plugin:{index}"),
         )]
@@ -111,7 +114,7 @@ async def _show_config_menu(update, context, *, edit: bool):
         rows.insert(0, [InlineKeyboardButton(
             "基础配置、目录与迁移诊断", callback_data="host-config-shared:open",
         )])
-        text = "配置统一保存到顶层 config.yaml。\n\n" + text
+
     if rows:
         rows.append([InlineKeyboardButton("退出", callback_data="host-config-cancel")])
     markup = InlineKeyboardMarkup(rows) if rows else None
@@ -125,7 +128,7 @@ async def _show_config_menu(update, context, *, edit: bool):
 
 async def config_command(update, context):
     if not init.check_user(update.effective_user.id):
-        await update.effective_message.reply_text("无权配置。")
+        await update.effective_message.reply_text("当前账号无权修改配置。")
         return ConversationHandler.END
     return await _show_config_menu(update, context, edit=False)
 
@@ -134,7 +137,7 @@ async def config_open_callback(update, context):
     query = update.callback_query
     await query.answer()
     if not init.check_user(update.effective_user.id):
-        await query.edit_message_text("无权配置。")
+        await query.edit_message_text("当前账号无权修改配置。")
         return ConversationHandler.END
     return await _show_config_menu(update, context, edit=True)
 
@@ -185,7 +188,7 @@ async def _dispatch_config(plugin_id: str, update, context, *, authorize=False):
         await deliver_feature_result(update, context, route, result, epoch, settings_dispatch=True)
     except Exception:
         await update.callback_query.edit_message_text(
-            "115 授权暂时不可用，请确认 Download 正在运行。" if authorize else "配置向导暂时不可用。"
+            "115 授权暂不可用。请在 /plugin 检查 download 是否已启用。" if authorize else "暂时无法打开设置。请在 /plugin 检查模块状态后重试。"
         )
     if host_draft(update, context):
         return CONFIG_SHARED
@@ -196,12 +199,12 @@ async def select_config_plugin(update, context):
     query = update.callback_query
     await query.answer()
     if not init.check_user(update.effective_user.id):
-        await query.edit_message_text("无权配置。")
+        await query.edit_message_text("当前账号无权修改配置。")
         return ConversationHandler.END
     index = _callback_index(query.data)
     plugin_ids = context.user_data.get("host_config_plugins") or []
     if index < 0 or index >= len(plugin_ids):
-        await query.edit_message_text("配置会话已失效，请重新开始。")
+        await query.edit_message_text("配置会话已过期。请重新打开 /config。")
         return ConversationHandler.END
     return await _dispatch_config(plugin_ids[index], update, context)
 
@@ -210,11 +213,11 @@ async def direct_config_callback(update, context):
     query = update.callback_query
     await query.answer()
     if not init.check_user(update.effective_user.id):
-        await query.edit_message_text("无权配置。")
+        await query.edit_message_text("当前账号无权修改配置。")
         return ConversationHandler.END
     match = _DIRECT_CALLBACK_RE.fullmatch(str(query.data or ""))
     if match is None:
-        await query.edit_message_text("配置入口无效。")
+        await query.edit_message_text("配置入口已失效。请重新打开 /config。")
         return ConversationHandler.END
     return await _dispatch_config(match.group("plugin_id"), update, context)
 

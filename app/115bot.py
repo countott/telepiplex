@@ -33,6 +33,7 @@ import init
 from app.runtime.capability_router import CapabilityRouter
 from app.runtime.central_config import CentralConfigStore
 from app.runtime.config_defaults import LOG_LEVEL, PLUGIN_DEFAULTS
+from app.runtime.telegram_text import MODULE_NAMES
 from app.runtime.command_catalog import (
     build_bot_commands,
     build_start_help,
@@ -105,7 +106,7 @@ DEFAULT_PLUGIN_CATALOG_URL = PLUGIN_DEFAULTS["catalog"]
 
 
 def get_version(md_format=False):
-    version = "v3.16.0-host"
+    version = "v3.16.1-host"
     if md_format:
         return escape_markdown(version, version=2)
     return version
@@ -244,7 +245,7 @@ def build_plugin_manager(config=None, host_database=None, *, config_path=None):
 
 
 def build_host_startup_notice_text():
-    return "✅ Telepiplex 启动完成\n\n可使用 /plugin 查看并安装 Feature"
+    return "✅ Telepiplex 已启动\n/start 命令 · /plugin 模块"
 
 
 def queue_host_startup_notice():
@@ -305,12 +306,10 @@ async def send_plugin_update_notification(application, update):
         application.bot,
         chat_id=allowed_user,
         text=(
-            "🆕 发现兼容的 Feature 更新\n\n"
-            f"插件：{update.plugin_id}\n"
-            f"当前版本：{update.current_version}\n"
-            f"目标版本：{update.target_version}"
+            f"🆕 {update.plugin_id} 有可用更新\n"
+            f"{update.current_version} → {update.target_version}"
             f"{commit_line}\n\n"
-            "仅在点击“确认更新”后执行；Host 不会静默更新。"
+            "也可稍后在 /plugin 更新。"
         ),
         reply_markup=keyboard,
     )
@@ -447,7 +446,7 @@ async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_bot_message_safely(
             context.bot,
             chat_id=update.effective_chat.id,
-            text="❌ Host 配置读取失败；继续使用重载前配置，Feature 未重载。",
+            text="无法读取 config.yaml，仍使用原设置。",
         )
         return
 
@@ -457,7 +456,7 @@ async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_bot_message_safely(
             context.bot,
             chat_id=update.effective_chat.id,
-            text="❌ Host 配置已读取，但 Feature 管理器不可用；请重启 Host。",
+            text="暂时无法加载模块，请重启 Telepiplex。",
         )
         return
 
@@ -472,55 +471,47 @@ async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_bot_message_safely(
             context.bot,
             chat_id=update.effective_chat.id,
-            text="❌ Host 配置值无效；继续使用重载前配置，Feature 未重载。",
+            text="config.yaml 中有无效设置，仍使用原配置。",
         )
         return
-    hot_fields = hot_runtime_changed_fields(previous, init.bot_config)
-    feature_lines = []
-    feature_failed = False
+    failed_modules = []
+    reload_failed = False
     central_reload = getattr(manager, "central_config_enabled", False) is True
-    enabled_ids = _enabled_feature_ids(manager)
     if central_reload:
         try:
-            reloaded = await manager.reload_all_configs()
-            feature_lines.extend(f"✅ {plugin_id}" for plugin_id in reloaded)
+            await manager.reload_all_configs()
         except Exception as exc:
-            code = str(getattr(exc, "code", type(exc).__name__))
-            feature_failed = True
-            feature_lines.append(f"❌ 集中配置：{code}；相关插件继续使用重载前配置。")
+            if init.logger:
+                init.logger.error(f"模块配置重载失败: {getattr(exc, 'code', type(exc).__name__)}")
             apply_hot_runtime_config(manager, init.bot_config, previous)
             init.bot_config = previous
-            hot_fields = []
             restart_fields = []
-    for plugin_id in ([] if central_reload else enabled_ids):
-        try:
-            await manager.reload_config(plugin_id)
-        except Exception as exc:
-            code = str(getattr(exc, "code", type(exc).__name__))
-            feature_lines.append(f"❌ {plugin_id}：{code}")
-            feature_failed = True
-            if init.logger:
-                init.logger.error(f"Feature 配置重载失败 [{plugin_id}]: {code}")
-        else:
-            feature_lines.append(f"✅ {plugin_id}")
+            reload_failed = True
+    else:
+        for plugin_id in _enabled_feature_ids(manager):
+            try:
+                await manager.reload_config(plugin_id)
+            except Exception as exc:
+                failed_modules.append(MODULE_NAMES.get(plugin_id, plugin_id))
+                if init.logger:
+                    code = str(getattr(exc, "code", type(exc).__name__))
+                    init.logger.error(f"模块配置重载失败 [{plugin_id}]: {code}")
 
-    log_config_snapshot("配置已重新加载:")
-    lines = [
-        "⚠️ 配置重载部分失败。" if feature_failed else "✅ 配置重载完成。",
-        "",
-        "Host 已应用：" + ("、".join(hot_fields) if hot_fields else "无变更"),
-        "",
-        "Feature 重载结果：",
-    ]
-    lines.extend(feature_lines or [
-        "- 配置未变化，无需重载 Feature" if enabled_ids else "- 无已启用 Feature"
-    ])
+    log_config_snapshot("配置重载后:")
+    if reload_failed:
+        lines = ["配置未加载，仍使用原设置。请在 /config 核对。"]
+    elif failed_modules:
+        lines = [f"{'、'.join(failed_modules)} 未能加载新设置，请在 /config 核对。"]
+    else:
+        lines = ["配置已重新加载。"]
     if restart_fields:
-        lines.extend([
-            "",
-            "⚠️ 以下 Host 配置需重启后生效：",
-            ", ".join(restart_fields),
-        ])
+        labels = {
+            "bot_token": "机器人令牌", "plugins.root": "模块安装目录",
+            "plugins.runtime_root": "运行时目录", "plugins.catalog": "模块来源",
+            "plugins.catalog_refresh_interval": "模块列表刷新间隔",
+        }
+        fields = "、".join(labels.get(key, key) for key in restart_fields)
+        lines.append(f"重启 Telepiplex 后生效：{fields}")
     await send_bot_message_safely(
         context.bot,
         chat_id=update.effective_chat.id,
@@ -591,11 +582,7 @@ async def telepiplex_error_handler(update, context):
         f"TG-{update_id}" if update_id is not None else new_trace_id()
     )
     incident_id = new_incident_id()
-    frontend = (
-        "❌ Telepiplex 处理请求时发生错误。\n"
-        f"问题编号：{incident_id}\n"
-        "请保留该编号以便从日志中定位完整链路。"
-    )
+    frontend = "操作未完成，请先查看最新任务消息。"
     chat = getattr(update, "effective_chat", None)
     user = getattr(update, "effective_user", None)
     message = getattr(update, "effective_message", None)
@@ -632,7 +619,7 @@ async def telepiplex_error_handler(update, context):
             except Exception as send_error:
                 if init.logger is not None:
                     init.logger.error(
-                        "Telegram 错误编号通知发送失败",
+                        "Telegram 错误提示发送失败",
                         exc_info=(type(send_error), send_error, send_error.__traceback__),
                         event_name="telegram.error_notice.failed",
                         diagnostic_fields={

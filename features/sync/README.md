@@ -1,5 +1,7 @@
 # Plex Management Feature
 
+2.2.2 按媒体库列出 Plex 已接受和未能提交的扫描请求，提交失败时可用 `/scan` 重试。
+
 2.2.1 用户点击扫描时重新确认媒体库，立即执行的任务沿用该次确认结果。
 
 2.2.0 根据已整理的单集文件生成范围内的同步目标，跳过越界集和多集单文件。Plex 扫描仍由用户触发。
@@ -12,7 +14,7 @@
 
 2.1.1 仅同步 SDK 2.2.1 的字幕内容日志脱敏修复；Plex 扫描、增强与手动入口不变。
 
-当前版本：`2.2.1`；本地构建使用 SDK `2.7.0`；要求 Host API 1.11。本轮配套 Host `3.16.0`。用户可从整理完成后的选择卡主动进入 Plex 扫描；地址或 Token 未配置时隐藏入口。优先扫描本次分类对应库，未配置映射时显示既有媒体库选择，不自动扫描全部库。
+当前版本：`2.2.2`；本地构建使用 SDK `2.7.0`；要求 Host API 1.11。本轮配套 Host `3.16.1`。用户可从整理完成后的选择卡主动进入 Plex 扫描；地址或 Token 未配置时隐藏入口。优先扫描本次分类对应库，未配置映射时显示既有媒体库选择，不自动扫描全部库。
 
 `features/sync` 是独立 Feature 源码目录。Telepiplex 将其构建为不可变 `.tpx`，并在 Telepiplex 容器内以独立 venv/子进程运行。
 
@@ -40,11 +42,9 @@ scanning -> artwork -> audio -> subtitle -> completed
 
 同一张任务卡的海报翻页、选择进度和状态更新沿用原消息；文字转海报直接更新原消息，海报后的文字进度更新原 caption。已知消息编辑失败最多重试三次，仍失败时保留原消息游标和按钮，等待后续同目标更新继续；不通过另发文字或替代卡片恢复。新任务和重新打开待选项仍沿用原有的新发入口。
 
-- `/sync`：查看最近 Job；传入 Job ID 可查看单个任务和待处理选择。
-- `/scan`：实时列出 Plex 媒体库，扫描一个库或全部库。它是独立手动操作，不创建增强 Job，也不执行 artwork、audio、subtitle。
+- `/sync` 查看最近的入库任务。加上编号，例如 `/sync 12`，可以查看单个任务或继续选择海报、音轨和字幕。
+- `/scan` 列出可用的 Plex 媒体库。选择一个库或全部库后立即提交请求，请在 Plex 中查看扫描进度。这是独立手动操作，不创建增强任务。
 - `/sync_config`：交互配置 Plex、TMDB 和 Fanart.tv。MCP 仅通过 YAML 配置。
-
-`/scan` 的媒体库选择本身就是执行意图，点击后不会再要求二次确认。
 
 ## 配置与 MCP
 
@@ -57,7 +57,7 @@ MCP 对外地址由 `mcp.host`、`mcp.port`、`mcp.path` 控制；非本机监�
 纯本地验证构建（不读取 Git 元数据）：
 
 ```bash
-python tools/build_feature.py features/sync /tmp/sync-2.2.1.tpx \
+python tools/build_feature.py features/sync /tmp/sync-2.2.2.tpx \
   --repository local/telepiplex --branch main \
   --commit 0000000000000000000000000000000000000000
 ```

@@ -1212,6 +1212,22 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(plan_id, self.feature.plans)
                 self.assertFalse(self.host.calls)
 
+    def test_search_failure_hint_keeps_diagnostics_out_of_chat(self):
+        from telepiplex_search.service import _query_failure_hint
+
+        for kind, action in (("authentication_failed", "/config"), ("timeout", "重试"),
+                             ("connection_failed", "检查网络"), ("unexpected_error", "重试")):
+            with self.subTest(kind=kind):
+                hint = _query_failure_hint({
+                    "kind": kind, "http_status": 403 if kind == "authentication_failed" else 0,
+                    "message": "all query variants failed: https://example.invalid/?apikey=private",
+                })
+                self.assertIn(action, hint)
+                self.assertNotIn("apikey", hint)
+                self.assertNotIn("variants", hint)
+                if kind == "authentication_failed":
+                    self.assertNotIn("403", hint)
+
     async def test_prowlarr_failure_keeps_plan_and_offers_retry_exit(self):
         from telepiplex_search.adapters.prowlarr import ProwlarrRequestError
 
@@ -1257,8 +1273,8 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             }),
             2,
         )
-        self.assertIn("已等待 200 秒", failed["status_text"])
-        self.assertIn("搜索词：English Title", failed["status_text"])
+        self.assertEqual(failed["status_text"], "查询超时，请稍后重试。")
+        self.assertNotIn("搜索词", failed["status_text"])
         self.assertNotIn("Prowlarr", failed["status_text"])
         self.assertIn(plan_id, self.feature.plans)
 
@@ -1396,7 +1412,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         )
 
         text = action["actions"][0]["text"]
-        self.assertIn("资源搜索都按电影标题和年份检索", text)
+        self.assertIn("仍按电影片名和年份搜索", text)
         self.assertNotIn("Prowlarr", text)
 
     async def test_wrong_scope_never_enters_release_rank(self):
@@ -1552,7 +1568,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed["state"], "failed")
         self.assertEqual(
             failed["status_text"],
-            "媒体信息确认失败，请重新搜索。",
+            "无法确认作品，请核对片名或链接。",
         )
         self.assertNotIn("FeatureError", failed["status_text"])
 
@@ -1586,7 +1602,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         result = await self.feature._confirm_and_search(plan_id, stored)
         action = result["actions"][0]
 
-        self.assertIn("没有同身份、同范围的可用片源", action["text"])
+        self.assertIn("没找到匹配片源", action["text"])
         self.assertNotIn("keyboard", action.get("data") or {})
         self.assertNotIn(plan_id, self.feature.plans)
 
@@ -2519,7 +2535,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result["operation"]["state"], "running")
         await self.runtime.run("search-plan-")
-        self.assertIn("多个候选", self.host.reports[-1]["status_text"])
+        self.assertIn("匹配到多部作品", self.host.reports[-1]["status_text"])
         self.assertNotIn("AI", self.host.reports[-1]["status_text"])
         self.assertEqual(self.host.reports[-1]["state"], "failed")
         self.assertEqual(self.feature.plans, {})
@@ -2623,7 +2639,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
 
         report = self.host.reports[-1]
         self.assertEqual(report["state"], "awaiting_input")
-        self.assertIn("来源事实存在冲突", report["status_text"])
+        self.assertIn("不同来源的作品资料不一致", report["status_text"])
         self.assertNotIn("source_fact_conflict", report["status_text"])
         self.assertNotIn("wikipedia:Q-conflict", report["status_text"])
         self.assertNotIn("field:year", report["status_text"])
@@ -3231,7 +3247,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("selected_release_id", stored)
         self.assertEqual(current["state"], "awaiting_input")
         self.assertEqual(current["stage"], "release_selection")
-        self.assertIn("已从结果中移除", current["status_text"])
+        self.assertIn("已移除此片源", current["status_text"])
         buttons = [
             button
             for row in current["details"]["keyboard"]
@@ -3311,7 +3327,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["state"], "awaiting_input")
         self.assertEqual(current["stage"], "release_selection")
         self.assertIn(
-            "当前搜索结果均无法取得下载内容",
+            "没有可用下载链接",
             current["status_text"],
         )
         self.assertEqual(
@@ -3426,7 +3442,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(current["state"], "failed")
         self.assertEqual(
             current["status_text"],
-            "115 下载未安装，无法提交片源。",
+            "未提交下载，请在 /plugin 启用 115 下载。",
         )
         self.assertEqual(current["control"], "")
         self.assertEqual(self.host.calls, [])
@@ -3508,7 +3524,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             if report["stage"] == "submitting_download"
             and report["state"] == "running"
         )
-        self.assertEqual(submitting["status_text"], "已选定片源，提交下载")
+        self.assertEqual(submitting["status_text"], "正在提交 115 下载…")
 
         seal_index = next(
             index for index, item in enumerate(self.host.timeline)
@@ -3655,7 +3671,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(calls, ["唯一候选"])
         self.assertNotIn(plan_id, self.feature.plans)
-        self.assertIn("没有继续查询其他来源", result["actions"][0]["text"])
+        self.assertIn("已取消搜索", result["actions"][0]["text"])
 
     async def test_cancelling_queued_planning_and_refresh_workers_is_terminal(self):
         self.runtime.spawn = lambda worker, **kwargs: asyncio.create_task(worker)
@@ -3881,8 +3897,8 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("<b>中文标题1 2024</b>", report["status_text"])
         self.assertNotIn("English Title", report["status_text"])
-        self.assertIn("类型：电影", report["status_text"])
-        self.assertIn("来源：豆瓣", report["status_text"])
+        self.assertIn("电影 · ", report["status_text"])
+        self.assertIn(" · 豆瓣", report["status_text"])
         for internal in (
             "匹配参考",
             "评分",
@@ -4189,8 +4205,8 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         })
 
         visible = html.unescape(re.sub(r"<[^>]+>", "", action["text"]))
-        self.assertEqual(visible.count("类型：剧集"), 1)
-        self.assertEqual(visible.count("类型：动画剧集"), 1)
+        self.assertEqual(visible.count("\n剧集"), 1)
+        self.assertEqual(visible.count("\n动画剧集"), 1)
 
     def test_candidate_grid_uses_chinese_original_year_in_body_and_button(self):
         plan = ranked_search_plan()
@@ -4321,7 +4337,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertLessEqual(len(visible), 1024)
         self.assertEqual(len(action["data"]["poster_items"]), 5)
         self.assertEqual(
-            action["text"].count("来源：维基百科、豆瓣、TVDB"),
+            action["text"].count(" · 维基百科、豆瓣、TVDB"),
             5,
         )
         self.assertNotIn("<a ", action["text"])
@@ -4371,10 +4387,21 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             "https://image.example/top.jpg",
         )
         self.assertIn(
-            "总览：一名年轻电影制作人进入诡异的后室，并试图找到出口。",
+            "简介：一名年轻电影制作人进入诡异的后室，并试图找到出口。",
             action["text"],
         )
-        self.assertIn("国家/地区：美国", action["text"])
+        self.assertIn(" · 美国", action["text"])
+
+    def test_candidate_grid_keeps_long_synopsis_to_one_short_excerpt(self):
+        candidate = ranked_search_plan()["candidates"][0]
+        candidate["media_metadata"]["identity"]["summary"] = "很长的剧情简介" * 100
+        action = self.feature._candidate_grid_action({
+            "candidates": [candidate],
+            "plan": {"plan_id": "long-synopsis"},
+        })
+        summary = next(line for line in action["text"].splitlines() if line.startswith("简介："))
+        self.assertLessEqual(len(summary.removeprefix("简介：")), 100)
+        self.assertTrue(summary.endswith("…"))
 
     def test_single_candidate_without_remote_poster_uses_grid_placeholder(self):
         plan = ranked_search_plan()
@@ -4429,7 +4456,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("series_root", action["text"])
         self.assertEqual(
             action["data"]["keyboard"][0][0]["text"],
-            "选择并验证",
+            "选择这部作品",
         )
         self.assertEqual(set(action["data"]), {"keyboard", "photo_url"})
         self.assertNotIn("candidate_key", action["data"])
@@ -4471,7 +4498,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             "想见你 (想見你) 2019",
         )
         self.assertNotIn("Someday or One Day", action["text"])
-        self.assertIn("国家/地区：美国", action["text"])
+        self.assertIn(" · 美国", action["text"])
         self.assertNotIn("candidate_key", action["data"])
 
     async def test_unified_single_candidate_requires_user_confirmation(self):
@@ -4556,7 +4583,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(result.get("actions"))
         self.assertIn(
-            "无法验证该剧集的季集范围",
+            "无法确认季集",
             result["actions"][0]["text"],
         )
         self.assertEqual(
@@ -4654,7 +4681,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         )
 
         self.assertEqual(hydrate.call_count, 1)
-        self.assertIn("已验证季集范围", result["actions"][0]["text"])
+        self.assertIn("无法确认季集", result["actions"][0]["text"])
         self.assertNotIn("operation", result)
 
     @patch("telepiplex_search.service.hydrate_frozen_candidate")
@@ -4817,7 +4844,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             button
             for row in keyboard
             for button in row
-            if button["text"] == "重试精确读取"
+            if button["text"] == "重新读取"
         )
         self.assertEqual(
             retry["callback_data"],
@@ -5570,7 +5597,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
 
         try:
-            self.assertIn("严格媒体元数据不完整", result["actions"][0]["text"])
+            self.assertIn("作品资料不完整", result["actions"][0]["text"])
             self.assertFalse(poster_task.done())
             self.assertEqual(poster_task.cancelling(), 0)
         finally:
@@ -5614,7 +5641,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0)
 
         try:
-            self.assertIn("无法验证该剧集", result["actions"][0]["text"])
+            self.assertIn("无法确认季集", result["actions"][0]["text"])
             self.assertFalse(poster_task.done())
             self.assertEqual(poster_task.cancelling(), 0)
         finally:
@@ -5676,7 +5703,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             "0",
         )
 
-        self.assertIn("已验证季集范围", result["actions"][0]["text"])
+        self.assertIn("无法确认季集", result["actions"][0]["text"])
         self.assertNotIn("operation", result)
 
     @patch("telepiplex_search.service.hydrate_frozen_candidate_anchor")
@@ -5725,7 +5752,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             for button in row
         }
         self.assertNotIn(f"search:select:{plan_id}:0", callbacks)
-        self.assertIn("规范拉丁标题", action["text"])
+        self.assertIn("作品资料不完整", action["text"])
         self.assertNotIn("canonical_latin_title", action["text"])
         self.assertNotIn("可重试", action["text"])
 
@@ -5750,7 +5777,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         )
 
         conflict_action = conflict["actions"][0]
-        self.assertIn("来源事实存在冲突", conflict_action["text"])
+        self.assertIn("不同来源的作品资料不一致", conflict_action["text"])
         self.assertNotIn("source_fact_conflict", conflict_action["text"])
         self.assertNotIn("wikipedia:Q-conflict", conflict_action["text"])
         self.assertNotIn("field:year", conflict_action["text"])
@@ -6015,7 +6042,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         })
         await self.runtime.run("search-select-")
         self.assertIn(
-            "Specials",
+            "特别篇",
             self.host.reports[-1]["details"]["keyboard"][0][0]["text"],
         )
 
@@ -7137,9 +7164,9 @@ class FeatureSourceContractTest(unittest.TestCase):
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(manifest["version"], "2.17.0")
+        self.assertEqual(manifest["version"], "2.17.1")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
-        self.assertEqual(project["project"]["version"], "2.17.0")
+        self.assertEqual(project["project"]["version"], "2.17.1")
         self.assertEqual(
             project["project"]["dependencies"][0],
             "telepiplex-plugin-sdk==2.7.0",
@@ -7173,14 +7200,14 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/search-2.17.0.tpx", source)
+        self.assertIn("/tmp/search-2.17.1.tpx", source)
         self.assertIn("豆瓣", source)
         self.assertIn("用户确认", source)
         self.assertIn("不调用 AI", source)
         self.assertIn("Wikipedia", source)
         self.assertIn("TVDB", source)
         self.assertIn("Rename", source)
-        self.assertNotIn("dist/search-2.17.0.tpx", source)
+        self.assertNotIn("dist/search-2.17.1.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

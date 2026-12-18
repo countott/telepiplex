@@ -24,7 +24,7 @@ class FakeManager:
     async def _operation(self, name, value):
         self.calls.append((name, value))
         return SimpleNamespace(
-            state="active",
+            state={"disable": "disabled", "remove": "removed"}.get(name, "active"),
             plugin_id=str(value).split("@", 1)[0],
             version="1.0.0",
             message=f"{name} complete",
@@ -85,6 +85,22 @@ class FakeManager:
 
 
 class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
+    async def test_remove_names_dependent_modules_and_keeps_raw_error_out_of_chat(self):
+        from app.handlers.plugin_handler import plugin_command
+        from app.runtime.plugin_manager import PluginOperationError
+
+        update, context, manager = self._request(["remove", "download"])
+        manager.remove = AsyncMock(side_effect=PluginOperationError(
+            "required_by_plugin", "internal error", {"dependents": ["search", "rename"]},
+        ))
+        with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+            await plugin_command(update, context)
+        message = update.effective_message.reply_text.await_args.args[0]
+        self.assertIn("媒体搜索、媒体整理", message)
+        self.assertIn("停用", message)
+        self.assertNotIn("required_by_plugin", message)
+        self.assertNotIn("internal error", message)
+
     def _request(self, args, user_id=1):
         update = Mock()
         update.update_id = 99
@@ -405,7 +421,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
     async def test_central_save_feedback_reports_actual_switched_consumers(self):
         from app.handlers.plugin_handler import handle_feature_result
 
-        for affected, expected in ((["sync"], "已重新加载：sync。"), ([], "没有运行中的插件切换配置。")):
+        for affected, expected in ((["sync"], "设置已生效。"), ([], "设置已保存。")):
             with self.subTest(affected=affected):
                 update, context, manager = self._request([], user_id=1)
                 manager.central_config_enabled = True
@@ -417,8 +433,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
                     "actions": [], "config_patch": {"metadata": {"tmdb": {"api_key": "new-secret"}}},
                 })
                 message = update.effective_message.reply_text.await_args.args[0]
-                self.assertIn("已保存到顶层 config.yaml", message)
-                self.assertIn(expected, message)
+                self.assertEqual(message, expected)
                 self.assertNotIn("search", message)
                 self.assertNotIn("new-secret", message)
                 self.assertNotIn("result-secret", message)
@@ -543,7 +558,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertIsNone(coordinator.active(10, 1))
             route.client.request.assert_not_awaited()
-            query.answer.assert_awaited_once_with("正在回滚配置...")
+            query.answer.assert_awaited_once_with("正在恢复原配置…")
 
     async def test_feature_result_persists_operation_and_injects_missing_exit(self):
         from app.runtime.interaction_coordinator import InteractionCoordinator
@@ -1851,7 +1866,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             messages,
             [
-                "正在保存配置。",
+                "正在保存配置…",
                 "配置已更新。",
             ],
         )
@@ -1912,10 +1927,11 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
                 },
             })
 
-            self.assertIn(
-                "配置不可用。",
-                update.effective_message.reply_text.await_args.args[0],
-            )
+            message = update.effective_message.reply_text.await_args.args[0]
+            self.assertIn("配置暂不可用", message)
+            self.assertIn("未保存", message)
+            self.assertIn("/config", message)
+            self.assertEqual(coordinator.get("op-no-config-manager").status_text, message)
             self.assertEqual(
                 coordinator.get("op-no-config-manager").state,
                 "failed",
@@ -1949,22 +1965,22 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
         from app.handlers.plugin_handler import plugin_command
 
         cases = (
-            ("install", "echo@1.0.0", "echo@1.0.0"),
-            ("update", "echo@2.0.0", "echo@2.0.0"),
-            ("enable", "echo", "echo"),
-            ("disable", "echo", "echo"),
-            ("rollback", "echo", "echo"),
-            ("remove", "echo", "echo"),
+            ("install", "echo@1.0.0", "已安装"),
+            ("update", "echo@2.0.0", "已更新至"),
+            ("enable", "echo", "已启用"),
+            ("disable", "echo", "已停用"),
+            ("rollback", "echo", "已回滚到"),
+            ("remove", "echo", "已移除"),
         )
         for command, raw, expected in cases:
             with self.subTest(command=command):
                 update, context, manager = self._request([command, raw])
                 with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
                     await plugin_command(update, context)
-                self.assertEqual(manager.calls, [(command, expected)])
+                self.assertEqual(manager.calls, [(command, raw)])
                 messages = [call.args[0] for call in update.effective_message.reply_text.await_args_list]
-                self.assertIn("处理中", messages[0])
-                self.assertIn("complete", messages[-1])
+                self.assertIn(f" {raw}…", messages[0])
+                self.assertIn(expected, messages[-1])
 
     async def test_status_doctor_usage_and_authorization(self):
         from app.handlers.plugin_handler import plugin_command
@@ -2280,7 +2296,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
         with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
             await dynamic_command_gateway(update, context)
 
-        self.assertIn("无效响应", update.effective_message.reply_text.await_args.args[0])
+        self.assertIn("暂时无法获取结果", update.effective_message.reply_text.await_args.args[0])
 
     async def test_feature_send_photo_action_preserves_namespaced_keyboard(self):
         from app.handlers.plugin_handler import _render_actions
@@ -2564,7 +2580,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(message_kind)
         update.effective_message.reply_photo.assert_not_awaited()
         self.assertIn(
-            "无效响应",
+            "暂时无法获取结果",
             update.effective_message.reply_text.await_args.args[0],
         )
 
@@ -2788,7 +2804,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
         update.callback_query.answer.assert_awaited_once()
         client.request.assert_awaited_once()
         self.assertIn(
-            "无效响应",
+            "暂时无法获取结果",
             update.callback_query.edit_message_text.await_args.args[0],
         )
         update.effective_message.reply_text.assert_not_awaited()
@@ -2822,7 +2838,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             await dynamic_callback_gateway(update, context)
 
         update.callback_query.answer.assert_awaited_once_with(
-            text="处理中...",
+            text="正在处理…",
         )
         update.effective_message.edit_text.assert_awaited_once()
 
@@ -3012,7 +3028,8 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             await plugin_command(update, context)
 
         message = update.effective_message.reply_text.await_args_list[-1].args[0]
-        self.assertIn("enable_failed", message)
+        self.assertIn("启用失败", message)
+        self.assertNotIn("enable_failed", message)
         self.assertNotIn("secret-value", message)
 
     async def test_successful_lifecycle_reports_command_menu_sync_failure(self):
@@ -3031,8 +3048,8 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.calls, [("enable", "echo")])
         context.application.bot.set_my_commands.assert_awaited_once()
         message = update.effective_message.reply_text.await_args_list[-1].args[0]
-        self.assertIn("命令列表同步失败", message)
-        self.assertIn("不会回滚", message)
+        self.assertIn("命令菜单暂未更新", message)
+        self.assertEqual(message.count("已启用"), 1)
 
     async def test_disabling_feature_clears_its_sessions(self):
         from app.handlers.plugin_handler import plugin_command
@@ -3165,7 +3182,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(manager.calls, [])
         self.assertIn(
-            "暂不更新",
+            "已跳过本次更新",
             update.callback_query.edit_message_text.await_args.args[0],
         )
 
@@ -3224,7 +3241,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             "host-config-direct:download",
         )
 
-    async def test_update_success_reports_added_config_keys_without_values(self):
+    async def test_update_success_shows_version_without_migration_keys_or_values(self):
         from app.handlers.plugin_handler import plugin_update_callback
 
         update, context, manager = self._request([], user_id=1)
@@ -3246,8 +3263,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             await plugin_update_callback(update, context)
 
         message = update.callback_query.edit_message_text.await_args_list[-1].args[0]
-        self.assertIn("新增配置项：mcp.path、service.timeout", message)
-        self.assertIn("已移除过期配置项：ai", message)
+        self.assertEqual(message, "echo · 已更新至 2.0.0")
         self.assertNotIn("operator-secret", message)
 
     async def test_host_update_callback_sanitizes_manager_errors(self):
@@ -3268,10 +3284,11 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             await plugin_update_callback(update, context)
 
         message = update.callback_query.edit_message_text.await_args_list[-1].args[0]
-        self.assertIn("update_failed", message)
+        self.assertIn("更新失败", message)
+        self.assertNotIn("update_failed", message)
         self.assertNotIn("secret-value", message)
 
-    async def test_host_update_callback_reports_safe_config_error_paths(self):
+    async def test_host_update_callback_links_to_repair_without_internal_paths(self):
         from app.runtime.plugin_manager import PluginOperationError
         from app.handlers.plugin_handler import plugin_update_callback
 
@@ -3293,8 +3310,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             await plugin_update_callback(update, context)
 
         message = update.callback_query.edit_message_text.await_args_list[-1].args[0]
-        self.assertIn("config_migration_required", message)
-        self.assertIn("请检查配置项：legacy、service.timeout", message)
+        self.assertEqual(message, "请在 /config 打开“迁移诊断与修复”。")
         self.assertNotIn("operator-secret", message)
 
     async def test_plugin_overview_lists_ready_and_blocked_candidates(self):
@@ -3365,7 +3381,7 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
 
         call = update.effective_message.reply_text.await_args
         message = call.args[0]
-        self.assertIn("可更新", message)
+        self.assertEqual(message.count("download 1.0.0"), 1)
         self.assertIn("download 1.0.0 → 1.1.0", message)
         callbacks = [
             row[0].callback_data
@@ -3403,7 +3419,8 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             row[0].callback_data
             for row in call.kwargs["reply_markup"].inline_keyboard
         ]
-        self.assertIn("updates_unavailable", message)
+        self.assertIn("模块列表可能不完整", message)
+        self.assertNotIn("updates_unavailable", message)
         self.assertNotIn("secret-value", message)
         self.assertIn(
             "host-plugin-install:confirm:download@1.0.0",
@@ -3435,7 +3452,8 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             row[0].callback_data
             for row in call.kwargs["reply_markup"].inline_keyboard
         ]
-        self.assertIn("catalog_unavailable", message)
+        self.assertIn("模块列表可能不完整", message)
+        self.assertNotIn("catalog_unavailable", message)
         self.assertNotIn("secret-value", message)
         self.assertIn(
             "host-plugin-update:confirm:download@1.1.0",
@@ -3471,8 +3489,9 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             await plugin_command(update, context)
 
         message = update.effective_message.reply_text.await_args.args[0]
-        self.assertIn("catalog_unavailable", message)
-        self.assertIn("/plugin install", message)
+        self.assertIn("模块列表可能不完整", message)
+        self.assertNotIn("catalog_unavailable", message)
+        self.assertIn("/plugin help", message)
         self.assertNotIn("secret-value", message)
 
     async def test_host_install_callback_requires_authorization_and_click(self):
@@ -3527,7 +3546,8 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
             await plugin_install_callback(update, context)
 
         message = update.callback_query.edit_message_text.await_args_list[-1].args[0]
-        self.assertIn("install_failed", message)
+        self.assertIn("安装失败", message)
+        self.assertNotIn("install_failed", message)
         self.assertNotIn("secret-value", message)
 
 

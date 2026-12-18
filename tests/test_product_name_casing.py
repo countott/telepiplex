@@ -29,7 +29,7 @@ class ProductNameCasingTest(unittest.TestCase):
 
         help_text = build_start_help(None, "v1.2.3-host")
         self.assertIn("<b>Telepiplex v1.2.3-host</b>", help_text)
-        self.assertIn("<b>Telepiplex</b>", help_text)
+        self.assertEqual(help_text.count("Telepiplex"), 1)
         self.assertNotIn("<b>telepiplex", help_text)
         for name in ("README.md", "README_EN.md"):
             with self.subTest(file=name):

@@ -142,7 +142,7 @@ class SharedConfigHandlerTest(unittest.IsolatedAsyncioTestCase):
     async def test_save_feedback_reports_only_consumers_actually_switched(self):
         from app.handlers.shared_config_handler import shared_config_callback, shared_config_message
 
-        for affected, expected in ((["sync"], "已重新加载：sync。"), ([], "没有运行中的插件切换配置。")):
+        for affected, expected in ((["sync"], "设置已生效。"), ([], "设置已保存。")):
             with self.subTest(affected=affected):
                 update, context, manager = self.request()
                 manager.configure_shared.return_value = SimpleNamespace(details={
@@ -157,8 +157,7 @@ class SharedConfigHandlerTest(unittest.IsolatedAsyncioTestCase):
                     update.callback_query.data = update.callback_query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
                     await shared_config_callback(update, context)
                 message = update.callback_query.edit_message_text.await_args.args[0]
-                self.assertIn("已保存到顶层 config.yaml", message)
-                self.assertIn(expected, message)
+                self.assertEqual(message, expected)
                 self.assertNotIn("search", message)
                 for secret in ("private-token", "replacement-secret", "result-secret"):
                     self.assertNotIn(secret, message)

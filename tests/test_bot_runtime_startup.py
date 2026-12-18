@@ -29,9 +29,9 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
     async def test_core_runtime_version_matches_current_host_release(self):
         bot_module = await asyncio.to_thread(load_bot_module)
 
-        self.assertEqual(bot_module.get_version(), "v3.16.0-host")
+        self.assertEqual(bot_module.get_version(), "v3.16.1-host")
 
-    async def test_uncaught_telegram_error_uses_the_same_sanitized_incident_in_frontend_and_machine_log(self):
+    async def test_uncaught_telegram_error_keeps_incident_number_only_in_machine_log(self):
         from app.utils.logger import Logger
 
         bot_module = await asyncio.to_thread(load_bot_module)
@@ -69,7 +69,8 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
             )
             incident_id = event["identity"]["incident_id"]
             self.assertTrue(incident_id.startswith("INC-"))
-            self.assertIn(incident_id, frontend)
+            self.assertNotIn(incident_id, frontend)
+            self.assertIn("操作未完成", frontend)
             self.assertEqual(event["facts"]["user_surface"]["text"], frontend)
             self.assertEqual(event["identity"]["trace_id"], "TG-991")
             self.assertIn("Traceback", event["error"]["stack"])
@@ -580,7 +581,7 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
         manager.reload_all_configs.assert_awaited_once()
         self.assertNotIn("secret-value", str(bot.send_message.await_args))
 
-    async def test_reload_reports_each_feature_and_continues_after_failure(self):
+    async def test_reload_reports_only_failures_and_pending_restart(self):
         bot_module = await asyncio.to_thread(load_bot_module)
         from app.runtime.plugin_manager import PluginOperationError
 
@@ -643,12 +644,11 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
             ["bad", "good"],
         )
         text = bot.send_message.await_args.kwargs["text"]
-        self.assertIn("配置重载部分失败", text)
-        self.assertIn("Host 已应用：无变更", text)
-        self.assertIn("✅ good", text)
-        self.assertIn("❌ bad：invalid_config", text)
+        self.assertIn("bad 未能加载新设置", text)
+        self.assertNotIn("invalid_config", text)
+        self.assertNotIn("good", text)
         self.assertNotIn("top-secret-value", text)
-        self.assertIn("bot_token", text)
+        self.assertIn("重启 Telepiplex 后生效：机器人令牌", text)
 
     async def test_reload_rejects_invalid_host_yaml_without_touching_features(self):
         bot_module = await asyncio.to_thread(load_bot_module)
@@ -677,7 +677,7 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
             await bot_module.reload(update, context)
 
         manager.reload_config.assert_not_awaited()
-        self.assertIn("Host 配置读取失败", bot.send_message.await_args.kwargs["text"])
+        self.assertIn("无法读取 config.yaml，仍使用原设置", bot.send_message.await_args.kwargs["text"])
 
     async def test_host_install_callback_is_reserved_before_feature_callbacks(self):
         bot_module = await asyncio.to_thread(load_bot_module)
@@ -724,7 +724,7 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
             handler_names.index("MessageHandler"),
         )
         self.assertIn(
-            ("config", "配置 Feature"),
+            ("config", "连接、授权与目录"),
             [(item.command, item.description) for item in bot_module.HOST_BOT_COMMANDS],
         )
 

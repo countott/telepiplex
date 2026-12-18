@@ -9,6 +9,9 @@ import unicodedata
 
 _PROVIDER_LABELS = {
     "douban": "豆瓣",
+    "tmdb": "TMDB",
+    "wikidata": "Wikidata",
+    "anilist": "AniList",
     "tvdb": "TVDB",
     "wikipedia": "Wikipedia",
 }
@@ -110,21 +113,21 @@ def build_identity_presentation(contract: dict) -> dict:
         for item in identity.get("countries") or ()
         if _text(item)
     ]
-    country_label = "、".join(dict.fromkeys(countries)) or "地区未知"
+    country_label = "、".join(dict.fromkeys(countries))
     provider_values = _providers(contract)
     provider_label = "、".join(
         _PROVIDER_LABELS.get(item, item)
         for item in provider_values
-    ) or "来源未知"
+    )
     scope, season_number, episode_number = _scope_coordinates(contract)
     scope_label = _scope(contract, media_type)
     year = _text(identity.get("year")) or "年份未知"
-    text = (
-        f"{title}\n"
-        f"{year}｜{country_label}｜{media_label}｜{scope_label}\n"
-        f"来源：{provider_label}\n"
-        "已确认身份，开始搜索"
-    )
+    # The same poster is used for search and organization. Keep progress separate.
+    facts = [media_label]
+    if scope_label != media_label:
+        facts.append(scope_label)
+    facts.extend(filter(None, (country_label, provider_label)))
+    text = f"{title} {year}\n" + "｜".join(facts)
     stable_identity = {
         "external_ids": dict(identity.get("external_ids") or {}),
         "title": title,

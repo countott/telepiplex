@@ -1594,7 +1594,7 @@ class WorkDiscoveryServiceTest(unittest.IsolatedAsyncioTestCase):
         action = result["actions"][0]
         self.assertEqual(action["kind"], "send_photo_grid")
         self.assertEqual(action["data"]["poster_items"][0]["poster_url"], "")
-        self.assertIn("来源：维基百科", action["text"])
+        self.assertIn("剧集 · 维基百科", action["text"])
 
 
 if __name__ == "__main__":

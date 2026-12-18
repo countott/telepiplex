@@ -10,8 +10,8 @@ from app.runtime.config_role_edits import make_change
 ROLES = (*ROLE_CONSUMERS, 'media_category_order')
 ROLE_PATH = ('shared','directory_roles')
 ENTITIES = ('shared','directories')
-ROLE_LABEL = dict(media_categories='四分类绑定', manual_downloads='手动下载菜单（按顺序）',
-                  unorganized_inventory='额外盘点根', standalone_subtitles='独立字幕导出',
+ROLE_LABEL = dict(media_categories='分类目录与 Plex 库', manual_downloads='手动下载菜单（按顺序）',
+                  unorganized_inventory='额外扫描目录', standalone_subtitles='单独查找字幕的保存目录',
                   media_category_order='分类顺序')
 
 
@@ -44,11 +44,11 @@ def directory_rows(document):
         value = _get(document,path)
         if name.startswith('entity:') and isinstance(value,dict):
             value = {k:value[k] for k in ('name','path') if k in value}
-        return Directory(name,label,'未显式设置' if value is _ABSENT else json.dumps(value,ensure_ascii=False),
+        return Directory(name,label,'未单独设置' if value is _ABSENT else json.dumps(value,ensure_ascii=False),
                          {p:_get(document,p) for p in (*guards,path,('config_version',))})
     rows = [row('entity:'+key, f'{key} · '+('、'.join(refs(roles,key)) or '未引用'), (*ENTITIES,key), [ROLE_PATH])
             for key in entities if _KEY.fullmatch(key)]
-    rows.append(row('new','新增目录（稳定 ID）',ENTITIES,[]))
+    rows.append(row('new','新增目录',ENTITIES,[]))
     for role in ROLES:
         rows.append(row(role,ROLE_LABEL[role],(*ROLE_PATH,role),[ENTITIES]))
     return rows

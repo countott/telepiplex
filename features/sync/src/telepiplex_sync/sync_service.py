@@ -28,6 +28,19 @@ from .context import logger
 
 STEP_ORDER = ("scanning", "artwork", "audio", "subtitle")
 GATING_STEPS = {"scanning"}
+SELECTION_NAMES = {"artwork": "海报", "audio": "音轨", "subtitle": "字幕"}
+JOB_STATUS = {
+    "queued": "等待入库",
+    "scanning": "正在扫描媒体库",
+    "artwork": "正在处理海报",
+    "audio": "正在处理音轨",
+    "subtitle": "正在处理字幕",
+    "awaiting_selection": "等待你选择",
+    "completed": "入库完成",
+    "failed": "入库失败",
+    "interrupted": "入库已中断",
+    "cancelled": "入库已停止",
+}
 PLEX_VIDEO_EXTENSIONS = {
     ".avi", ".flv", ".m2ts", ".m4v", ".mkv", ".mov", ".mp4",
     ".ts", ".webm", ".wmv",
@@ -1515,15 +1528,21 @@ class LibrarySyncService:
             return
         self.notifier(
             job["payload"].get("user_id"),
-            f"⚠️ Plex {waiting['kind']} 需要确认\n任务 {job['id']}",
+            f"Plex 任务 #{job['id']} 等待你选择{SELECTION_NAMES.get(waiting['kind'], '选项')}。",
             waiting,
         )
 
     @staticmethod
     def format_job_summary(job):
-        if job.get("state") == "completed":
-            return "Plex 入库完成。"
-        return "Plex 入库失败，请检查 Plex。"
+        state = job.get("state")
+        status = JOB_STATUS.get(state, "任务状态未知")
+        name = str((job.get("payload") or {}).get("resource_name") or "").strip()
+        text = f"Plex {status}" + (f" · {name[:180]}" if name else "")
+        if state == "failed":
+            return text + "\n请核对 Plex 连接和媒体库路径。"
+        if state in {"cancelled", "interrupted"}:
+            return text + "\n之前的更改会保留。"
+        return text
 
     def retry_job(self, job_id):
         job = self.jobs.get(job_id)

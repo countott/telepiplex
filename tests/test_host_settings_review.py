@@ -166,11 +166,11 @@ def test_two_bad_caption_fields_repaired_in_one_editor_commit(tmp_path,monkeypat
         rows=update.callback_query.edit_message_text.await_args.kwargs['reply_markup'].inline_keyboard
         update.callback_query.data=next(b.callback_data for row in rows for b in row if label in b.text)
         asyncio.run(shared_config_callback(update,ctx))
-    for field,value in [('output_path','/subs'),('roots','["/archive"]')]:
+    for field,value in [('字幕保存目录','/subs'),('本地字幕目录','["/archive"]')]:
         click(field)
         update.effective_message.text=value
         asyncio.run(shared_config_message(update,ctx))
-        if field=='output_path':
+        if field=='字幕保存目录':
             click('确认保存')
             assert manager.store.central_config.read()['features']['caption']['output_path']=='../bad'
             assert ctx.user_data['host_shared_config'][(10,1)]['repairs']
@@ -207,7 +207,7 @@ def test_large_directory_cards_are_paged(tmp_path,monkeypatch):
             break
         click(nxt)
     assert all(any(key in text for text in seen) for key in entities)
-    click(next(b for b in buttons if '独立字幕导出' in b.text))
+    click(next(b for b in buttons if '单独查找字幕的保存目录' in b.text))
     buttons=screen()
     initial=buttons[0]
     click(next(b for b in buttons if '选项下一页' in b.text))

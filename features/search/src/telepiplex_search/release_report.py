@@ -34,7 +34,7 @@ def circled_number(number: int) -> str:
 
 
 def _clip(value, limit: int) -> str:
-    text = " ".join(str(value or "").split())
+    text = " ".join(str(value if value is not None else "").split())
     if len(text) <= limit:
         return text
     return text[:max(1, limit - 1)].rstrip() + "…"
@@ -227,19 +227,21 @@ def _compact_scope(value) -> str:
 def release_confirmation(plan_id: str, release_id: str, item: dict, selected_path: str) -> dict:
     """Expose the original provider facts before any download is submitted."""
     title = str(item.get("title") or "未提供标题")
-    lines = ["请核对原始片源", "", "原始标题：", title[:2200]]
+    lines = [f"下载到 115 · {_clip(selected_path, 200)}", title[:2200]]
     alternative = str(item.get("sort_title") or item.get("sortTitle") or "")
     if alternative and alternative != title:
-        lines.extend(["", "原始排序标题：", alternative[:600]])
-    lines.extend([
-        "", f"站点：{_clip(item.get('indexer') or '未知', 100)}",
-        f"大小：{_approx_size_label(item.get('size'))}｜做种：{_clip(item.get('seeders', '未知'), 30)}",
-        f"发布时间：{_clip(item.get('publish_date') or '未知', 60)}｜文件数：{_clip(item.get('files') if item.get('files') is not None else '未知', 30)}",
-        f"名称解析：{_clip(_specifications(item), 300)}",
-        f"保存到：{_clip(selected_path, 200)}", "",
-        "音轨和声道仅按资源名称识别，未知项不代表资源具备该规格。",
-        "请核对原始信息；确认后才会提交 115 下载。",
-    ])
+        lines.append("排序标题：" + alternative[:600])
+    facts = [_clip(item.get("indexer"), 100), _approx_size_label(item.get("size"))]
+    if seeders := _clip(item.get("seeders"), 30):
+        facts.append(f"做种 {seeders}")
+    if files := _clip(item.get("files"), 30):
+        facts.append(f"{files} 个文件")
+    if item.get("publish_date"):
+        facts.append(_clip(item["publish_date"], 60))
+    lines.append(" · ".join(filter(None, facts)))
+    specs = _specifications(item)
+    if specs != "?ch":
+        lines.append("推测规格：" + _clip(specs, 300))
     keyboard = [[{
         "text": "确认下载", "callback_data": f"search:release_confirm:{plan_id}:{release_id}",
     }, {"text": "返回结果", "callback_data": f"search:release_back:{plan_id}"}]]
@@ -247,7 +249,7 @@ def release_confirmation(plan_id: str, release_id: str, item: dict, selected_pat
     try:
         parsed = urlsplit(info_url)
         if parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username:
-            keyboard.append([{"text": "原站种子详情", "url": info_url}])
+            keyboard.append([{"text": "查看站点详情", "url": info_url}])
     except ValueError:
         pass
     keyboard.append([{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}])
@@ -415,16 +417,22 @@ def format_release_report(
     else:
         title = _clip(query, 120) or "未知作品"
     del search_queries
-    if final:
-        lines = [title, f"搜索完成：{completed}/{total}"]
+    lines = [title if final else f"正在搜索：{title}"]
+    if not displayed and final and total and failed >= total:
+        lines.append("所有站点查询失败，请检查搜索服务。")
     else:
-        lines = [f"正在搜索：{title}", f"搜索进度：{completed}/{total}"]
-    if failed:
-        lines[-1] += f"，失败 {failed}"
-    if displayed:
-        lines.append("")
-    if not displayed:
-        lines.append("没有同身份、同范围的可用片源。")
+        progress = f"已查 {completed}/{total} 站点" if total else ""
+        if failed:
+            progress += f" · 失败 {failed}" if progress else f"{failed} 个站点失败"
+        if displayed:
+            action = "选编号看详情" if final else "选片源将停止搜索"
+            lines.append(" · ".join(filter(None, (progress, action))))
+        elif final:
+            if failed:
+                lines.append(progress)
+            lines.append("没找到匹配片源。试试 /pr 原文搜索。")
+        else:
+            lines.append(progress or "正在查询站点…")
     for index, item in enumerate(displayed):
         lines.extend(_result_lines(index, item))
     text = "\n".join(lines)

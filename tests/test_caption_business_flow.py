@@ -347,7 +347,8 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
                     result = renamed["result"]["event_payload"]["caption_result"]
                     assert result["retried_count"] == result["added_count"] == 1
                     assert "resume" not in result
-                    assert "自动重试一次" in renamed["result"]["terminal_operation_report"]["status_text"]
+                    text = renamed["result"]["terminal_operation_report"]["status_text"]
+                    assert "自动重试" not in text and "新增字幕 1 份" in text
                     assert len(provider.queries) == 2 and len(provider.downloads) == 1
                     assert len(storage.added) == 1
                     return

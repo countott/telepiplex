@@ -384,7 +384,7 @@ def _poster_search_identity(
     }, ensure_ascii=False, sort_keys=True)
 
 
-def _compact_summary(value, limit: int = 240) -> str:
+def _compact_summary(value, limit: int = 100) -> str:
     value = _text(value)
     if len(value) <= limit:
         return value
@@ -431,6 +431,24 @@ def _candidate_display_title(
         original = _candidate_title_component(original, component_limit)
         return f"{chinese} ({original}) {year}"
     return f"{chinese} {year}"
+
+
+def _candidate_facts(candidate: dict) -> str:
+    identity = (candidate.get("media_metadata") or {}).get("identity") or {}
+    countries = "、".join(dict.fromkeys(
+        _text(item) for item in identity.get("countries") or () if _text(item)
+    ))
+    providers = dict.fromkeys(
+        _text(link.get("provider")).casefold()
+        for link in candidate.get("source_links") or ()
+        if isinstance(link, dict) and _text(link.get("provider"))
+    )
+    sources = "、".join(_PROVIDER_LABELS.get(p, p) for p in providers)
+    return " · ".join(filter(None, (
+        _candidate_media_type_label(candidate),
+        _compact_summary(countries, 32),
+        _compact_summary(sources, 48),
+    )))
 
 
 def _positive_integer(value) -> int | None:
@@ -641,31 +659,34 @@ def _ambiguous_milestone_error(exc: Exception) -> bool:
         isinstance(exc, FeatureError) and exc.code == "internal_error"
     )
 
+_QUERY_PROMPT = "输入片名，可加年份或季集\n星际穿越 2014 · 西部世界 S01E02"
+_DIRECTORY_MISSING = "缺少分类目录。请在 /config → 115 目录与用途中设置。"
 _PLANNING_ERROR_MESSAGES = {
-    "ambiguous_candidates": "存在多个候选，请补充年份或电影/剧集类型。",
-    "evidence_conflict": "不同来源的年份或媒体类型冲突，请补充更明确的信息。",
-    "insufficient_independent_support": "独立证据来源不足，无法安全生成计划。",
-    "missing_bilingual_identity": "缺少可验证的中英文媒体身份。",
-    "missing_year": "缺少可交叉验证的发行年份。",
-    "tvdb_identity_required": "剧集缺少唯一 TVDB 身份，无法安全生成计划。",
-    "tvdb_scope_not_verified": "TVDB 无法验证请求的季或集。",
-    "ambiguous_numeric_role": "片名末尾数字无法证明是正式标题的一部分，请补充年份、完整片名或条目链接。",
-    "unsupported_metadata_link": "链接不是可识别的豆瓣、TVDB 或 Wikipedia 作品、季或单集地址。",
-    "multiple_metadata_entities": "链接无效，请一次只分享一个作品链接。",
-    "unsupported_scope_syntax": "不支持范围、1x02 或英文数字单词写法；请使用作品名、S01、S01E01 或数字季/集。",
+    "natural_language_not_supported": "请用片名搜索，如 /s 星际穿越 2014。",
+    "ambiguous_candidates": "匹配到多部作品。请加年份、“电影”或“剧集”。",
+    "evidence_conflict": "年份或类型不一致。请发作品链接。",
+    "insufficient_independent_support": "资料不足。请补充年份或发作品链接。",
+    "missing_bilingual_identity": "无法核对片名。请发作品链接。",
+    "missing_year": "无法确认发行年份。请在片名后加上年份再搜索。",
+    "tvdb_identity_required": "无法确认剧名。请发 TVDB 剧集链接。",
+    "tvdb_scope_not_verified": "TVDB 查不到这季或这集。请只搜剧名。",
+    "ambiguous_numeric_role": "片名末尾的数字有歧义。请加年份或发作品链接。",
+    "unsupported_metadata_link": "无法识别这个链接。请发送豆瓣、Wikipedia、Wikidata、TVDB、TMDB 或 AniList 的作品链接。",
+    "multiple_metadata_entities": "请一次只发送一个作品链接。",
+    "unsupported_scope_syntax": "剧名后加 S01 搜整季，S01E02 搜单集。",
     "unsupported_special_scope": "暂不支持 Special、Season 0、OVA、OAD 或附加内容下载。",
-    "direct_link_not_found": "无法读取该豆瓣/TVDB条目，请检查链接是否有效。",
-    "direct_link_invalid": "链接条目缺少可验证的标题或稳定ID。",
-    "no_match": "Wikipedia 未找到可验证的影视作品，请修改明确片名后重试。",
-    "source_failure": "Wikipedia 查询失败，尚未形成可判断的候选。",
-    "source_rate_limited": "来源请求受到限流，请稍后重试。",
-    "source_fact_conflict": "来源事实存在冲突，无法安全确认作品身份，请重试。",
-    "candidate_binding_failed": "候选无法绑定到本次来源事实，请重试。",
-    "direct_link_anchor_missing": "固定链接锚点在来源事实中丢失，无法继续。",
-    "fixed_link_read_failed": "固定链接读取失败，请重试或退出。",
-    "metadata_conflict": "已选候选的媒体类型事实冲突。",
-    "metadata_incomplete": "已选候选不足以形成严格媒体元数据。",
-    "prowlarr_failure": "资源搜索失败，请重试或退出。",
+    "direct_link_not_found": "找不到链接中的作品。请核对链接，或用 /s 加片名搜索。",
+    "direct_link_invalid": "链接中的作品资料不完整。请用 /s 加片名和年份搜索。",
+    "no_match": "没找到作品。请加年份或发作品链接。",
+    "source_failure": "暂时无法获取作品资料。",
+    "source_rate_limited": "查询过于频繁。请稍后重试。",
+    "source_fact_conflict": "不同来源的作品资料不一致。可退出后发送作品链接。",
+    "candidate_binding_failed": "无法确认所选作品。",
+    "direct_link_anchor_missing": "无法确认链接对应的作品。请重新发送作品链接。",
+    "fixed_link_read_failed": "暂时无法读取这个链接。请稍后重试。",
+    "metadata_conflict": "不同来源对电影和剧集的分类不一致。请重试或改用作品链接。",
+    "metadata_incomplete": "作品资料不完整，暂时无法搜索。",
+    "prowlarr_failure": "片源搜索失败。请重试或退出。",
 }
 
 _PROVIDER_LABELS = {
@@ -681,14 +702,6 @@ _MEDIA_TYPE_LABELS = {
     "series": "剧集",
     "unknown": "未知",
 }
-_CANDIDATE_ROLE_LABELS = {
-    "movie": "电影",
-    "series_root": "整部剧集",
-    "season": "季度",
-    "episode": "单集",
-    "related_work": "关联作品",
-    "work": "作品",
-}
 _RELATION_LABELS = {
     "standalone": "独立作品",
     "prequel": "前传",
@@ -697,23 +710,6 @@ _RELATION_LABELS = {
     "special": "特别篇",
     "extension_movie": "延伸电影",
 }
-_CANDIDATE_VERSION_LABELS = {
-    "v1": "来源完整",
-    "v0": "来源待补充",
-}
-_METADATA_FIELD_LABELS = {
-    "canonical_latin_title": "规范拉丁标题",
-    "canonical_search_title": "规范检索标题",
-    "chinese_title": "中文标题",
-    "official_english_title": "官方英文标题",
-    "romanized_original_title": "原名罗马字",
-    "year": "发行年份",
-    "media_type": "媒体类型",
-    "source_links": "来源链接",
-    "tvdb_root": "TVDB 剧集根条目",
-    "tvdb_inventory": "TVDB 剧集清单",
-    "verified_scope": "已验证季集范围",
-}
 
 
 def _human_media_type(value) -> str:
@@ -721,47 +717,21 @@ def _human_media_type(value) -> str:
     return _MEDIA_TYPE_LABELS.get(normalized, "未知")
 
 
-def _human_candidate_role(value) -> str:
-    normalized = _text(value).casefold()
-    return _CANDIDATE_ROLE_LABELS.get(normalized, "作品")
-
-
 def _human_relation(value) -> str:
     normalized = _text(value).casefold()
     return _RELATION_LABELS.get(normalized, "关联关系待确认")
 
 
-def _human_metadata_field(value) -> str:
-    normalized = _text(value)
-    return _METADATA_FIELD_LABELS.get(
-        normalized,
-        normalized.replace("_", " ") or "必要字段",
-    )
-
-
-def _human_unresolved_source(value) -> str:
-    normalized = _text(value)
-    if normalized.endswith(":unresolved_scope_link"):
-        return "季集关系尚未通过 TVDB 验证"
-    if normalized.endswith(":source_url_missing"):
-        return "已绑定来源缺少可读取链接"
-    provider, separator, status = normalized.partition(":")
-    if not separator:
-        return normalized
-    provider_label = _PROVIDER_LABELS.get(provider.casefold(), provider)
-    status_label = {
-        "not_bound": "尚未绑定到此候选",
-        "not_found": "未找到匹配条目",
-        "server_down": "暂时不可用",
-        "timeout": "查询超时",
-        "rate_limited": "查询受限",
-        "blocked": "访问受限",
-        "disabled": "未启用",
-        "unavailable": "当前不可用",
-        "authentication_failed": "认证失败",
-        "credential_missing": "缺少凭据",
-    }.get(status.casefold(), "状态待确认")
-    return f"{provider_label}{status_label}"
+def _query_failure_hint(error: dict) -> str:
+    """Keep provider messages and request URLs out of the recovery prompt."""
+    return {
+        "timeout": "查询超时，请稍后重试。",
+        "authentication_failed": "搜索授权失效，请在 /config 核对搜索服务。",
+        "rate_limited": "查询频繁，请稍后重试。",
+        "connection_failed": "无法连接搜索服务，请检查网络。",
+        "invalid_response": "暂时无法读取搜索结果。",
+        "server_error": "搜索服务暂不可用。",
+    }.get(error.get("kind"), "暂时无法查询片源，请稍后重试。")
 
 
 class SearchFeature:
@@ -1505,7 +1475,7 @@ class SearchFeature:
                 item.get("owner") == owner for item in self.plans.values()
             ):
                 return self._closed(
-                    "⚠️ 请先完成或退出当前搜索，再打开 search 配置。"
+                    "请先完成或退出当前搜索。"
                 )
             return retired_config_reply()
         if command not in {"search", "s"}:
@@ -1518,14 +1488,14 @@ class SearchFeature:
                 request,
                 state="awaiting_input",
                 stage="query_input",
-                status_text="输入片名。",
+                status_text=_QUERY_PROMPT,
                 control="exit",
                 kind="search",
             )
             return {
                 "actions": [{
                     "kind": "send_message",
-                    "text": "请输入片名。",
+                    "text": _QUERY_PROMPT,
                     "data": {"keyboard": [[{
                         "text": "退出",
                         "callback_data": "search:exit",
@@ -1556,7 +1526,7 @@ class SearchFeature:
                 terminal_status="invalid_link",
             )
             return self._closed(
-                "⚠️ /s 只接受片名；平台链接请直接发送到当前对话。"
+                "/s 只接受片名。链接请直接发送。"
             )
         return self._start_plan_task(raw_query, request)
 
@@ -1574,14 +1544,14 @@ class SearchFeature:
             if parsed.kind in {"link", "resolvable_link", "invalid_link"}:
                 return self._start_plan_task(raw_query, request)
             return {
-                "actions": [{"kind": "send_message", "text": "会话已失效，请重新开始。"}],
+                "actions": [{"kind": "send_message", "text": "搜索已结束，用 /s 重搜。"}],
                 "session": {"state": "close"},
             }
         self.awaiting_queries.discard(key)
         raw_query = str(request.get("text") or "").strip()
         if contains_url(raw_query):
             return self._closed(
-                "⚠️ /s 只接受片名；平台链接请退出输入状态后直接发送。"
+                "/s 只接受片名。链接请直接发送。"
             )
         return self._start_plan_task(
             raw_query, request, reuse_owner=True
@@ -1608,7 +1578,7 @@ class SearchFeature:
             ):
                 return {"actions": [], "session": {"state": "close"},
                         "operation": self._operation_view(operation)}
-            return self._closed("⚠️ 搜索任务已过期，请重新搜索。")
+            return self._closed("结果已过期，用 /s 重搜。")
         if action in {"release_confirm", "release_back"}:
             operation = self.operations[stored["operation_id"]]
             if operation.get("stage") != "release_confirmation" or operation.get("state") != "awaiting_input":
@@ -1633,7 +1603,7 @@ class SearchFeature:
                 None, stored.get("results") or [], summary,
             )
             if was_searching:
-                text = text.replace("搜索完成：", "已查询：", 1) + "\n剩余查询已停止，可改选当前结果。"
+                text += "\n已停止查询其他站点。"
             details = {"keyboard": release_keyboard(plan_id, stored.get("results") or [])}
             return {"actions": [], "operation": self._advance_operation(
                 stored["operation_id"], state="awaiting_input", stage="release_selection",
@@ -1673,7 +1643,7 @@ class SearchFeature:
             )
             stored["release_search_stopped"] = True
             self._cancel_release_tasks(stored)
-            result = self._closed("已退出本次搜索。")
+            result = self._closed("已退出搜索。")
             if operation_id:
                 # The stage determines which existing Host segment owns this edit.
                 result["operation"] = self._advance_operation(
@@ -1698,7 +1668,7 @@ class SearchFeature:
                 terminal_status="user_rejected",
             )
             self._release_plan(plan_id)
-            result = self._closed("已结束本次搜索，没有继续查询其他来源。")
+            result = self._closed("已取消搜索。")
             if operation_id:
                 result["operation"] = self._advance_operation(
                     operation_id,
@@ -1789,7 +1759,7 @@ class SearchFeature:
                 request,
                 state="running",
                 stage="planning",
-                status_text="正在识别媒体。",
+                status_text="正在查找作品…",
                 control="cancel",
                 kind="search",
             )
@@ -1799,7 +1769,7 @@ class SearchFeature:
                 operation["operation_id"],
                 state="running",
                 stage="planning",
-                status_text="正在识别媒体。",
+                status_text="正在查找作品…",
                 control="cancel",
                 details={},
             )
@@ -1845,7 +1815,7 @@ class SearchFeature:
         return {
             "actions": [{
                 "kind": "send_message",
-                "text": "正在识别媒体...",
+                "text": "正在查找作品…",
             }],
             "session": {"state": "close"},
             "operation": operation_view,
@@ -1889,7 +1859,7 @@ class SearchFeature:
                         returned_operation.get("stage") or "planning"
                     ),
                     status_text=str(
-                        action.get("text") or "媒体方案已生成。"
+                        action.get("text") or "核对片名和年份"
                     ),
                     control=str(
                         returned_operation.get("control") or ""
@@ -1925,7 +1895,7 @@ class SearchFeature:
                         if candidate_selection
                         else "plan_confirmation"
                     ),
-                    status_text=str(action.get("text") or "媒体方案已生成。"),
+                    status_text=str(action.get("text") or "核对片名和年份"),
                     control="exit",
                     details=deepcopy(action.get("data") or {}),
                 )
@@ -1942,7 +1912,7 @@ class SearchFeature:
                     operation_id,
                     state="failed",
                     stage="planning",
-                    status_text=str(action.get("text") or "媒体规划失败。"),
+                    status_text=str(action.get("text") or "无法确认作品。请核对片名后重新搜索。"),
                     control="",
                 )
         except asyncio.CancelledError:
@@ -1953,7 +1923,7 @@ class SearchFeature:
                 operation_id,
                 state="cancelled",
                 stage="planning",
-                status_text="媒体规划已取消。",
+                status_text="已取消搜索。",
                 control="",
             )
         except Exception as exc:
@@ -1988,7 +1958,7 @@ class SearchFeature:
                     operation_id,
                     state="failed",
                     stage="planning",
-                    status_text=f"媒体规划失败：{type(exc).__name__}",
+                    status_text="暂时无法查找作品。请稍后再发送 /s。",
                     control="",
                 )
             except Exception as report_exc:
@@ -2016,7 +1986,7 @@ class SearchFeature:
             operation_id,
             state="running",
             stage="prowlarr_search" if sealed else "identity_confirmation",
-            status_text="正在重新搜索片源。" if sealed else "正在确认媒体身份。",
+            status_text="正在重新搜索片源。" if sealed else "正在核对作品信息…",
             control="cancel",
             details=self._prowlarr_status_details(operation_id) | {"keyboard": []},
         )
@@ -2085,7 +2055,7 @@ class SearchFeature:
                     state="awaiting_input",
                     stage="prowlarr_recovery",
                     status_text=str(
-                        action.get("text") or "资源搜索失败。"
+                        action.get("text") or "片源搜索失败。"
                     ),
                     control="exit",
                     details=recovery_details,
@@ -2095,7 +2065,7 @@ class SearchFeature:
                     operation_id,
                     state="failed",
                     stage="prowlarr_search",
-                    status_text=str(action.get("text") or "资源搜索失败。"),
+                    status_text=str(action.get("text") or "片源搜索失败。"),
                     control="",
                     details=self._prowlarr_status_details(operation_id),
                 )
@@ -2150,8 +2120,8 @@ class SearchFeature:
                     stage="prowlarr_search" if sealed else "identity_confirmation",
                     status_text=(
                         "已取消搜索。" if cancelled else
-                        "资源搜索失败，请重新搜索。" if sealed else
-                        "媒体信息确认失败，请重新搜索。"
+                        "片源搜索失败。请稍后再发送 /s。" if sealed else
+                        "无法确认作品，请核对片名或链接。"
                     ),
                     control="",
                     details=self._prowlarr_status_details(operation_id) | {"keyboard": []},
@@ -2219,7 +2189,7 @@ class SearchFeature:
         return {
             "actions": [{
                 "kind": "edit_message",
-                "text": "正在提交下载...",
+                "text": "正在提交 115 下载…",
             }],
             "operation": operation_view,
         }
@@ -2323,7 +2293,7 @@ class SearchFeature:
                         state="failed",
                         stage="resolving_release",
                         status_text=(
-                            f"片源提交失败：{error_code}"
+                            "提交结果未知，请先查看 115 离线任务。"
                         ),
                         control="",
                     )
@@ -2340,7 +2310,7 @@ class SearchFeature:
         locked_identity: tuple[str, str] | None = None,
     ) -> dict:
         if not raw_query:
-            return self._closed("⚠️ 搜索内容不能为空。")
+            return self._closed("请在 /s 后输入片名，例如 /s 星际穿越 2014。")
         self._measurement_session_id.set(plan_id)
         discovery_started_at = time.monotonic()
         input_kind = classify_search_input(raw_query).kind
@@ -2381,22 +2351,8 @@ class SearchFeature:
             )
             message = _PLANNING_ERROR_MESSAGES.get(
                 code,
-                "媒体证据无法形成有效计划，请补充信息后重试。",
+                "无法确认作品。请核对片名和年份，或直接发送作品链接。",
             )
-            if code in {
-                "source_failure",
-                "source_rate_limited",
-                "fixed_link_read_failed",
-            } and reason_codes:
-                message = (
-                    f"{message.rstrip('。')}："
-                    f"{'、'.join(reason_codes)}。"
-                )
-            if code == "metadata_incomplete" and reason_codes:
-                message = (
-                    f"{message.rstrip('。')}；缺失字段："
-                    f"{'、'.join(reason_codes)}。"
-                )
             recoverable_codes = {
                 "source_failure",
                 "source_rate_limited",
@@ -2424,7 +2380,7 @@ class SearchFeature:
                 return {
                     "actions": [{
                         "kind": "send_message",
-                        "text": f"❌ {message}",
+                        "text": message,
                         "data": {"keyboard": [[{
                         "text": "重试",
                         "callback_data": f"search:retry:{plan_id}",
@@ -2447,7 +2403,7 @@ class SearchFeature:
                 ),
                 code=code,
             )
-            return self._closed(f"❌ 无法生成媒体元数据：{message}")
+            return self._closed(f"❌ {message}")
         except Exception as exc:
             self._log_measurement(
                 "search.discovery.failed",
@@ -2469,7 +2425,7 @@ class SearchFeature:
                 terminal_status="internal_error",
                 error=type(exc).__name__,
             )
-            return self._closed(f"❌ 媒体规划失败：{type(exc).__name__}")
+            return self._closed("暂时无法查找作品。请稍后再发送 /s。")
         discovery_summary = (
             plan.get("discovery_summary")
             if isinstance(plan.get("discovery_summary"), dict)
@@ -2537,7 +2493,7 @@ class SearchFeature:
                 options.append(option)
             if not options:
                 return self._closed(
-                    "❌ 无法生成媒体元数据：澄清选项无效。"
+                    "无法确认所选作品。请发送 /s 重新搜索。"
                 )
             self.plans[plan_id] = {
                 "kind": "clarification",
@@ -2585,7 +2541,7 @@ class SearchFeature:
                 reason="no_selectable_candidate",
             )
             self.allocator.release(plan_id)
-            return self._closed("❌ 候选最高评分低于 65，受控检索后仍不足以安全确认。")
+            return self._closed("没找到作品，请加年份或发作品链接。")
         route = None
         if not plan.get("links_frozen"):
             route = resolve_category_route(
@@ -2606,7 +2562,7 @@ class SearchFeature:
                     reason="category_route_missing",
                 )
                 self.allocator.release(plan_id)
-                return self._closed("❌ 媒体分类没有对应保存目录。")
+                return self._closed(_DIRECTORY_MISSING)
         poster_preview = {"candidates": tuple(deepcopy(candidates))}
         await self._supplement_candidate_posters(poster_preview)
         candidates = list(poster_preview["candidates"])
@@ -2662,10 +2618,7 @@ class SearchFeature:
 
     def _clarification_action(self, stored: dict, *, edit: bool) -> dict:
         plan_id = str((stored.get("plan") or {}).get("plan_id") or "")
-        reason = (
-            str(stored.get("clarification_reason") or "").strip()
-            or "存在多个可能目标，请选择后继续验证。"
-        )
+        reason = str(stored.get("clarification_reason") or "").strip()
         keyboard = [[{
             "text": option["label"],
             "callback_data": f"search:clarify:{plan_id}:{index}",
@@ -2678,7 +2631,7 @@ class SearchFeature:
         }])
         return {
             "kind": "edit_message" if edit else "send_message",
-            "text": f"需要确认搜索目标\n{reason}",
+            "text": reason or "你要找哪部作品？",
             "data": {"keyboard": keyboard},
         }
 
@@ -2716,7 +2669,7 @@ class SearchFeature:
         action = (result.get("actions") or [{}])[0]
         action.update({
             "kind": "edit_message",
-            "text": f"已选择{label}，正在确认媒体身份。",
+            "text": f"正在核对{label}…",
         })
         if operation_id:
             result["operation"] = self._operation_view(
@@ -2735,37 +2688,14 @@ class SearchFeature:
                 identity,
                 component_limit=48,
             )
-            providers = list(dict.fromkeys(
-                _text(link.get("provider")).casefold()
-                for link in candidate.get("source_links") or ()
-                if isinstance(link, dict)
-                and _text(link.get("provider"))
-            ))
-            source = "、".join(
-                _PROVIDER_LABELS.get(provider, provider)
-                for provider in providers
-            ) or "已验证元数据"
-            lines = [title]
-            lines.extend([
-                f"类型：{_human_media_type(placement.get('library_type'))}",
-                "国家/地区："
-                + (
-                    "、".join(
-                        _text(item)
-                        for item in identity.get("countries") or ()
-                        if _text(item)
-                    )
-                    or "未知"
-                ),
-                f"来源：{source}",
-            ])
+            lines = [title, _candidate_facts(candidate)]
             if summary := _compact_summary(identity.get("summary")):
-                lines.append(f"总览：{summary}")
+                lines.append(f"简介：{summary}")
             plan_id = stored["plan"]["plan_id"]
             keyboard = []
             if candidate.get("selectable") is not False:
                 keyboard.append([{
-                    "text": "就是它",
+                    "text": "确认作品",
                     "callback_data": f"search:select:{plan_id}:{index}",
                 }])
             keyboard.append([{
@@ -2796,10 +2726,10 @@ class SearchFeature:
             f"{title}\n"
             f"类型：{_human_media_type(placement.get('library_type'))}"
             f" · 关系：{_human_relation(relation)}\n"
-            f"评分：{score.get('total', 0)}/100"
+            f"匹配度：{score.get('total', 0)}/100"
         )
         if summary := _compact_summary(identity.get("summary")):
-            text += f"\n总览：{summary}"
+            text += f"\n简介：{summary}"
         navigation = []
         if len(candidates) > 1:
             navigation = [{
@@ -2817,7 +2747,7 @@ class SearchFeature:
                 else f"search:select:{stored['plan']['plan_id']}:{index}"
             )
             keyboard.append([{
-                "text": "选择并验证",
+                "text": "选择这部作品",
                 "callback_data": callback_data,
             }])
         keyboard.append([{
@@ -2841,20 +2771,18 @@ class SearchFeature:
         start = page * page_size
         candidates = all_candidates[start:start + page_size]
         lines = [
-            "请选择作品候选："
+            "选择作品"
             if page_count == 1
-            else f"请选择作品候选（第 {page + 1}/{page_count} 页）："
+            else f"选择作品 · {page + 1}/{page_count}"
         ]
         poster_items = []
         keyboard = []
-        has_poster = False
         plan_id = str((stored.get("plan") or {}).get("plan_id") or "")
         for local_index, candidate in enumerate(candidates, 1):
             index = start + local_index
             number_label = circled_number(index)
             contract = candidate.get("media_metadata") or {}
             identity = contract.get("identity") or {}
-            placement = contract.get("placement") or {}
             chinese_title = _text(
                 identity.get("chinese_title")
                 or identity.get("english_title")
@@ -2867,39 +2795,12 @@ class SearchFeature:
             lines.append(
                 f"{number_label} <b>{html.escape(title)}</b>"
             )
-            lines.extend([
-                "类型："
-                + html.escape(
-                    _candidate_media_type_label(candidate)
-                ),
-                "国家/地区："
-                + html.escape(
-                    "、".join(
-                        _text(item)
-                        for item in identity.get("countries") or ()
-                        if _text(item)
-                    )
-                    or "未知"
-                ),
-                "来源：" + (
-                    "、".join(
-                        _PROVIDER_LABELS.get(provider, provider)
-                        for provider in dict.fromkeys(
-                            _text(link.get("provider")).casefold()
-                            for link in candidate.get("source_links") or ()
-                            if isinstance(link, dict)
-                            and _text(link.get("provider"))
-                        )
-                    )
-                    or "已验证元数据"
-                ),
-            ])
+            lines.append(html.escape(_candidate_facts(candidate)))
             if len(all_candidates) == 1 and (
                 summary := _compact_summary(identity.get("summary"))
             ):
-                lines.append(f"总览：{html.escape(summary)}")
+                lines.append(f"简介：{html.escape(summary)}")
             poster_url = _text(candidate.get("poster_url"))
-            has_poster = has_poster or poster_url.startswith("https://")
             poster_items.append({
                 "number": index,
                 "title": chinese_title,
@@ -2983,7 +2884,7 @@ class SearchFeature:
             stored["operation_id"],
             state="awaiting_input",
             stage="candidate_selection",
-            status_text=f"候选第 {page + 1} 页",
+            status_text=f"选择作品 · 第 {page + 1} 页",
             control="exit",
             details=deepcopy(action["data"]),
         )
@@ -3016,7 +2917,7 @@ class SearchFeature:
         previous = self._operation_view(self.operations[operation_id])
         operation = self._advance_operation(
             operation_id, state="running", stage="candidate_hydration",
-            status_text="正在读取所选作品的资料…", control="cancel", details={"keyboard": []},
+            status_text="读取作品资料…", control="cancel", details={"keyboard": []},
         )
         task_id = f"search-select-{operation_id}"
         worker = self._candidate_selection_task(plan_id, stored, raw_index)
@@ -3071,7 +2972,7 @@ class SearchFeature:
             action = self._candidate_action(stored, int(raw_index), edit=True)
             await self._report_operation(
                 operation_id, state="awaiting_input", stage="candidate_selection",
-                status_text=action["text"] + "\n资料读取失败，可重试或退出。", control="exit",
+                status_text=action["text"] + "\n资料读取失败。", control="exit",
                 details=deepcopy(action.get("data") or {}),
             )
 
@@ -3208,30 +3109,21 @@ class SearchFeature:
                 else:
                     action = self._candidate_action(stored, index, edit=True)
                     detail = {
-                        "fixed_link_read_failed": "固定链接读取失败",
-                        "candidate_binding_failed": "来源绑定失败",
-                        "source_fact_conflict": "来源事实存在冲突",
-                        "metadata_conflict": "元数据类型冲突",
-                        "metadata_incomplete": "严格媒体元数据不完整",
-                    }.get(exc.code, "候选精确读取失败")
-                    missing = (
-                        "（"
-                        + "、".join(
-                            _human_metadata_field(item)
-                            for item in exc.details
-                        )
-                        + "）"
-                        if exc.details
-                        and exc.code != "source_fact_conflict"
-                        else ""
-                    )
+                        "fixed_link_read_failed": "无法读取作品链接",
+                        "candidate_binding_failed": "无法核对来源资料",
+                        "source_fact_conflict": "不同来源的作品资料不一致",
+                        "metadata_conflict": "作品类型不一致",
+                        "metadata_incomplete": "作品资料不完整",
+                    }.get(exc.code, "无法读取作品资料")
+                    if exc.code == "metadata_incomplete" and "verified_scope" in (exc.details or ()):
+                        detail = "无法确认季集"
                     keyboard = (action.get("data") or {}).get("keyboard") or []
                     retry_callback = (
                         f"search:select:{plan_id}:{index}"
                     )
                     if exc.code == "fixed_link_read_failed":
                         action["text"] += (
-                            f"\n❌ {detail}{missing}。可重试精确读取或退出。"
+                            f"\n{detail}。"
                         )
                         retry_button = next(
                             (
@@ -3245,15 +3137,15 @@ class SearchFeature:
                         )
                         if retry_button is None:
                             keyboard.insert(0, [{
-                                "text": "重试精确读取",
+                                "text": "重新读取",
                                 "callback_data": retry_callback,
                             }])
                         else:
-                            retry_button["text"] = "重试精确读取"
+                            retry_button["text"] = "重新读取"
                     else:
                         action["text"] += (
-                            f"\n❌ {detail}{missing}。"
-                            "请查看其他候选，或退出。"
+                            f"\n{detail}。"
+                            "请改选其他作品。"
                         )
                         keyboard[:] = [
                             [
@@ -3333,7 +3225,7 @@ class SearchFeature:
                     return self._series_scope_action(plan_id, stored)
         except (ValueError, SeriesScopeError):
             action = self._candidate_action(stored, index, edit=True)
-            action["text"] += "\n❌ TVDB 无法验证该剧集的季集范围，请重试或提供 TVDB 链接。"
+            action["text"] += "\n无法确认季集，请重试或发送 TVDB 链接。"
             return {"actions": [action]}
         stored["plan"] = selected_plan
         stored["selected_candidate_key"] = candidate.get("candidate_key") or ""
@@ -3428,16 +3320,9 @@ class SearchFeature:
             [{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}],
         )
         stored["season_page"] = page
-        if all_completed:
-            text = (
-                f"已确认剧集，共 {len(seasons)} 季。"
-                "请选择本次下载范围。"
-            )
-        else:
-            text = (
-                f"已确认剧集，共 {len(seasons)} 季；"
-                "存在尚未播完或日期未确认的季度，已隐藏全剧搜索。"
-            )
+        text = f"共 {len(seasons)} 季 · 选择下载范围" if all_completed else (
+            f"选季 · 共 {len(seasons)} 季\n部分集数未播或播期未定，暂不支持全剧。"
+        )
         inventory_evidence = (
             (contract.get("evidence") or {}).get("series_inventory") or {}
         )
@@ -3545,21 +3430,14 @@ class SearchFeature:
         aired_count = len(inventory.aired_by_season.get(season, ()))
         total = inventory.season_totals.get(season)
         if state == "completed":
-            text = (
-                f"已确认第 {season} 季：共 {total or len(episodes)} 集，"
-                "请选择下载范围。"
-            )
+            text = f"第 {season} 季 · 共 {total or len(episodes)} 集"
         else:
-            text = (
-                f"第 {season} 季尚未播完，已播 {aired_count}/{total}。"
-                if total else f"第 {season} 季总集数待确认，已播 {aired_count} 集。"
-            )
+            aired = f"{aired_count}/{total}" if total else f"{aired_count} 集"
+            text = f"第 {season} 季 · 已播 {aired}"
             if end is not None:
-                text += "请选择已播合集或单集。"
-            elif episodes:
-                text += "请选择已播单集。"
-            else:
-                text += "暂无可搜索的已播集。"
+                text += "\n已播合集不含后续更新。"
+            elif not episodes:
+                text += "\n暂无可搜索的已播集。"
         log_search_event(
             runtime_context.logger,
             "search.series_episode_menu",
@@ -3600,13 +3478,12 @@ class SearchFeature:
             or "目标剧集"
         )
         text = (
-            f"已验证该电影与《{target_title}》存在"
-            f"{relation.get('type') or '关联'}关系。请选择本次整理方式；"
-            "无论如何，资源搜索都按电影标题和年份检索。"
+            f"《{target_title}》的关联电影，保存到哪里？\n"
+            "仍按电影片名和年份搜索。"
         )
         data = {"keyboard": [
             [{
-                "text": f"归入《{target_title}》Specials（推荐）",
+                "text": f"放入《{target_title}》特别篇（推荐）",
                 "callback_data": f"search:placement:{plan_id}:special",
             }],
             [{
@@ -3689,7 +3566,7 @@ class SearchFeature:
                         ),
                     )
                 except ValueError:
-                    return self._closed("❌ 无法为本次任务分配临时 Special 编号。")
+                    return self._closed("暂时无法整理特别篇，请稍后重试。")
         else:
             raise FeatureError(
                 "invalid_callback", "related movie placement is invalid"
@@ -3825,9 +3702,9 @@ class SearchFeature:
             "season_number": season_number,
         }
         text = {
-            "season": "请输入季号，例如：2",
-            "episode_season": "请先输入季号，例如：2",
-            "episode": f"请输入第 {season_number} 季的集号，例如：3",
+            "season": "请输入季号，例如 2。",
+            "episode_season": "请先输入季号，例如 2。",
+            "episode": f"请输入第 {season_number} 季的集号，例如 3。",
         }[phase]
         action = {
             "kind": "edit_message",
@@ -3857,11 +3734,11 @@ class SearchFeature:
         stored = self.plans.get(plan_id)
         if not stored:
             self.awaiting_scope_inputs.pop(owner, None)
-            return self._closed("⚠️ 搜索任务已过期，请重新搜索。")
+            return self._closed("结果已过期，用 /s 重搜。")
         raw = " ".join(str(request.get("text") or "").split())
         if not raw.isdigit() or int(raw) < 1:
             return {
-                "actions": [{"kind": "send_message", "text": "请输入大于 0 的数字。"}],
+                "actions": [{"kind": "send_message", "text": "请输入正整数，例如 2。"}],
                 "session": {"state": "open"},
             }
         number = int(raw)
@@ -3924,7 +3801,7 @@ class SearchFeature:
             (contract.get("placement") or {}).get("category_kind"),
         )
         if not route:
-            message = "❌ 媒体分类没有对应保存目录。"
+            message = _DIRECTORY_MISSING
             result = self._closed(message)
             result["operation"] = self._advance_operation(
                 stored["operation_id"], state="failed", stage="identity_confirmation",
@@ -4038,7 +3915,7 @@ class SearchFeature:
                 stored["operation_id"],
                 state="running",
                 stage="prowlarr_search",
-                status_text="已确认身份，开始搜索",
+                status_text="正在搜索片源…",
                 control="cancel",
                 details=(self._prowlarr_status_details(
                     stored["operation_id"]
@@ -4080,7 +3957,7 @@ class SearchFeature:
             async with asyncio.timeout_at(deadline):
                 indexers = await asyncio.to_thread(self.indexer_loader)
         except TimeoutError:
-            return self._query_recovery(plan_id, queries, "获取索引器列表超时。")
+            return self._query_recovery(plan_id, "获取站点列表超时。请稍后重试。")
         except Exception as exc:
             indexers = []
             indexer_list_error = f"{type(exc).__name__}: {exc}"
@@ -4107,11 +3984,11 @@ class SearchFeature:
         )
 
     @staticmethod
-    def _query_recovery(plan_id, queries, message):
+    def _query_recovery(plan_id, message):
         return {
             "actions": [{
                 "kind": "edit_message",
-                "text": "❌ 资源搜索失败\n搜索词：" + " / ".join(queries) + "\n" + message.replace("Prowlarr ", ""),
+                "text": message,
                 "data": {"keyboard": [[{
                     "text": "重试搜索",
                     "callback_data": f"search:confirm:{plan_id}",
@@ -4185,7 +4062,7 @@ class SearchFeature:
                 )
         if not successful_queries:
             error = self._all_query_variants_error(queries, errors)
-            return self._query_recovery(plan_id, queries, str(error["message"]))
+            return self._query_recovery(plan_id, _query_failure_hint(error))
         try:
             async with asyncio.timeout_at(deadline):
                 indexer_summary = await asyncio.to_thread(self.indexer_summary, raw_items)
@@ -4888,15 +4765,15 @@ class SearchFeature:
                 ),
             )
             text = (
-                "⚠️ 所选片源的下载内容获取失败，已从结果中移除。"
-                "请改选其他片源。\n\n"
+                "链接不可用，已移除此片源。"
+                "\n"
                 f"{report}"
             )
             keyboard = release_keyboard(plan_id, remaining)
         else:
             text = (
-                "❌ 当前搜索结果均无法取得下载内容。"
-                "请退出后重新搜索。"
+                "没有可用下载链接。"
+                "退出后重搜。"
             )
             keyboard = [[{
                 "text": "退出",
@@ -4950,7 +4827,7 @@ class SearchFeature:
                 operation_id,
                 state="running",
                 stage="submitting_download",
-                status_text="已选定片源，提交下载",
+                status_text="正在提交 115 下载…",
                 control="cancel",
                 details={},
             )
@@ -4987,7 +4864,7 @@ class SearchFeature:
                     operation_id,
                     state="failed",
                     stage="submitting_download",
-                    status_text="115 下载未安装，无法提交片源。",
+                    status_text="未提交下载，请在 /plugin 启用 115 下载。",
                     control="",
                 )
                 raise FeatureError(
@@ -4996,7 +4873,7 @@ class SearchFeature:
                 )
             operation.update({
                 "state": "interrupted",
-                "status_text": "Host 已结束协调任务，未提交 115 下载。",
+                "status_text": "未提交下载。",
                 "control": "",
                 "next_plugin_id": "",
             })
@@ -5041,7 +4918,7 @@ class SearchFeature:
                 operation_id,
                 state="failed",
                 stage="submitting_download",
-                status_text=f"下载任务提交失败：{type(exc).__name__}",
+                status_text="提交结果未知，请先查看 115 离线任务。",
                 control="",
             )
             raise
@@ -7381,7 +7258,7 @@ class SearchFeature:
         task = self.runtime.spawn(self._refresh_series_continuation(
             request, snapshot, plan_id, operation_id), task_id=task_id)
         self.operations[operation_id].update({"task": task, "task_id": task_id})
-        return {"actions": [{"kind": "send_message", "text": "正在更新这部剧的季集目录…"}],
+        return {"actions": [{"kind": "send_message", "text": "正在更新季集…"}],
                 "operation": operation, "session": {"state": "close"}}
 
     async def _refresh_series_continuation(self, request, snapshot, plan_id, operation_id):
@@ -7578,7 +7455,7 @@ class SearchFeature:
         owner = self._owner_key(request)
         operation = self._operation_for_owner(owner)
         if operation is None:
-            return self._closed("⚠️ 搜索会话已失效。")
+            return self._closed("搜索已结束，用 /s 重搜。")
         self.awaiting_queries.discard(owner)
         self.raw_search.awaiting_queries.discard(owner)
         plan_id = str(operation.get("plan_id") or "")
@@ -7600,7 +7477,7 @@ class SearchFeature:
             status_text="已退出搜索。",
             control="",
         )
-        result = self._closed("已退出 search 任务。")
+        result = self._closed("已退出搜索。")
         result["operation"] = view
         return result
 
@@ -7696,7 +7573,7 @@ class SearchFeature:
             if not isinstance(response, dict) or response.get("accepted") is not True:
                 operation.update({
                     "state": "interrupted",
-                    "status_text": "Host 未接受当前 Feature 的任务所有权。",
+                    "status_text": "本次搜索未启动。请查看当前任务消息。",
                     "control": "",
                     "next_plugin_id": "",
                     "_host_report_rejected": True,

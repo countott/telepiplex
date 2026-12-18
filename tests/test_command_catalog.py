@@ -44,6 +44,20 @@ class CommandCatalogTest(unittest.TestCase):
 
         self.router = CapabilityRouter()
 
+    def test_first_run_and_enabled_search_have_different_next_steps(self):
+        from app.runtime.command_catalog import build_start_help
+
+        initial = build_start_help(self.router, "1.0")
+        self.assertIn("/plugin 先安装 download，再安装 search", initial)
+        self.assertNotIn("/s 星际穿越", initial)
+        self.assertNotIn("Feature", initial)
+        self.router.activate("search", manifest("search", commands=(("s", "搜索片源"),)), object())
+        active = build_start_help(self.router, "1.0")
+        self.assertIn("/s 星际穿越 2014", active)
+        self.assertIn("直接发送作品链接", active)
+        self.assertNotIn("先安装 download", active)
+        self.assertLess(active.index("/s</code>"), active.index("/plugin</code>"))
+
     def test_combines_host_and_active_feature_commands(self):
         from app.runtime.command_catalog import build_bot_commands
 
@@ -118,6 +132,9 @@ class CommandCatalogTest(unittest.TestCase):
             self.assertNotIn(f"<code>/{command}</code>", help_text)
             self.assertIsNotNone(self.router.command_route(command))
         self.assertNotIn("Media Renaming", help_text)
+        self.assertIn("<code>/s</code> <code>/search</code>", help_text)
+        self.assertIn("<code>/m</code> <code>/magnet</code>", help_text)
+        self.assertLess(help_text.index("/s</code>"), help_text.index("/m</code>"))
 
     def test_explicit_visibility_overrides_legacy_filter(self):
         from app.runtime.command_catalog import build_bot_commands, build_start_help

@@ -128,7 +128,7 @@ class NextActions:
             self.db.execute("UPDATE next_action_cards SET state='sending' WHERE token=?", (token,))
             sent = await asyncio.wait_for(self.application.bot.send_message(
                 chat_id=record.chat_id,
-                text=f"请选择下一步。{CHOICE_SECONDS} 秒内未选择将自动退出并删除此消息。",
+                text=f"下一步 · {CHOICE_SECONDS} 秒后自动收起",
                 reply_markup=self.markup(card),
             ), 10)
             message_id = int(sent.message_id)
@@ -175,15 +175,15 @@ class NextActions:
             if (card is None or card["chat_id"] != update.effective_chat.id
                     or card["user_id"] != update.effective_user.id
                     or card["message_id"] != getattr(query.message, "message_id", None)):
-                await query.answer("此选择不属于当前任务。")
+                await query.answer("请使用当前任务消息中的按钮。")
                 return
             if card["state"] != "open" or action not in json.loads(card["actions"]):
-                await query.answer("此选择已结束。")
+                await query.answer("这条提示已失效。发送 /start 查看可用命令。")
                 return
             expired = self.clock() >= card["expires"]
             # Consumption is durable before any Telegram or Feature I/O.
             if not self._close_card(token, "exit" if expired else action):
-                await query.answer("此选择已结束。")
+                await query.answer("这条提示已失效。发送 /start 查看可用命令。")
                 return
             try:
                 await asyncio.wait_for(query.answer("已自动退出。" if expired else None), 2)
@@ -213,7 +213,7 @@ class NextActions:
         except Exception as exc:
             _LOGGER.warning("Telepiplex next-action launch failed: %s", type(exc).__name__)
             await self.application.bot.send_message(chat_id=card["chat_id"],
-                text=f"未能确认下一步任务已启动，请查看当前任务状态；可使用 /{command} 重新进入。")
+                text=f"还无法确认任务是否已启动。请先查看最新消息，确认未启动后再发送 /{command}。")
 
     async def _deliver_result(self, route, result, card):
         from app.handlers.interaction_handler import render_operation

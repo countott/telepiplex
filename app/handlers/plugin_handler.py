@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+import logging
 import re
 import threading
 import time
@@ -17,7 +18,7 @@ from app.runtime.interaction_coordinator import TERMINAL_STATES
 from app.runtime.search_timeouts import interrupt_search
 from app.runtime.command_catalog import sync_bot_commands
 from app.runtime.poster_grid import build_poster_grid
-from app.runtime.telegram_text import bounded_photo_caption
+from app.runtime.telegram_text import CALLBACK_ACK, MODULE_NAMES, bounded_photo_caption, configure_module_label
 from app.utils.log_sanitizer import sanitize_log_value
 from app.handlers.shared_config_handler import central_config_saved_feedback, clear_host_draft, host_draft
 from app.handlers.interaction_handler import (
@@ -36,12 +37,13 @@ from app.handlers.interaction_handler import (
 )
 
 
+_LOGGER = logging.getLogger(__name__)
 MANAGER_KEY = "telepiplex_plugin_manager"
 ROUTER_KEY = "telepiplex_plugin_router"
 SESSION_KEY = "telepiplex_plugin_sessions"
 SESSION_TTL_SECONDS = 30 * 60
 _USAGE = (
-    "用法：\n"
+    "发送 /plugin 打开模块管理。手动命令用法如下。\n"
     "/plugin install <name@version|artifact.tpx>\n"
     "/plugin update <name@version|artifact.tpx>\n"
     "/plugin enable <plugin_id>\n"
@@ -51,6 +53,17 @@ _USAGE = (
     "/plugin status <plugin_id>\n"
     "/plugin doctor"
 )
+_ACTIONS = {
+    "install": "安装", "update": "更新", "enable": "启用",
+    "disable": "停用", "rollback": "回滚", "remove": "移除",
+}
+_STATES = {
+    "active": "已启用", "healthy": "运行中", "disabled": "已停用",
+    "absent": "未安装", "blocked": "缺少依赖", "starting": "正在启动",
+    "quarantined": "已隔离", "draining": "等待任务结束", "stopped": "已停止",
+    "failed": "运行失败", "removed": "已移除",
+}
+_INVALID_MODULE_RESPONSE = "暂时无法获取结果，请稍后重试。"
 _SAFE_ACTIONS = {
     "send_message",
     "edit_message",
@@ -77,7 +90,7 @@ def _config_markup(manager, plugin_id: str):
         return None
     return InlineKeyboardMarkup([[
         InlineKeyboardButton(
-            f"配置 {plugin_id}",
+            configure_module_label(plugin_id),
             callback_data=f"host-config-direct:{plugin_id}",
         )
     ]])
@@ -210,65 +223,77 @@ def _log_delivered_feature_action(
     )
 
 
-def _config_migration_suffix(result) -> str:
-    details = getattr(result, "details", {}) or {}
-    keys = details.get("config_added_keys") or []
-    safe_keys = [str(key)[:100] for key in keys if str(key).strip()][:20]
-    removed = details.get("config_removed_keys") or []
-    safe_removed = [str(key)[:100] for key in removed if str(key).strip()][:20]
-    lines = []
-    if safe_keys:
-        lines.append("新增配置项：" + "、".join(safe_keys))
-    if safe_removed:
-        lines.append("已移除过期配置项：" + "、".join(safe_removed))
-    return ("\n" + "\n".join(lines)) if lines else ""
+def _unconfirmed_action(code):
+    _LOGGER.warning("模块未确认操作结果 error_code=%s", _safe_error(code))
+    return "操作结果尚未确认，请先查看最新消息。"
 
 
-def _config_error_suffix(error) -> str:
-    details = getattr(error, "details", {}) or {}
-    paths = details.get("config_error_paths") or []
-    safe_paths = []
-    for path in paths:
-        text = str(path).strip()
-        if (
-            text not in safe_paths
-            and re.fullmatch(r"[A-Za-z0-9_.\-\[\]]{1,100}", text)
-        ):
-            safe_paths.append(text)
-        if len(safe_paths) >= 20:
-            break
-    if not safe_paths:
-        return ""
-    return "\n请检查配置项：" + "、".join(safe_paths)
+def _module_result(command, result):
+    name = MODULE_NAMES.get(result.plugin_id, result.plugin_id)
+    version = f" {result.version}" if result.version else ""
+    if command == "rollback":
+        text = f"{name} · 已回滚到 {result.version}"
+    elif command == "update":
+        text = f"{name} · 已更新至 {result.version}"
+    else:
+        text = f"已{_ACTIONS[command]} {name}{version}"
+    if result.state not in {"active", "healthy", "removed"} and command != "disable":
+        text += f" · {_STATES.get(result.state, '请用 /plugin 核对状态')}"
+    return text
+
+
+def _module_error(exc):
+    code = getattr(exc, "code", "plugin_operation_failed")
+    _LOGGER.warning("模块操作未完成 error_code=%s", _safe_error(code))
+    if code == "required_by_plugin":
+        dependents = (getattr(exc, "details", None) or {}).get("dependents") or []
+        names = "、".join(MODULE_NAMES.get(item, item) for item in dependents)
+        return f"请先停用{names or '依赖此模块的其他模块'}。"
+    return {
+        "install_timeout": "安装超时，请先用 /plugin 查看是否已安装。",
+        "install_failed": "安装失败，请稍后重试。",
+        "enable_failed": "启用失败，请用 /plugin 查看模块状态。",
+        "update_failed": "更新失败，请用 /plugin 查看当前版本。",
+        "catalog_unavailable": "暂时无法获取模块列表，稍后再试 /plugin。",
+        "already_installed": "模块已安装。",
+        "not_installed": "请先用 /plugin 安装此模块。",
+        "same_version": "已安装此版本。",
+        "rollback_unavailable": "没有可回滚的版本。",
+        "missing_capability": "请用 /plugin 查看还需启用哪些模块。",
+        "incompatible_host": "此版本与 Telepiplex 不兼容，请在 /plugin 另选版本。",
+        "drain_timeout": "模块还在运行任务，请等任务结束后再试。",
+        "invalid_config": "设置有误，请在 /config 核对。",
+        "config_conflict": "设置已变化，请重新打开 /config。",
+        "config_rollback_failed": "未能恢复原设置，请在 /config 核对。",
+        "config_migration_required": "请在 /config 打开“迁移诊断与修复”。",
+        "activation_rollback_failed": "模块启动失败，请用 /plugin 核对当前版本。",
+    }.get(code, "操作未完成，请用 /plugin 查看模块状态。")
 
 
 async def plugin_command(update, context):
     message = update.effective_message
     if not init.check_user(update.effective_user.id):
-        await message.reply_text("⚠️ 当前账号无权管理 Feature 插件。")
+        await message.reply_text("当前账号无权管理模块。")
         return
     args = list(context.args or [])
     manager = context.application.bot_data.get(MANAGER_KEY)
     if manager is None:
-        await message.reply_text("❌ Feature 插件管理器尚未初始化。")
+        await message.reply_text("模块管理暂不可用，稍后重试 /plugin。")
         return
     try:
         if not args:
             await _show_feature_overview(message, manager)
             return
         command = str(args[0]).lower()
-        if command in {"install", "update", "enable", "disable", "rollback", "remove"}:
+        if command in _ACTIONS:
             if len(args) != 2:
                 await message.reply_text(_USAGE)
                 return
             value = str(args[1])
-            await message.reply_text(f"⏳ Feature {command} 处理中：{args[1]}")
+            await message.reply_text(f"正在{_ACTIONS[command]} {value}…")
             result = await getattr(manager, command)(value)
-            if command in {
-                "install", "update", "enable", "disable", "rollback", "remove"
-            }:
-                _clear_plugin_sessions(context.application.bot_data, result.plugin_id)
-                _clear_config_user_data(context.user_data)
+            _clear_plugin_sessions(context.application.bot_data, result.plugin_id)
+            _clear_config_user_data(context.user_data)
             if command in {"disable", "remove"}:
                 await _interrupt_unowned_operations(context)
             menu_suffix = await _sync_command_menu(context)
@@ -277,15 +302,7 @@ async def plugin_command(update, context):
                 markup = _config_markup(manager, result.plugin_id)
                 if markup is not None:
                     kwargs["reply_markup"] = markup
-            await message.reply_text(
-                f"✅ {result.message}\n"
-                f"插件：{result.plugin_id}\n"
-                f"版本：{result.version}\n"
-                f"状态：{result.state}"
-                f"{_config_migration_suffix(result)}"
-                f"{menu_suffix}",
-                **kwargs,
-            )
+            await message.reply_text(_module_result(command, result) + menu_suffix, **kwargs)
             return
         if command == "status" and len(args) == 2:
             await message.reply_text(_format_status(manager.status(str(args[1]))))
@@ -293,17 +310,13 @@ async def plugin_command(update, context):
         if command == "doctor" and len(args) == 1:
             statuses = manager.doctor()
             if not statuses:
-                await message.reply_text("当前没有已安装的 Feature。")
+                await message.reply_text("还没有安装模块。发送 /plugin 查看可安装的模块。")
             else:
                 await message.reply_text("\n\n".join(_format_status(item) for item in statuses))
             return
         await message.reply_text(_USAGE)
-    except PluginOperationError as exc:
-        await message.reply_text(
-            f"❌ {exc.code}：{_safe_error(exc)}{_config_error_suffix(exc)}"
-        )
     except Exception as exc:
-        await message.reply_text(f"❌ plugin_operation_failed：{type(exc).__name__}")
+        await message.reply_text(_module_error(exc))
 
 
 async def _show_feature_overview(message, manager):
@@ -335,74 +348,50 @@ async def _show_feature_overview(message, manager):
             getattr(exc, "code", "catalog_unavailable")
         ))
 
-    lines = ["Feature 管理"]
+    lines = ["模块管理"]
+    versions = {item.plugin_id: item.target_version for item in updates}
+    for status in statuses:
+        plugin_id = status.get("plugin_id", "unknown")
+        version = status.get("version", "-")
+        state = _STATES.get(status.get("state"), "状态未知")
+        if plugin_id in versions:
+            version = f"{version} → {versions[plugin_id]}"
+        lines.append(f"• {plugin_id} {version} · {state}")
     if statuses:
-        lines.append("\n已安装：")
-        for status in statuses:
-            lines.append(
-                f"• {status.get('plugin_id', 'unknown')} "
-                f"{status.get('version', '-')}（{status.get('state', 'unknown')}）"
-            )
-        rows.append([InlineKeyboardButton(
-            "配置 Feature",
-            callback_data="host-config-open",
-        )])
-    else:
-        lines.append("\n已安装：无")
+        rows.append([InlineKeyboardButton("配置模块", callback_data="host-config-open")])
 
-    if updates:
-        lines.append("\n可更新：")
-        for item in updates:
-            lines.append(
-                f"• {item.plugin_id} {item.current_version} → "
-                f"{item.target_version}"
-            )
-            callback_data = (
-                f"host-plugin-update:confirm:{item.reference}"
-            )
+    for item in updates:
+        callback_data = f"host-plugin-update:confirm:{item.reference}"
+        if len(callback_data.encode("utf-8")) <= 64:
+            rows.append([InlineKeyboardButton(
+                f"更新 {item.plugin_id} 到 {item.target_version}",
+                callback_data=callback_data,
+            )])
+
+    for candidate in candidates:
+        name = MODULE_NAMES.get(candidate.plugin_id)
+        label = f"{name} · {candidate.plugin_id}" if name else candidate.plugin_id
+        if candidate.ready:
+            callback_data = f"host-plugin-install:confirm:{candidate.reference}"
             if len(callback_data.encode("utf-8")) <= 64:
                 rows.append([InlineKeyboardButton(
-                    f"更新 {item.plugin_id} 到 {item.target_version}",
+                    f"安装 {label} {candidate.target_version}",
                     callback_data=callback_data,
                 )])
-
-    if candidates:
-        lines.append("\n可安装：")
-        for candidate in candidates:
-            if candidate.ready:
-                lines.append(
-                    f"• {candidate.plugin_id} {candidate.target_version}（可安装）"
-                )
-                callback_data = (
-                    f"host-plugin-install:confirm:{candidate.reference}"
-                )
-                if len(callback_data.encode("utf-8")) <= 64:
-                    rows.append([InlineKeyboardButton(
-                        f"安装 {candidate.plugin_id} {candidate.target_version}",
-                        callback_data=callback_data,
-                    )])
-            elif candidate.dependency_plugins:
-                lines.append(
-                    f"• {candidate.plugin_id} {candidate.target_version}"
-                    f"（先安装：{'、'.join(candidate.dependency_plugins)}）"
-                )
             else:
-                lines.append(
-                    f"• {candidate.plugin_id} {candidate.target_version}"
-                    f"（缺少能力：{'、'.join(candidate.missing_capabilities)}）"
-                )
-    elif not catalog_errors:
-        lines.append("\n当前没有可安装的兼容稳定版本。")
+                lines.append(f"• {label} · /plugin install {candidate.reference}")
+        elif candidate.dependency_plugins:
+            lines.append(f"• {label}（先安装：{'、'.join(candidate.dependency_plugins)}）")
+        else:
+            lines.append(f"• {label}（缺少能力：{'、'.join(candidate.missing_capabilities)}）")
 
     if catalog_errors:
-        safe_codes = "、".join(dict.fromkeys(
-            _safe_error(code) for code in catalog_errors
-        ))
-        lines.append(f"\n发布目录部分不可用：{safe_codes}")
-
-    lines.append(
-        "\n手动入口：/plugin install <name@version|artifact.tpx>"
-    )
+        _LOGGER.warning("模块列表不完整 error_codes=%s", [_safe_error(code) for code in catalog_errors])
+        lines.append("模块列表可能不完整，稍后再试 /plugin。")
+    elif not candidates and not statuses:
+        lines.append("暂无兼容模块。")
+    if catalog_errors or not rows:
+        lines.append("手动安装用法见 /plugin help")
     kwargs = {}
     if rows:
         kwargs["reply_markup"] = InlineKeyboardMarkup(rows)
@@ -413,21 +402,21 @@ async def plugin_install_callback(update, context):
     query = update.callback_query
     await query.answer()
     if not init.check_user(update.effective_user.id):
-        await query.edit_message_text("⚠️ 当前账号无权管理 Feature 插件。")
+        await query.edit_message_text("当前账号无权管理模块。")
         return
 
     match = _HOST_INSTALL_CALLBACK_RE.fullmatch(str(query.data or ""))
     if match is None:
-        await query.edit_message_text("❌ invalid_install_callback：安装请求无效。")
+        await query.edit_message_text("安装按钮已失效。请重新打开 /plugin。")
         return
     manager = context.application.bot_data.get(MANAGER_KEY)
     if manager is None:
-        await query.edit_message_text("❌ Feature 插件管理器尚未初始化。")
+        await query.edit_message_text("模块管理暂不可用，稍后重试 /plugin。")
         return
 
     reference = match.group("reference")
     try:
-        await query.edit_message_text(f"⏳ Feature 安装处理中：{reference}")
+        await query.edit_message_text(f"正在安装 {reference}…")
         result = await manager.install(reference)
         _clear_plugin_sessions(context.application.bot_data, result.plugin_id)
         _clear_config_user_data(context.user_data)
@@ -437,22 +426,11 @@ async def plugin_install_callback(update, context):
         if markup is not None:
             kwargs["reply_markup"] = markup
         await query.edit_message_text(
-            f"✅ {result.message}\n"
-            f"插件：{result.plugin_id}\n"
-            f"版本：{result.version}\n"
-            f"状态：{result.state}\n\n"
-            "发送 /plugin 继续安装其他 Feature。"
-            f"{menu_suffix}",
+            _module_result("install", result) + menu_suffix,
             **kwargs,
         )
-    except PluginOperationError as exc:
-        await query.edit_message_text(
-            f"❌ {exc.code}：{_safe_error(exc)}{_config_error_suffix(exc)}"
-        )
     except Exception as exc:
-        await query.edit_message_text(
-            f"❌ plugin_operation_failed：{type(exc).__name__}"
-        )
+        await query.edit_message_text(_module_error(exc))
 
 
 async def plugin_update_callback(update, context):
@@ -468,26 +446,26 @@ async def plugin_update_callback(update, context):
             error_code=type(exc).__name__,
         )
     if not init.check_user(update.effective_user.id):
-        await query.edit_message_text("⚠️ 当前账号无权管理 Feature 插件。")
+        await query.edit_message_text("当前账号无权管理模块。")
         return
 
     match = _HOST_UPDATE_CALLBACK_RE.fullmatch(str(query.data or ""))
     if match is None:
-        await query.edit_message_text("❌ invalid_update_callback：更新请求无效。")
+        await query.edit_message_text("更新按钮已失效。请重新打开 /plugin。")
         return
 
     reference = match.group("reference")
     if match.group("action") == "decline":
-        await query.edit_message_text(f"已暂不更新 Feature：{reference}")
+        await query.edit_message_text(f"已跳过本次更新（{reference}）。")
         return
 
     manager = context.application.bot_data.get(MANAGER_KEY)
     if manager is None:
-        await query.edit_message_text("❌ Feature 插件管理器尚未初始化。")
+        await query.edit_message_text("模块管理暂不可用，稍后重试 /plugin。")
         return
 
     try:
-        await query.edit_message_text(f"⏳ Feature 更新处理中：{reference}")
+        await query.edit_message_text(f"正在更新 {reference}…")
         result = await manager.update(reference)
         _clear_plugin_sessions(context.application.bot_data, result.plugin_id)
         _clear_config_user_data(context.user_data)
@@ -497,29 +475,18 @@ async def plugin_update_callback(update, context):
         if markup is not None:
             kwargs["reply_markup"] = markup
         await query.edit_message_text(
-            f"✅ {result.message}\n"
-            f"插件：{result.plugin_id}\n"
-            f"版本：{result.version}\n"
-            f"状态：{result.state}"
-            f"{_config_migration_suffix(result)}"
-            f"{menu_suffix}",
+            _module_result("update", result) + menu_suffix,
             **kwargs,
         )
-    except PluginOperationError as exc:
-        await query.edit_message_text(
-            f"❌ {exc.code}：{_safe_error(exc)}{_config_error_suffix(exc)}"
-        )
     except Exception as exc:
-        await query.edit_message_text(
-            f"❌ plugin_operation_failed：{type(exc).__name__}"
-        )
+        await query.edit_message_text(_module_error(exc))
 
 
 def _format_status(status: dict) -> str:
     plugin_id = str(status.get("plugin_id") or "unknown")
     state = str(status.get("state") or "unknown")
     version = str(status.get("version") or "-")
-    lines = [f"Feature：{plugin_id}", f"版本：{version}", f"状态：{state}"]
+    lines = [f"模块：{plugin_id}", f"版本：{version}", f"状态：{_STATES.get(state, state)}"]
     missing = status.get("missing_capabilities") or []
     if missing:
         lines.append("缺少能力：" + "、".join(str(item) for item in missing))
@@ -532,10 +499,7 @@ async def _sync_command_menu(context) -> str:
         return ""
     if await sync_bot_commands(context.application, router):
         return ""
-    return (
-        "\n\n⚠️ Telegram 命令列表同步失败；Feature 操作已完成且不会回滚，"
-        "Host 会在下次生命周期变更或重启时重试。"
-    )
+    return "\n命令菜单暂未更新，下次管理模块时会重试。"
 
 
 async def _interrupt_unowned_operations(context):
@@ -612,7 +576,7 @@ async def dynamic_command_gateway(update, context):
         await deliver_feature_result(update, context, route, result, epoch, settings_dispatch=settings_dispatch)
     except Exception as exc:
         code = getattr(exc, "code", "feature_command_failed")
-        await update.effective_message.reply_text(f"❌ {code}：{_safe_error(exc)}")
+        await update.effective_message.reply_text(_unconfirmed_action(code))
 
 
 async def dynamic_callback_gateway(update, context):
@@ -703,7 +667,7 @@ async def dynamic_callback_gateway(update, context):
                 await repair_rejected_callback(update, context)
                 return
             try:
-                await query.answer(text="按钮已失效，请重新打开命令。")
+                await query.answer(text="按钮已失效。请用最新消息中的按钮，或发送 /start 查看命令。")
             except Exception:
                 pass
             try:
@@ -713,7 +677,7 @@ async def dynamic_callback_gateway(update, context):
             return
         if data == encoded_data:
             try:
-                await query.answer(text="处理中...")
+                await query.answer(text=CALLBACK_ACK)
             except Exception:
                 pass
         try:
@@ -745,13 +709,13 @@ async def dynamic_callback_gateway(update, context):
                 # The durable operation projection owns this card. An RPC
                 # error must not overwrite a newer background report.
                 try:
-                    await query.answer(text=f"操作未完成：{code}，请重试。")
+                    await query.answer(text=_unconfirmed_action(code))
                 except Exception:
                     pass
             else:
                 await _feature_feedback(
                     update,
-                    f"❌ {code}：{_safe_error(exc)}",
+                    _unconfirmed_action(code),
                     prefer_edit=True,
                     context=context,
                 )
@@ -811,7 +775,7 @@ async def dynamic_message_gateway(update, context):
         if float(session.get("expires_at") or 0) <= time.time():
             _drop_session(bot_data, key)
             await update.effective_message.reply_text(
-                "会话已超时，请重新开始。"
+                "等待输入超时。请重新发送命令。"
             )
             return
         route = (
@@ -822,7 +786,7 @@ async def dynamic_message_gateway(update, context):
         if route is None:
             _drop_session(bot_data, key)
             await update.effective_message.reply_text(
-                "本次会话已结束，请重新开始。"
+                "本次操作已结束。发送 /start 查看可用命令。"
             )
             return
     else:
@@ -863,7 +827,7 @@ async def dynamic_message_gateway(update, context):
             error_type=type(exc).__name__,
             error_message=_safe_error(exc),
         )
-        await update.effective_message.reply_text(f"❌ {code}：{_safe_error(exc)}")
+        await update.effective_message.reply_text(_unconfirmed_action(code))
 
 
 def _is_stale_operation_snapshot(operation, active) -> bool:
@@ -1269,49 +1233,24 @@ def merge_nested_patch(current: dict, patch: dict) -> dict:
 async def _apply_feature_config_patch(update, context, route, result: dict, *, source_epoch=None):
     patch = result.get("config_patch")
     prefer_edit = bool(getattr(update, "callback_query", None))
+
+    async def finish(state, text):
+        _finish_feature_config_operation(context, route, result, state=state, status_text=text)
+        await _feature_feedback(update, text, prefer_edit=prefer_edit, context=context)
+
     if not isinstance(patch, dict) or not patch:
-        _finish_feature_config_operation(
-            context, route, result,
-            state="failed",
-            status_text="Feature 配置补丁无效，配置未写入。",
-        )
-        await _feature_feedback(
-            update,
-            "配置内容无效。",
-            prefer_edit=prefer_edit,
-            context=context,
-        )
+        await finish("failed", "配置内容无效。本次修改未保存，请重新打开 /config。")
         return
     manager = context.application.bot_data.get(MANAGER_KEY)
     if manager is None:
-        _finish_feature_config_operation(
-            context, route, result,
-            state="failed",
-            status_text="配置不可用。",
-        )
-        await _feature_feedback(
-            update,
-            "配置不可用。",
-            prefer_edit=prefer_edit,
-            context=context,
-        )
+        await finish("failed", "配置暂不可用。本次修改未保存，请稍后再发送 /config。")
         return
     central_mode = getattr(manager, "central_config_enabled", False) is True
     try:
         previous = {} if central_mode else manager.config(route.plugin_id).get("config") or {}
         configured = patch if central_mode else merge_nested_patch(previous, patch)
-    except Exception as exc:
-        _finish_feature_config_operation(
-            context, route, result,
-            state="failed",
-            status_text="读取配置失败。",
-        )
-        await _feature_feedback(
-            update,
-            "读取配置失败。",
-            prefer_edit=prefer_edit,
-            context=context,
-        )
+    except Exception:
+        await finish("failed", "无法读取原配置。本次修改未保存，请检查 config.yaml。")
         return
     coordinator = context.application.bot_data.get(COORDINATOR_KEY)
     operation = result.get("operation") if isinstance(result, dict) else None
@@ -1330,7 +1269,7 @@ async def _apply_feature_config_patch(update, context, route, result: dict, *, s
                 "user_id": record.user_id,
                 "state": "running",
                 "stage": "config_apply",
-                "status_text": "正在保存配置。",
+                "status_text": "正在保存配置…",
                 "control": "rollback",
                 "revision": record.revision + 1,
                 "details": {
@@ -1347,7 +1286,7 @@ async def _apply_feature_config_patch(update, context, route, result: dict, *, s
             }
     await _feature_feedback(
         update,
-        "正在保存配置。",
+        "正在保存配置…",
         prefer_edit=prefer_edit,
         context=context,
     )
@@ -1368,46 +1307,15 @@ async def _apply_feature_config_patch(update, context, route, result: dict, *, s
             should_cancel=should_cancel if operation_id or source_epoch is not None else None,
         )
     except PluginOperationError as exc:
-        cancelled = cancel_event.is_set() or exc.code == "config_cancelled"
-        rollback_verified = exc.code == "config_cancelled"
-        _finish_feature_config_operation(
-            context, route, result,
-            state=(
-                "rolled_back"
-                if rollback_verified
-                else "partially_rolled_back" if cancelled else "failed"
-            ),
-            status_text=(
-                "配置切换已取消，原配置和原 Feature 路由已恢复。"
-                if rollback_verified
-                else "配置回滚未能完整验证，请人工检查当前配置和路由。"
-                if cancelled
-                else "配置保存失败。"
-            ),
-        )
-        await _feature_feedback(
-            update,
-            (
-                "配置已取消，原配置已恢复。"
-                if rollback_verified
-                else "配置保存失败，请检查配置。"
-            ),
-            prefer_edit=prefer_edit,
-            context=context,
-        )
+        if exc.code == "config_cancelled":
+            await finish("rolled_back", "已取消，仍使用原设置。")
+        elif cancel_event.is_set():
+            await finish("partially_rolled_back", "恢复结果未知，请在 /config 核对。")
+        else:
+            await finish("failed", _module_error(exc))
         return
-    except Exception as exc:
-        _finish_feature_config_operation(
-            context, route, result,
-            state="failed",
-            status_text="配置保存失败。",
-        )
-        await _feature_feedback(
-            update,
-            "配置保存失败，请检查配置。",
-            prefer_edit=prefer_edit,
-            context=context,
-        )
+    except Exception:
+        await finish("failed", "保存结果未知，请在 /config 核对。")
         return
     finally:
         tasks = context.application.bot_data.get(CONFIG_OPERATION_TASKS_KEY)
@@ -1420,44 +1328,14 @@ async def _apply_feature_config_patch(update, context, route, result: dict, *, s
     if cancel_event.is_set() and not central_mode:
         try:
             await manager.configure(route.plugin_id, previous)
-        except Exception as exc:
-            _finish_feature_config_operation(
-                context, route, result,
-                state="partially_rolled_back",
-                status_text="配置回滚失败，请检查配置。",
-            )
-            await _feature_feedback(
-                update,
-                "配置回滚失败，请检查配置。",
-                prefer_edit=prefer_edit,
-                context=context,
-            )
+        except Exception:
+            await finish("partially_rolled_back", "未能恢复原设置，请在 /config 核对。")
             return
-        _finish_feature_config_operation(
-            context, route, result,
-            state="rolled_back",
-            status_text="配置已取消，原配置已恢复。",
-        )
-        await _feature_feedback(
-            update,
-            "配置已取消，原配置已恢复。",
-            prefer_edit=prefer_edit,
-            context=context,
-        )
+        await finish("rolled_back", "已取消，仍使用原设置。")
         return
     _drop_session(context.application.bot_data, _session_key(update))
     saved_feedback = central_config_saved_feedback(outcome) if central_mode else "配置已更新。"
-    _finish_feature_config_operation(
-        context, route, result,
-        state="completed",
-        status_text=saved_feedback,
-    )
-    await _feature_feedback(
-        update,
-        saved_feedback,
-        prefer_edit=prefer_edit,
-        context=context,
-    )
+    await finish("completed", saved_feedback)
 
 
 def _finish_feature_config_operation(
@@ -1511,7 +1389,7 @@ async def _render_actions(
         )
         await _feature_feedback(
             update,
-            "❌ Feature 返回了无效响应。",
+            _INVALID_MODULE_RESPONSE,
             prefer_edit=bool(getattr(update, "callback_query", None)),
             context=context,
         )
@@ -1534,7 +1412,7 @@ async def _render_actions(
             )
             await _feature_feedback(
                 update,
-                "❌ Feature 返回了无效响应。",
+                _INVALID_MODULE_RESPONSE,
                 prefer_edit=bool(getattr(update, "callback_query", None)),
                 context=context,
             )
@@ -1550,7 +1428,7 @@ async def _render_actions(
             )
             await _feature_feedback(
                 update,
-                "❌ Feature 返回了无效响应。",
+                _INVALID_MODULE_RESPONSE,
                 prefer_edit=bool(getattr(update, "callback_query", None)),
                 context=context,
             )
@@ -1573,7 +1451,7 @@ async def _render_actions(
             )
             await _feature_feedback(
                 update,
-                "❌ Feature 返回了无效响应。",
+                _INVALID_MODULE_RESPONSE,
                 prefer_edit=bool(getattr(update, "callback_query", None)),
                 context=context,
             )
@@ -1605,7 +1483,7 @@ async def _render_actions(
             )
             await _feature_feedback(
                 update,
-                "❌ Feature 返回了无效响应。",
+                _INVALID_MODULE_RESPONSE,
                 prefer_edit=bool(getattr(update, "callback_query", None)),
                 context=context,
             )
@@ -1624,7 +1502,7 @@ async def _render_actions(
             )
             await _feature_feedback(
                 update,
-                "❌ Feature 返回了无效响应。",
+                _INVALID_MODULE_RESPONSE,
                 prefer_edit=bool(getattr(update, "callback_query", None)),
                 context=context,
             )

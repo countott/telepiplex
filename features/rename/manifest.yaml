@@ -1,6 +1,6 @@
 plugin_id: rename
 name: rename
-version: 2.12.0
+version: 2.12.1
 host_api: ">=1.11,<2.0"
 entry_point: telepiplex_rename.runtime:main
 provides:
@@ -16,7 +16,7 @@ subscribes:
 publishes: []
 commands:
   - name: rename
-    description: 扫描并补整理 115 存量媒体
+    description: 整理 115 文件
     menu_visible: true
   - name: rename_config
     description: 配置媒体整理

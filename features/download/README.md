@@ -1,5 +1,7 @@
 # download Feature
 
+2.10.1 提交下载前标明保存目录。取消后说明文件是否保留，下载状态不明时提示先核对 115 离线任务。
+
 2.10.0 配套 Host 3.16.0、Caption 1.11.0 和 Rename 2.11.0。下载完成后对同片或同集的多个正片逐组询问，全部确认前保留文件。按完整文件树验证选择后再清理，重放交接只使用已保存的结果。
 
 2.8.1 配套 Host 3.14.0，修复 `/magnet` 选择保存目录时的回调错误。使用 `/config` 中的 Download 设置管理目录、最小视频体积和 115 服务连接。选择“115 授权”或发送 `/auth` 后，由 Download 处理扫码和 Token 授权。请先更新 Host。
@@ -22,7 +24,7 @@
 
 2.2.4 撤回 2.2.3 为矛盾分页和清理后文件树复核增加的自动读重试：现有日志不足以证明这是暂态问题，重复读取不能作为根因修复。保留当前目录与稳定排序查询、严格完整性检查、具体 Storage 错误码及不含文件名的分页诊断。清理后仍进行一次必要的完整复核；不一致时停止后续文件变更。下载已完成而复核失败会明确提示已有文件尚未整理。115 分页异常的根因仍待实际响应证据确认，本版本不宣称已修复该根因。
 
-当前版本：`2.10.0`；SDK：`2.7.0`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.16.0`。
+当前版本：`2.10.1`；SDK：`2.7.0`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.16.1`。
 
 2.2.2 区分路径查询返回的明确不存在与服务错误，使 Rename 能继续创建尚不存在的规范目录。批量查询失败直接上报，避免把查询失败当作不存在；身份不明时仍停止文件变更。
 
@@ -40,12 +42,12 @@
 
 清理后从 115 重新读取文件树，核对路径、类型、ID、大小与 SHA1。通过后才发布 `download.completed`。保留的字幕节点携带 `bundled_video_id` 和 `language_code`（`chi` 或 `cht`），内联文件树与分页快照使用相同字段。Rename 负责命名、移动和目标冲突处理。
 
-如果 Host 在交接前确认 rename 未安装或未启用，download 会把下载本身收敛为成功终态，明确通知保存目录和“已跳过自动整理”，且不会发布无人消费的 `download.completed`。
+如果 `rename` 未安装或未启用，下载完成后会显示“已下载，未自动整理”和保存目录。此时 `download` 不再发布 `download.completed` 事件。
 
 纯本地验证构建（不读取 Git 元数据）：
 
 ```bash
-python tools/build_feature.py features/download /tmp/download-2.10.0.tpx \
+python tools/build_feature.py features/download /tmp/download-2.10.1.tpx \
   --repository local/telepiplex --branch main \
   --commit 0000000000000000000000000000000000000000
 ```

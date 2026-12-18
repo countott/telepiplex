@@ -77,14 +77,12 @@ def _shared(manager, *, include_categories=True):
 
 
 def central_config_saved_feedback(outcome):
-    if (getattr(outcome, "details", None) or {}).get("changed") is False:
-        return "配置没有变化，主配置未写入。"
-    affected = (getattr(outcome, "details", None) or {}).get("affected_plugins") or []
-    reload_status = (
-        "已重新加载：" + "、".join(affected) + "。"
-        if affected else "没有运行中的插件切换配置。"
-    )
-    return "已保存到顶层 config.yaml。\n" + reload_status
+    details = getattr(outcome, "details", None) or {}
+    if details.get("changed") is False:
+        return "设置未变。"
+    if details.get("restart_host"):
+        return "已保存，重启 Telepiplex 后生效。"
+    return "设置已生效。" if details.get("affected_plugins") else "设置已保存。"
 
 
 async def shared_config_callback(update, context, *, _action=None):
@@ -92,11 +90,11 @@ async def shared_config_callback(update, context, *, _action=None):
     if _action is None:
         await query.answer()
     if not init.check_user(update.effective_user.id):
-        await _show(update, "无权配置。")
+        await _show(update, "当前账号无权修改配置。")
         return ConversationHandler.END
     manager = context.application.bot_data.get("telepiplex_plugin_manager")
     if manager is None or getattr(manager, "central_config_enabled", False) is not True:
-        await _show(update, "集中配置暂时不可用。")
+        await _show(update, "暂时无法读取设置。请检查 config.yaml 后再打开 /config。")
         return ConversationHandler.END
     action = _action or str(query.data or "").removeprefix(_PREFIX)
     from app.handlers.settings_editor import open_basics, open_section, editor_action, navigation
@@ -131,11 +129,11 @@ async def shared_config_callback(update, context, *, _action=None):
         except Exception as exc:
             if getattr(exc, "code", "") == "config_conflict":
                 clear_host_draft(update, context)
-                await _show(update, "公共配置已变化，本次修改未写入。请重新打开 /config。")
+                await _show(update, "公共配置已变化，未保存。请重新打开 /config。")
                 return ConversationHandler.END
             session["stage"] = "confirm"
             controls = navigation(session) if session.get('module') else [("退出", "cancel")]
-            await _show(update, "配置保存失败，请检查主配置或稍后重试。", [[("重试保存", action)], controls])
+            await _show(update, "未能保存，草稿已保留。", [[("重试保存", action)], controls])
             return CONFIG_SHARED
         clear_host_draft(update, context)
         await _show(update, central_config_saved_feedback(outcome))
@@ -165,7 +163,7 @@ async def shared_config_callback(update, context, *, _action=None):
         session.update(stage='tmdb', current=deepcopy(current), expected={'tmdb': expected})
         state = "已配置" if session["current"].get("api_key") else "未配置"
         controls = navigation(session) if session.get('module') else [("退出", "cancel")]
-        await _show(update, f"TMDB：{state}\n请输入 API Read Access Token；- 保留，clear 清空。", [controls])
+        await _show(update, f"TMDB：{state}\n输入 API Read Access Token\n- 保留 · clear 清空", [controls])
     elif action.startswith("route:") and action.split(":", 1)[1] in _LABELS:
         kind = action.split(":", 1)[1]
         routes = deepcopy(shared.get("category_folder") or [])
@@ -177,7 +175,7 @@ async def shared_config_callback(update, context, *, _action=None):
             stage="route_path", kind=kind, routes=routes,
             expected={"category_folder": deepcopy(routes)},
         )
-        await _show(update, f"{_LABELS[kind]}\n当前目录：{route['path']}\n请输入 115 绝对路径；- 保留。", [[("退出", "cancel")]])
+        await _show(update, f"{_LABELS[kind]}\n当前目录：{route['path']}\n输入 115 路径，如 /电影。- 保留", [[("退出", "cancel")]])
     else:
         await _show(update, "配置操作已失效，请重新打开 /config。")
         return ConversationHandler.END
@@ -207,7 +205,7 @@ async def shared_config_message(update, context):
                 raise ValueError
             if raw == "-":
                 clear_host_draft(update, context)
-                await _show(update, "已保留当前 TMDB 凭据，主配置未修改。")
+                await _show(update, "TMDB 凭据未变。")
                 return ConversationHandler.END
             token = "" if raw.lower() == "clear" else raw
             session["patch"] = {"tmdb": {"api_key": token}}
@@ -217,7 +215,7 @@ async def shared_config_message(update, context):
                 value = route["path"] if raw == "-" else raw
                 route["path"] = normalize_115_directory(value, allow_relative=True, allow_root=False)
                 session["stage"] = "route_library"
-                await _show(update, f"当前 Plex 库 ID：{route.get('plex_library_id') or '未配置'}\n请输入库 ID；- 保留，clear 清空。", [[("退出", "cancel")]])
+                await _show(update, f"当前 Plex 库 ID：{route.get('plex_library_id') or '未配置'}\n输入 Plex 库 ID\n- 保留 · clear 清空", [[("退出", "cancel")]])
                 return CONFIG_SHARED
             if raw != "-":
                 if raw.lower() != "clear" and (not raw.isascii() or not raw.isdigit() or int(raw) < 1):
@@ -225,7 +223,7 @@ async def shared_config_message(update, context):
                 route["plex_library_id"] = "" if raw.lower() == "clear" else raw
             if session["routes"] == session["expected"]["category_folder"]:
                 clear_host_draft(update, context)
-                await _show(update, "已保留当前分类配置，主配置未修改。")
+                await _show(update, "分类设置未变。")
                 return ConversationHandler.END
             session["patch"] = {"category_folder": deepcopy(session["routes"])}
         else:
@@ -239,7 +237,7 @@ async def shared_config_message(update, context):
     session["confirm_id"] = secrets.token_hex(6)
     from app.handlers.settings_editor import navigation
     controls = navigation(session) if session.get('module') else [("退出", "cancel")]
-    await _show(update, "修改已暂存，敏感值不会回显。确认保存到主配置并重新加载相关插件？", [
+    await _show(update, "保存并重载相关模块？", [
         [("确认保存", "confirm:"+session["confirm_id"])], controls,
     ])
     return CONFIG_SHARED

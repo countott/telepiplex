@@ -22,16 +22,24 @@ class ReleaseReportTest(unittest.TestCase):
             "info_url": "https://example.com/torrents/123",
         }, "/动画电影")
         self.assertIn(title, preview["text"])
-        self.assertIn("未知项不代表", preview["text"])
+        self.assertIn("推测规格：", preview["text"])
         self.assertIn("?ch", preview["text"])
         self.assertEqual(preview["data"]["keyboard"][1][0]["url"], "https://example.com/torrents/123")
         self.assertLessEqual(len(preview["text"]), 4096)
+
+    def test_confirmation_distinguishes_zero_seeders_from_missing_data(self):
+        item = {"title": "Movie", "size": 2 * 1024**3, "seeders": 0, "files": None}
+        preview = release_confirmation("plan", "release", item, "/电影")
+        self.assertEqual(preview["text"].splitlines(), [
+            "下载到 115 · /电影", "Movie", "2 GB · 做种 0",
+        ])
+        self.assertEqual(preview["data"]["keyboard"][0][0]["text"], "确认下载")
 
     def _specification_row(self, item):
         text = format_release_report(
             "Movie", None, [item], {"total_indexers": 1},
         )
-        return text.splitlines()[3]
+        return next(line for line in text.splitlines() if line.startswith("① "))
 
     def test_specs_recognize_release_separators_cjk_and_video_aliases(self):
         cases = (
@@ -227,8 +235,7 @@ class ReleaseReportTest(unittest.TestCase):
             text.splitlines(),
             [
                 "康斯坦丁 (Constantine)",
-                "搜索完成：3/3",
-                "",
+                "已查 3/3 站点 · 选编号看详情",
                 (
                     "① 1080p · BD · HEVC · Remastered · DD · 6ch环绕"
                 ),
@@ -281,7 +288,7 @@ class ReleaseReportTest(unittest.TestCase):
             },
         )
 
-        row = text.splitlines()[3]
+        row = next(line for line in text.splitlines() if line.startswith("① "))
         self.assertEqual(row, "① 2160p · DV · HDR10+ · HEVC · DD+ · 8ch沉浸")
         self.assertEqual(row.count("DV"), 1)
         self.assertEqual(row.count("HEVC"), 1)
@@ -342,7 +349,7 @@ class ReleaseReportTest(unittest.TestCase):
                     },
                 )
 
-                first_result = text.splitlines()[3]
+                first_result = next(line for line in text.splitlines() if line.startswith("① "))
                 self.assertEqual(first_result, expected)
                 for hidden_format in (
                     "无损", "有损", "Atmos",
@@ -429,11 +436,10 @@ class ReleaseReportTest(unittest.TestCase):
         self.assertEqual(lines[0], "正在搜索：Constantine 2005")
         self.assertEqual(
             lines[1],
-            "搜索进度：1/3，失败 2",
+            "已查 1/3 站点 · 失败 2 · 选片源将停止搜索",
         )
-        self.assertEqual(lines[2], "")
-        self.assertEqual(lines[3], "① 2160p · REMUX · HEVC · ?ch")
-        self.assertEqual(lines[4], "   35 GB｜活种")
+        self.assertEqual(lines[2], "① 2160p · REMUX · HEVC · ?ch")
+        self.assertEqual(lines[3], "   35 GB｜活种")
         result_lines = [
             line for line in text.splitlines()
             if line and line[0] in "①②③④⑤⑥⑦⑧⑨⑩⑪⑫"
@@ -542,9 +548,24 @@ class ReleaseReportTest(unittest.TestCase):
 
         self.assertEqual(text.splitlines(), [
             "Title S01",
-            "搜索完成：0/0",
-            "没有同身份、同范围的可用片源。",
+            "没找到匹配片源。试试 /pr 原文搜索。",
         ])
+
+    def test_empty_progress_is_distinct_from_failure_and_no_match(self):
+        from telepiplex_search.release_report import format_release_report
+
+        for final, failed, expected in (
+            (False, 0, "已查 1/2 站点"),
+            (True, 2, "所有站点查询失败"),
+            (True, 0, "没找到匹配"),
+        ):
+            with self.subTest(final=final, failed=failed):
+                text = format_release_report("Title", None, [], {
+                    "final": final, "total_indexers": 2, "completed_indexers": 2 if final else 1,
+                    "down_indexers": [{"name": str(n)} for n in range(failed)],
+                })
+                self.assertIn(expected, text)
+                self.assertEqual("/pr" in text, final and not failed)
 
     def test_compact_rows_cover_movie_season_episode_and_unknown_specs(self):
         cases = [
@@ -628,8 +649,7 @@ class ReleaseReportTest(unittest.TestCase):
 
                 self.assertEqual(text.splitlines(), [
                     case["expected_title"],
-                    "搜索完成：2/2",
-                    "",
+                    "已查 2/2 站点 · 选编号看详情",
                     *case["expected"].splitlines(),
                 ])
 

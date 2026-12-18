@@ -1354,16 +1354,24 @@ class PluginManagerTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(inventory.call_count, 1)
             self.assertEqual(opener.call_count, 1)
             self.assertEqual(parse.call_count, 1)
+        def check_install_button():
+            call = message.reply_text.await_args
+            buttons = [button for row in call.kwargs["reply_markup"].inline_keyboard for button in row]
+            matches = [b.text for b in buttons if b.callback_data == "host-plugin-install:confirm:other@1.2.0"]
+            self.assertEqual(matches, ["安装 other 1.2.0"])
+            self.assertNotIn("other 1.2.0", call.args[0])
+
         text = message.reply_text.await_args.args[0]
         self.assertIn("echo 1.0.0 → 1.2.0", text)
-        self.assertIn("other 1.2.0", text)
+        check_install_button()
         opener.side_effect = OSError("offline")
         await _show_feature_overview(message, self.manager)
         self.assertEqual(opener.call_count, 2)
         text = message.reply_text.await_args.args[0]
         self.assertNotIn("echo 1.0.0 → 1.2.0", text)
-        self.assertIn("other 1.2.0", text)
-        self.assertIn("catalog_download_failed", text)
+        check_install_button()
+        self.assertIn("模块列表可能不完整", text)
+        self.assertNotIn("catalog_download_failed", text)
 
     async def test_doctor_counts_all_deliveries_without_loading_payloads(self):
         await self.manager.install(self._artifact(plugin_id="echo"))

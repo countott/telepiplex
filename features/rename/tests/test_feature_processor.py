@@ -49,10 +49,8 @@ class InventoryCompletionCopyTest(unittest.TestCase):
 
         self.assertEqual(
             text,
-            "未整理扫描完成。\n"
-            "可整理作品：3\n"
-            "媒体文件：17\n"
-            "无法确认：4（保留在原目录）",
+            "未整理 · 17 个媒体文件\n"
+            "无法确认 4 个，保留在原目录。\n将为 3 部作品改名并移动文件。",
         )
 
     def test_already_standard_files_are_not_reported_as_actual_changes(self):
@@ -71,8 +69,7 @@ class InventoryCompletionCopyTest(unittest.TestCase):
             },
         )
 
-        self.assertIn("补整理完成：作品 1/1", text)
-        self.assertIn("媒体文件：65｜已整理：0｜已规范：65", text)
+        self.assertEqual(text, "65 个文件无需更改。")
         self.assertNotIn("实际改动", text)
         self.assertNotIn("成功重命名", text)
 
@@ -94,16 +91,13 @@ class OrganizationStatusCopyTest(unittest.TestCase):
     def test_partial_completion_keeps_unresolved_files_at_original_location(self):
         from telepiplex_rename import service
 
-        self.assertEqual(
-            service._organization_status_text(
-                8,
-                completed=True,
-                folder_name="繁花 ⋯ Blossoms Shanghai",
-                kept_unresolved=2,
-            ),
-            "已整理：繁花 ⋯ Blossoms Shanghai\n"
-            "另有 2 个文件无法确认，保留在原目录。",
-        )
+        text = service._organization_report({
+            "organized": True, "partial_completed": True,
+            "final_path": "/剧集/繁花 ⋯ Blossoms Shanghai",
+            "file_results": {"media_files_total": 8, "organized_files": 6, "kept_unresolved": 2},
+        })
+        self.assertEqual(text, "已整理 6 个文件 · /剧集/繁花 ⋯ Blossoms Shanghai\n2 个文件无法识别，留在原目录。")
+        self.assertEqual(text.count("无法识别"), 1)
 
 
 class StorageProxyBatchTest(unittest.TestCase):
@@ -1368,7 +1362,7 @@ class RenamingProcessorTest(unittest.TestCase):
         self.assertTrue(result.handled)
         self.assertEqual(result.final_path, "/Movies/中文电影 (2024) ⋯ English Movie")
         self.assertEqual(storage.deleted, [])
-        self.assertIn("保留 1", result.message)
+        self.assertIn("1 个文件无法识别", result.message)
         self.assertEqual(storage.moved[-1][1], "/Movies/中文电影 (2024) ⋯ English Movie")
 
     def test_movie_video_and_subtitle_share_one_preflighted_plan(self):
@@ -1491,7 +1485,7 @@ class RenamingProcessorTest(unittest.TestCase):
         result = process_generic_media(event)
 
         self.assertEqual(result.final_path, "/Movies/中文电影 (2024) ⋯ English Movie")
-        self.assertIn("目标冲突 1", result.message)
+        self.assertIn("1 个文件重名，未覆盖", result.message)
         self.assertEqual(storage.renamed, [(
             "/Downloads/Release/Movie.2024.mkv",
             "English Movie.mkv",
@@ -1518,7 +1512,7 @@ class RenamingProcessorTest(unittest.TestCase):
         self.assertEqual(storage.renamed, [])
         self.assertEqual(storage.moved, [])
         self.assertEqual(storage.deleted, [])
-        self.assertIn("目标冲突 1", result.message)
+        self.assertIn("1 个文件重名，未覆盖", result.message)
 
     def test_nonempty_download_root_is_retained_but_not_reported_success(self):
         storage = CleanupFailureStorage([
@@ -1534,8 +1528,7 @@ class RenamingProcessorTest(unittest.TestCase):
         result = process_generic_media(event)
 
         self.assertTrue(result.handled)
-        self.assertTrue(result.message.startswith("⚠️"))
-        self.assertIn("源文件夹：已删除 0｜保留 1", result.message)
+        self.assertIn("仍有文件留在 /Downloads/Release", result.message)
         self.assertFalse(result.file_results["cleanup"]["complete"])
         self.assertNotIn("/Downloads/Release", storage.deleted)
 
@@ -1571,7 +1564,7 @@ class RenamingProcessorTest(unittest.TestCase):
         self.assertEqual(result.final_path, "/Downloads/Release")
         self.assertEqual(storage.renamed, [])
         self.assertEqual(storage.moved, [])
-        self.assertIn("目标冲突 1", result.message)
+        self.assertIn("1 个文件重名，未覆盖", result.message)
 
     @patch("telepiplex_rename.processor.infer_tvdb_episode_plan_with_ai")
     def test_normal_series_filename_mapping_preserves_extra_video(self, ai_mock):
@@ -1598,7 +1591,7 @@ class RenamingProcessorTest(unittest.TestCase):
         ai_mock.assert_not_called()
         self.assertNotIn("/Downloads/Series.Release/sample.S00E99.mp4", storage.deleted)
         self.assertNotIn("/Downloads/Series.Release", storage.deleted)
-        self.assertIn("保留 1", result.message)
+        self.assertIn("1 个文件无法识别", result.message)
         self.assertTrue(storage.moved[-1][1].endswith("English Series Season 01"))
 
     @patch("telepiplex_rename.processor.infer_tvdb_episode_plan_with_ai")
@@ -1999,9 +1992,8 @@ class RenamingProcessorTest(unittest.TestCase):
         result = process_tvdb_episode(event)
 
         self.assertTrue(result.handled)
-        self.assertTrue(result.message.startswith("⚠️"))
         self.assertIn("已整理 1", result.message)
-        self.assertIn("失败 1", result.message)
+        self.assertIn("1 个文件整理失败", result.message)
         ai_mock.assert_not_called()
 
     def test_series_extra_video_is_preserved_without_cleanup_attempt(self):
@@ -2018,8 +2010,8 @@ class RenamingProcessorTest(unittest.TestCase):
 
         result = process_tvdb_episode(event)
 
-        self.assertTrue(result.message.startswith("⚠️"))
-        self.assertIn("保留 1", result.message)
+        self.assertIn("留在原目录", result.message)
+        self.assertIn("1 个文件无法识别", result.message)
         self.assertNotIn("sample.mp4", storage.deleted)
 
     @patch("telepiplex_rename.processor.infer_tvdb_episode_plan_with_ai")
@@ -2058,9 +2050,9 @@ class RenamingProcessorTest(unittest.TestCase):
 
         result = process_tvdb_episode(event)
 
-        self.assertTrue(result.message.startswith("⚠️"))
+        self.assertIn("留在原目录", result.message)
         ai_mock.assert_not_called()
-        self.assertIn("保留 1", result.message)
+        self.assertIn("1 个文件无法识别", result.message)
         self.assertNotIn(
             "/Downloads/Series.Release/English.Series.S01E01.720p.mkv",
             storage.deleted,
@@ -2084,7 +2076,7 @@ class RenamingProcessorTest(unittest.TestCase):
         self.assertEqual(result.final_path, "/Downloads/Series.Release")
         self.assertEqual(storage.renamed, [])
         self.assertEqual(storage.moved, [])
-        self.assertIn("目标冲突 1", result.message)
+        self.assertIn("1 个文件重名，未覆盖", result.message)
 
     def test_single_file_download_root_uses_absolute_tree_path_without_false_cleanup_failure(self):
         storage = FakeStorage([{
@@ -2112,7 +2104,7 @@ class RenamingProcessorTest(unittest.TestCase):
 
         result = process_tvdb_episode(event)
 
-        self.assertTrue(result.message.startswith("📂"))
+        self.assertEqual(result.message, f"已整理到 {result.final_path}")
         self.assertNotIn(
             "/Downloads/English.Series.S01E01.mkv",
             storage.deleted,
@@ -2403,9 +2395,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
                 "completed",
                 jobs.get(inventory_job_id),
             )
-            self.assertIn("补整理完成：作品 1/1", host.reports[-1]["status_text"])
-            self.assertIn("媒体文件：1", host.reports[-1]["status_text"])
-            self.assertIn("已整理：1", host.reports[-1]["status_text"])
+            self.assertEqual(host.reports[-1]["status_text"], "已整理 1 部作品。")
             self.assertTrue(
                 jobs.get(inventory_job_id)["result"]["organized"]
             )
@@ -2702,8 +2692,8 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(host.resolve_calls, 2)
             self.assertEqual(host.events, [])
             self.assertEqual(host.reports[-1]["state"], "failed")
-            self.assertIn("补整理完成：作品 1/2", host.reports[-1]["status_text"])
-            self.assertIn("失败：作品 1", host.reports[-1]["status_text"])
+            self.assertIn("已整理 1 个文件", host.reports[-1]["status_text"])
+            self.assertIn("1 部作品未能整理", host.reports[-1]["status_text"])
             self.assertEqual(
                 [jobs.get(job_id)["state"] for job_id in inventory_job_ids],
                 ["completed", "failed"],
@@ -2824,8 +2814,8 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
         preview = host.reports[-1]
         self.assertEqual(preview["state"], "awaiting_input")
         self.assertEqual(preview["stage"], "inventory_confirmation")
-        self.assertIn("可整理作品：2", preview["status_text"])
-        self.assertIn("媒体文件：2", preview["status_text"])
+        self.assertIn("将为 2 部作品", preview["status_text"])
+        self.assertIn("2 个媒体文件", preview["status_text"])
         self.assertEqual(
             preview["details"]["counts"],
             {"pending": 2, "completed": 0},
@@ -3164,7 +3154,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(resumed["operation"]["state"], "running")
             self.assertEqual(
                 resumed["operation"]["status_text"],
-                "正在确认媒体身份",
+                "正在核对作品信息…",
             )
             await restored_runtime.wait()
 
@@ -3195,7 +3185,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
                 "episode_number": 1,
             })
             self.assertTrue(any(
-                report["status_text"].endswith("已确认身份，开始整理")
+                report["status_text"].endswith("开始整理")
                 for report in host.reports
             ))
             self.assertTrue(all(
@@ -3520,7 +3510,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
 
             stored = jobs.get("inventory:restart-1")
             self.assertEqual(stored["state"], "failed")
-            self.assertIn("重新执行 /rename", stored["result"]["message"])
+            self.assertIn("发送 /rename 重新扫描", stored["result"]["message"])
 
     async def test_unresolved_media_search_keeps_release_in_place(self):
         class UnresolvedHost(FakeHost):
@@ -3613,7 +3603,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.notifications, [])
         self.assertEqual(
             host.reports[-1]["status_text"],
-            "无法确认媒体身份，未移动文件。",
+            "无法确认作品，未移动文件。请核对片名、年份和季集。",
         )
 
     async def test_unresolved_fallback_keeps_selected_root_in_place(self):
@@ -3979,7 +3969,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(
                 accepted["operation"]["status_text"],
-                "正在确认媒体身份",
+                "正在核对作品信息…",
             )
             await runtime.wait()
 
@@ -4006,7 +3996,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(host.milestones, [])
             identity_reports = [
                 report for report in host.reports
-                if report["status_text"].endswith("已确认身份，开始整理")
+                if report["status_text"].endswith("开始整理")
             ]
             self.assertEqual(len(identity_reports), 1, host.reports)
             self.assertNotIn("开始搜索", identity_reports[0]["status_text"])
@@ -4101,7 +4091,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertTrue(
             identity_report["status_text"].endswith(
-                "已确认身份，开始整理"
+                "开始整理"
             )
         )
         self.assertNotIn("开始搜索", identity_report["status_text"])
@@ -4118,7 +4108,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             {"chat_id": 10, "user_id": 123},
             state="running",
             stage="metadata_resolution",
-            status_text="正在确认媒体身份",
+            status_text="正在核对作品信息…",
             control="cancel",
             kind="organization",
         )
@@ -4159,7 +4149,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attempts), 2)
         self.assertEqual(attempts[0], attempts[1])
         self.assertTrue(attempts[0]["status_text"].endswith(
-            "已确认身份，开始整理"
+            "开始整理"
         ))
         self.assertNotIn("开始搜索", attempts[0]["status_text"])
         self.assertEqual(host.milestones, [])
@@ -4177,7 +4167,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             {"chat_id": 10, "user_id": 123},
             state="running",
             stage="metadata_resolution",
-            status_text="正在确认媒体身份",
+            status_text="正在核对作品信息…",
             control="cancel",
             kind="organization",
         )
@@ -4458,7 +4448,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertIn("中文电影 (2024) ⋯ English Movie", identity_report["status_text"])
         self.assertTrue(identity_report["status_text"].endswith(
-            "已确认身份，开始整理"
+            "开始整理"
         ))
         self.assertEqual(
             host.storage.renamed[0][0],
@@ -4697,12 +4687,9 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(host.assert_capability, "storage.provider")
         self.assertEqual(host.events, [])
         self.assertEqual(
-            host.notifications[0][1].splitlines()[0],
-            "已整理：中文电影 (2024) ⋯ English Movie",
+            host.notifications[0][1],
+            "已整理到 /Movies/中文电影 (2024) ⋯ English Movie",
         )
-        self.assertIn("文件总计：1 个（含字幕）", host.notifications[0][1])
-        self.assertIn("已整理 1｜已规范 0", host.notifications[0][1])
-        self.assertIn("源文件夹：已删除 1｜保留 0｜清理失败 0", host.notifications[0][1])
 
     async def test_cleanup_failure_publishes_nothing_and_is_not_success(self):
         from telepiplex_rename.jobs import RenameJobStore
@@ -4762,11 +4749,8 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
                     },
                 },
             )
-            self.assertTrue(
-                host.reports[-1]["status_text"].startswith(
-                    "已整理，但源目录清理未完成。"
-                )
-            )
+            self.assertIn("未能确认原目录是否已清理", host.reports[-1]["status_text"])
+            self.assertIn("/Movies/中文电影", host.reports[-1]["status_text"])
             self.assertEqual(
                 host.timeline[-1],
                 ("segment_sealed", "rename", "op-cleanup-failed"),
@@ -4918,7 +4902,7 @@ class RenameFeatureTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(host.reports[-1]["details"]["partial"], 1)
             self.assertIn(
-                "补整理完成：作品 1/1",
+                "1 个文件无法识别，留在原目录",
                 host.reports[-1]["status_text"],
             )
 
@@ -5923,9 +5907,9 @@ class FeatureSourceContractTest(unittest.TestCase):
         )
         project = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
-        self.assertEqual(manifest["version"], "2.12.0")
+        self.assertEqual(manifest["version"], "2.12.1")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
-        self.assertIn('version = "2.12.0"', project)
+        self.assertIn('version = "2.12.1"', project)
         self.assertIn('telepiplex-plugin-sdk==2.7.0', project)
 
     def test_inventory_command_is_visible_and_config_command_is_hidden(self):
@@ -5941,8 +5925,8 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/rename-2.12.0.tpx", source)
-        self.assertNotIn("dist/rename-2.12.0.tpx", source)
+        self.assertIn("/tmp/rename-2.12.1.tpx", source)
+        self.assertNotIn("dist/rename-2.12.1.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

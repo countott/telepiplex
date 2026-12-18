@@ -32,6 +32,9 @@ from telepiplex_plugin_sdk.storage_snapshot import build_snapshot, encoded, Snap
 
 _MAGNET = re.compile(r"^magnet:\?xt=urn:btih:(?:[A-Fa-f0-9]{40}|[A-Za-z2-7]{32})(?:&.*)?$")
 SESSION_TTL_SECONDS = 30 * 60
+_DESTINATION_PROMPT = "选择 115 目录后立即提交下载。"
+_ACCESS_PROMPT = "1/2 · 单独发送 Access Token"
+_REFRESH_PROMPT = "2/2 · 单独发送 Refresh Token 即可保存"
 OPERATION_TERMINAL_STATES = {
     "completed", "cancelled", "failed", "rolled_back",
     "partially_rolled_back", "interrupted",
@@ -266,16 +269,16 @@ class DownloadFeature:
             if link == "retry" or link.startswith("retry "):
                 return self._manual_delivery(request, link[5:].strip())
             if not _MAGNET.fullmatch(link):
-                return self._message("用法：/magnet <magnet链接>")
+                return self._message("发送 /m 加完整磁力链接（magnet:?xt=urn:btih:…）。")
             directories = self.config.get("save_directories") or []
             if not directories:
-                return self._message("⚠️ download 配置中没有 save_directories。")
+                return self._message("未设下载目录。请打开 /config → 115 目录与用途 → 手动下载菜单。")
             key = self._session_key(request)
             self._clear_auth_session(key)
             operation = self._new_operation(
                 request,
                 stage="destination_selection",
-                status_text="选择 115 保存目录。",
+                status_text=_DESTINATION_PROMPT,
                 control="exit",
             )
             self.sessions[key] = {
@@ -291,7 +294,7 @@ class DownloadFeature:
             return {
                 "actions": [{
                     "kind": "send_message",
-                    "text": "选择 115 保存目录：",
+                    "text": _DESTINATION_PROMPT,
                     "data": {"keyboard": keyboard},
                 }],
                 "session": {"state": "open"},
@@ -311,7 +314,7 @@ class DownloadFeature:
                 result["operation"] = operation
             return result
         if command == "config":
-            return self._message_with_session("115 配置已移至 Host，请从 /config 打开。", "close")
+            return self._message_with_session("请打开 /config，选择“115 下载设置”。", "close")
         if command == "auth":
             return self._start_auth_session(request)
         raise FeatureError("not_found", f"unknown download command: {command}")
@@ -325,7 +328,8 @@ class DownloadFeature:
             while True:
                 self._raise_if_cancelled(operation)
                 token = uuid.uuid4().hex[:12]
-                lines = [f"请选择保留的视频（{number}/{len(groups)}）", label[:120]]
+                prompt = "保留哪个版本？" if len(groups) == 1 else f"保留哪个版本？（{number}/{len(groups)}）"
+                lines = [prompt, label[:120]]
                 keyboard, options = [], {}
                 for index in range(page, min(page + 5, len(nodes))):
                     node = nodes[index]
@@ -343,7 +347,7 @@ class DownloadFeature:
                         nav.append({"text": text, "callback_data": f"download:keep:{token}:{key}"})
                 if nav:
                     keyboard.append(nav)
-                lines.append(f"全部选完后将清理本组其余 {len(nodes)-1} 个视频。取消或超时将保留文件。")
+                lines.append(f"全部选完后删除本组其余 {len(nodes)-1} 个视频。\n此前取消或超时，全部保留。")
                 future = loop.create_future()
                 operation["version_prompt"] = (token, future, options)
                 try:
@@ -380,7 +384,7 @@ class DownloadFeature:
                     if not prompt[1].done() and op["state"] == "awaiting_input":
                         prompt[1].set_result(action)
                         return {"actions": []}
-            return self._message("选择已失效，请使用当前任务卡。")
+            return self._message("选择已失效，请用最新按钮。")
         if payload == "exit":
             operation = self._close_interaction(key, "已退出。")
             result = self._message_with_session("已退出。", "close")
@@ -392,7 +396,7 @@ class DownloadFeature:
         if payload == "auth:direct":
             session = self.sessions.get(key)
             if not session or session.get("stage") != "choose_mode":
-                return self._message_with_session("⚠️ 会话已失效。", "close")
+                return self._message_with_session("操作已过期。请重新发送命令。", "close")
             operation_id = session["operation_id"]
             self.sessions[key] = {
                 "stage": "access_token",
@@ -402,16 +406,16 @@ class DownloadFeature:
                 operation_id,
                 state="awaiting_input",
                 stage="access_token",
-                status_text="输入 Access token。",
+                status_text=_ACCESS_PROMPT,
                 control="exit",
             )
             return self._interaction_message(
-                key, "输入 Access token。", kind="edit_message", operation=operation
+                key, _ACCESS_PROMPT, kind="edit_message", operation=operation
             )
         if payload == "auth:scan":
             session = self.sessions.get(key)
             if not session or session.get("stage") != "choose_mode":
-                return self._message_with_session("会话已失效，请重新开始。", "close")
+                return self._message_with_session("操作已过期。请重新发送命令。", "close")
             return await self._start_scan_auth(request)
         session = self.sessions.get(key)
         if (
@@ -419,7 +423,7 @@ class DownloadFeature:
             or session.get("stage") != "path"
             or not payload.startswith("path:")
         ):
-            return {"actions": [{"kind": "send_message", "text": "会话已失效，请重新开始。"}], "session": {"state": "close"}}
+            return {"actions": [{"kind": "send_message", "text": "操作已过期。请重新发送命令。"}], "session": {"state": "close"}}
         try:
             directories = self.config.get("save_directories") or []
             raw_index = payload.removeprefix("path:")
@@ -427,8 +431,8 @@ class DownloadFeature:
                 raise ValueError("invalid download directory index")
             directory = directories[int(raw_index)]
         except (IndexError, TypeError, ValueError):
-            operation = self._close_interaction(key, "保存目录不可用。")
-            result = self._message_with_session("保存目录不可用。", "close")
+            operation = self._close_interaction(key, "保存目录不可用。请在 /config 检查“115 目录与用途”后重试。")
+            result = self._message_with_session("保存目录不可用。请在 /config 检查“115 目录与用途”后重试。", "close")
             if operation is not None:
                 result["operation"] = operation
             return result
@@ -462,7 +466,7 @@ class DownloadFeature:
         key = self._session_key(request)
         session = self.sessions.get(key)
         if not session:
-            return self._message_with_session("会话已失效，请重新开始。", "close")
+            return self._message_with_session("操作已过期。请重新发送命令。", "close")
 
         stage = session.get("stage")
         if stage == "access_token":
@@ -473,12 +477,12 @@ class DownloadFeature:
                     session["operation_id"],
                     state="awaiting_input",
                     stage="access_token",
-                    status_text="Access token 无效，请重新输入。",
+                    status_text="Access Token 请发完整一行。",
                     control="exit",
                 )
                 return self._interaction_message(
                     key,
-                    "Access token 无效，请重新输入。",
+                    "Access Token 请发完整一行。",
                     operation=operation,
                 )
             self.sessions[key] = {
@@ -491,12 +495,12 @@ class DownloadFeature:
                 session["operation_id"],
                 state="awaiting_input",
                 stage="refresh_token",
-                status_text="输入 Refresh token。",
+                status_text=_REFRESH_PROMPT,
                 control="exit",
             )
             return self._interaction_message(
                 key,
-                "已收到 Access token。\n输入 Refresh token。",
+                _REFRESH_PROMPT,
                 operation=operation,
             )
 
@@ -508,12 +512,12 @@ class DownloadFeature:
                     session["operation_id"],
                     state="awaiting_input",
                     stage="refresh_token",
-                    status_text="Refresh token 无效，请重新输入。",
+                    status_text="Refresh Token 请发完整一行。",
                     control="exit",
                 )
                 return self._interaction_message(
                     key,
-                    "Refresh token 无效，请重新输入。",
+                    "Refresh Token 请发完整一行。",
                     operation=operation,
                 )
             access_token = session["access_token"]
@@ -549,9 +553,9 @@ class DownloadFeature:
                     ),
                     stage="token_persistence",
                     status_text=(
-                        "Token 写入已取消，原私有配置和运行中 Token 已恢复。"
+                        "已取消授权更新，原配置已恢复。"
                         if exc.rollback_verified else
-                        "Token 写入已停止，但原配置恢复未能完整验证，请人工检查。"
+                        "已停止保存。请在 /config 核对 115 授权。"
                     ),
                     control="",
                 )
@@ -569,7 +573,7 @@ class DownloadFeature:
                         state="partially_rolled_back",
                         stage="token_persistence",
                         status_text=(
-                            "Token 写入失败，原配置恢复未能完整验证，请人工检查。"
+                            "保存失败，原授权恢复情况请在 /config 核对。"
                         ),
                         control="",
                     )
@@ -582,13 +586,13 @@ class DownloadFeature:
                     session["operation_id"],
                     state="awaiting_input",
                     stage="refresh_token",
-                    status_text="Token 写入失败，原配置已恢复，等待重新输入。",
+                    status_text="授权未保存，原配置已恢复。请重发 Refresh Token。",
                     control="exit",
                 )
                 return self._interaction_message(
                     key,
-                    "⚠️ 115 Token 写入失败，原配置已恢复；"
-                    "请重新发送 Refresh token 或使用 /q 退出。",
+                    "授权未保存，原配置已恢复。"
+                    "请重发 Refresh Token。",
                     operation=operation,
                 )
             except Exception:
@@ -597,12 +601,12 @@ class DownloadFeature:
                     session["operation_id"],
                     state="awaiting_input",
                     stage="refresh_token",
-                    status_text="Token 写入失败，等待重新输入 Refresh token。",
+                    status_text="授权未保存。请重发 Refresh Token。",
                     control="exit",
                 )
                 return self._interaction_message(
                     key,
-                    "⚠️ 115 Token 写入失败，请重新发送 Refresh token 或使用 /q 退出。",
+                    "授权未保存。请重发 Refresh Token。",
                     operation=operation,
                 )
             self.config.update(updated)
@@ -614,7 +618,7 @@ class DownloadFeature:
             result["operation"] = operation
             return result
 
-        return self._message_with_session("会话已失效，请重新开始。", "close")
+        return self._message_with_session("操作已过期。请重新发送命令。", "close")
 
     def _start_auth_session(self, request: dict) -> dict:
         key = self._session_key(request)
@@ -622,7 +626,7 @@ class DownloadFeature:
         operation = self._new_operation(
             request,
             stage="authorization_mode",
-            status_text="选择 115 授权方式。",
+            status_text="115 授权 · 扫码需应用 ID",
             control="exit",
         )
         self.sessions[key] = {
@@ -632,10 +636,10 @@ class DownloadFeature:
         return {
             "actions": [{
                 "kind": "send_message",
-                "text": "选择 115 授权方式：",
+                "text": "115 授权 · 扫码需应用 ID",
                 "data": {"keyboard": [[
                     {
-                        "text": "Access / Refresh Token",
+                        "text": "输入 Token",
                         "callback_data": "download:auth:direct",
                     },
                     {
@@ -666,7 +670,7 @@ class DownloadFeature:
             self.sessions.pop(key, None)
             operation_id = expected.get("operation_id") if expected else None
             if operation_id in self.operations:
-                status_text = "授权输入已超时。"
+                status_text = "授权已超时。请重新发送 /auth。"
                 operation = self._advance_operation(
                     operation_id,
                     state="cancelled",
@@ -698,11 +702,11 @@ class DownloadFeature:
                 operation_id,
                 state="failed",
                 stage="authorization_configuration",
-                status_text="扫码授权缺少 app_id。",
+                status_text="先到 /config → 115 服务连接填写应用 ID，再用 /auth 扫码。",
                 control="",
             )
             result = self._message_with_session(
-                "扫码授权需要先配置 app_id。",
+                "先到 /config → 115 服务连接填写应用 ID，再用 /auth 扫码。",
                 "close",
             )
             result["operation"] = operation
@@ -725,11 +729,11 @@ class DownloadFeature:
                 operation_id,
                 state="failed",
                 stage="qr_creation",
-                status_text="115 扫码授权启动失败。",
+                status_text="二维码获取失败。核对应用 ID 和网络后重试 /auth。",
                 control="",
             )
             result = self._message_with_session(
-                "115 扫码授权启动失败。",
+                "二维码获取失败。核对应用 ID 和网络后重试 /auth。",
                 "close",
             )
             result["operation"] = operation
@@ -817,9 +821,9 @@ class DownloadFeature:
                     f"user_id={user_id} auth_uid={authorization.get('uid') or ''}"
                 )
                 message = (
-                    "已取消 Token 写入，原配置已恢复。"
+                    "已取消，仍使用原授权。"
                     if exc.rollback_verified else
-                    "Token 写入已停止，但原配置恢复未能完整验证。"
+                    "已取消，请在 /config 核对 115 授权。"
                 )
                 await self._report_operation(
                     operation_id,
@@ -833,9 +837,9 @@ class DownloadFeature:
                 )
             elif isinstance(exc, TokenPersistenceFailed):
                 message = (
-                    "115 Token 写入失败，原配置已恢复。"
+                    "未能更新授权，仍使用原授权。"
                     if exc.rollback_verified else
-                    "115 Token 写入失败，原配置恢复未能完整验证。"
+                    "未能更新授权，请在 /config 核对。"
                 )
                 await self._report_operation(
                     operation_id,
@@ -867,12 +871,12 @@ class DownloadFeature:
                     f"user_id={user_id} auth_uid={authorization.get('uid') or ''} "
                     f"error={type(exc).__name__}"
                 )
-                message = "115 扫码授权失败。"
+                message = "扫码未完成。用 /auth 获取新二维码。"
                 await self._report_operation(
                     operation_id,
                     state="failed",
                     stage=operation.get("stage") or "qr_wait",
-                    status_text="115 扫码授权失败。",
+                    status_text="扫码未完成。用 /auth 获取新二维码。",
                     control="",
                 )
         del user_id
@@ -1055,7 +1059,7 @@ class DownloadFeature:
                     operation_id,
                     state="failed",
                     stage="preparing_submission",
-                    status_text="Host 未接受 115 下载任务所有权。",
+                    status_text="未能启动下载。请查看当前任务消息。",
                     control="",
                 )
                 raise
@@ -1164,7 +1168,7 @@ class DownloadFeature:
                 if info_hash:
                     operation["info_hash"] = info_hash
                 reattached_text = (
-                    "115：已接入现有下载"
+                    "115 已有这项下载"
                     f"（{progress_value:.1f}%）"
                 )
                 await self._report_operation(
@@ -1244,7 +1248,7 @@ class DownloadFeature:
                 operation_id,
                 state="running",
                 stage="reading_files",
-                status_text="下载完成，读取文件",
+                status_text="读取文件列表…",
                 control="cancel",
                 details=hidden_details,
             )
@@ -1263,7 +1267,7 @@ class DownloadFeature:
                 operation_id,
                 state="running",
                 stage="cleaning_files",
-                status_text="下载完成，清理文件",
+                status_text="检查并清理文件…",
                 control="cancel",
                 details=hidden_details,
             )
@@ -1277,7 +1281,7 @@ class DownloadFeature:
                 decisions, discarded = await self._choose_versions(operation, groups)
                 self._raise_if_cancelled(operation)
                 await self._report_operation(operation_id, state="running", stage="cleaning_files",
-                    status_text="已选择保留版本，正在核验文件", control="cancel", details={})
+                    status_text="核对所选文件…", control="cancel", details={})
                 cleanup_plan, held = apply_choices(file_tree, cleanup_plan, discarded)
             deferred = set()
             bindings = await inspect_for_cleanup(
@@ -1339,7 +1343,7 @@ class DownloadFeature:
                 else:
                     latest, root = await asyncio.to_thread(self.client.get_file_tree, final_path), root_identity
                 if root != root_identity or tree_identity(latest) != tree_identity(file_tree):
-                    raise DownloadCleanupError("确认期间文件已变化，已保留文件，请重新核对。")
+                    raise DownloadCleanupError("确认期间文件已变化，已保留文件，请重新核对。", reason="changed")
                 self._raise_if_cancelled(operation)
                 if self.jobs:
                     self.jobs.save_choices(job_id, decisions)
@@ -1484,7 +1488,7 @@ class DownloadFeature:
                 operation_id,
                 state="failed",
                 stage=failure_detail.stage,
-                status_text=failure_detail.user_text(),
+                status_text=failure_detail.user_text(deleted_count=len(failure["cleanup_deleted_paths"])),
                 control="",
                 details={**failure_detail.details(), "cleanup_deleted_paths": list(operation.get("cleanup_deleted_paths") or [])},
             )
@@ -1608,14 +1612,14 @@ class DownloadFeature:
                    and (job["result"].get("chat_id"), job["result"].get("user_id")) == owner
                    and (not key or self._delivery_key(job["job_id"]) == key)] if self.jobs else []
         if not pending:
-            return self._message("没有可重试的下载交接。")
+            return self._message("没有等待重试的自动整理任务。")
         if len(pending) > 1:
-            return self._message("请选择待交接任务：" + "".join(
+            return self._message("请发送目录旁的命令，重新尝试自动整理。" + "".join(
                 f"\n{str(job['result'].get('final_path'))[-100:]}  /m retry {self._delivery_key(job['job_id'])}"
                 for job in pending[:15]))
         if not self._start_delivery_retry(pending[0]["job_id"]):
-            return self._message("交接已在处理，或原任务状态已改变。")
-        return self._message("正在重试交接，已下载文件保持原样。")
+            return self._message("任务正在处理或状态已变化。请查看最新任务消息。")
+        return self._message("正在重新尝试自动整理，不会重复下载。")
 
     def _start_delivery_retry(self, job_id):
         timer = self._delivery_timers.pop(job_id, None)
@@ -1684,7 +1688,7 @@ class DownloadFeature:
                 try:
                     notice = await self.host.notify_user(
                         int(payload["user_id"]),
-                        "文件已下载，自动整理交接尚未确认。可取消后续处理，已下载文件将保留。",
+                        "已下载，尚未确认是否开始整理。取消不会删除文件。",
                         pending_operation_id=operation["operation_id"],
                         idempotency_key=f"{job['job_id']}:delivery-pending",
                     )
@@ -1718,7 +1722,7 @@ class DownloadFeature:
                     payload["downstream_skipped"] = "rename"
                     terminal = self._advance_operation(
                         operation_id, state="completed", stage="completed", control="",
-                        status_text=f"已下载，未自动整理\n保存目录：{payload.get('final_path')}",
+                        status_text=f"已下载，未自动整理\n{payload.get('final_path') or ''}".rstrip(),
                         details={"downstream_skipped": "rename"},
                     )
                     payload["download_completion_report"] = terminal
@@ -1773,10 +1777,7 @@ class DownloadFeature:
                     operation_id,
                     state="completed",
                     stage="completed",
-                    status_text=(
-                        "已下载，未自动整理\n"
-                        f"保存目录：{payload.get('final_path')}"
-                    ),
+                    status_text=f"已下载，未自动整理\n{payload.get('final_path') or ''}".rstrip(),
                     control="",
                     details={"downstream_skipped": "rename"},
                 )
@@ -2121,12 +2122,6 @@ class DownloadFeature:
         if operation.get("state") == "cancelled":
             return self._operation_view(operation)
         record_state = operation.get("offline_task_record") or "retained"
-        if record_state == "deleted":
-            record_text = "115 离线任务记录已删除"
-        elif operation.get("offline_delete_reason") == "delete_failed":
-            record_text = "115 离线任务记录删除失败，已保留"
-        else:
-            record_text = "未取得精确 InfoHash，115 离线任务记录已保留"
         details = dict(operation.get("details") or {})
         details.update({
             "offline_task_record": record_state,
@@ -2143,10 +2138,13 @@ class DownloadFeature:
                     result={**(job.get("result") or {}), **accounting},
                 )
         deleted_count = len(accounting["cleanup_deleted_paths"])
-        status_text = (
-            f"下载已停止；已清理 {deleted_count} 个文件，其余已下载内容保留。"
-            if deleted_count else "下载已停止；已下载内容保留。"
-        )
+        status_text = "已移除 115 离线任务" if record_state == "deleted" else "已取消处理"
+        if deleted_count:
+            status_text += f"。已删除 {deleted_count} 个文件，其余文件已保留。"
+        else:
+            status_text += "，已下载文件保留。"
+        if record_state != "deleted" and operation.get("offline_delete_reason"):
+            status_text += "\n请在 115 确认下载是否已停止。"
         return await self._report_operation(
             operation_id,
             state="cancelled",
@@ -2306,7 +2304,7 @@ class DownloadFeature:
                     )
                 current.update({
                     "state": "interrupted",
-                    "status_text": "Host 未接受当前 Feature 的任务所有权。",
+                    "status_text": "未能启动任务。请查看当前任务消息。",
                     "control": "",
                     "next_plugin_id": "",
                 })

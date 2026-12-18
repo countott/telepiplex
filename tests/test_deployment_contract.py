@@ -257,8 +257,8 @@ class DeploymentContractTest(unittest.TestCase):
         chinese = (ROOT / "README.md").read_text(encoding="utf-8")
         for term in (
             "发送 `/plugin`",
-            "安装按钮和更新按钮都绑定该 Feature 的最新稳定兼容版本",
-            "只有依赖满足的 ready 候选才显示安装按钮",
+            "安装和更新按钮会选用与当前 Host 兼容的最新稳定版",
+            "只有所需模块都已启用，才会显示安装按钮",
             "旧版默认 catalog 是 `<plugins.root>/catalog.yaml`",
             "仅当这个 legacy 文件缺失时，Telepiplex 才回退到官方 URL",
             "已存在的 legacy 文件继续使用本地目录",
@@ -289,8 +289,8 @@ class DeploymentContractTest(unittest.TestCase):
         english = (ROOT / "README_EN.md").read_text(encoding="utf-8")
         for term in (
             "Send `/plugin`",
-            "Install and Update buttons target that Feature's newest stable, Host-compatible release",
-            "Only dependency-satisfied, ready candidates receive an Install button",
+            "Install and Update use the latest stable version compatible with your Host",
+            "The Install button appears once all required modules are available",
             "The legacy default catalog is `<plugins.root>/catalog.yaml`",
             "Telepiplex falls back to the official URL only when that legacy file is missing",
             "An existing legacy file remains local",

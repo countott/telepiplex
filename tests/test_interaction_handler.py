@@ -3157,7 +3157,7 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
             callback_ack["callback_query_id"],
             "candidate-click-fast-ack",
         )
-        self.assertEqual(callback_ack["text"], "处理中...")
+        self.assertEqual(callback_ack["text"], "正在处理…")
         client.request.assert_awaited_once()
         self.assertEqual(
             self.coordinator.get_active_segment("op-1").callback_state,
@@ -3362,7 +3362,7 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
 
         async def record_caption_delivery(**kwargs):
             caption = kwargs["caption"]
-            if caption == "正在确认媒体身份…":
+            if caption == "正在核对作品信息…":
                 busy_started.set()
                 await release_busy.wait()
             visible_captions.append(caption)
@@ -3515,7 +3515,7 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
         context.application.bot.edit_message_caption.assert_awaited_once_with(
             chat_id=10,
             message_id=92,
-            caption="正在确认媒体身份…",
+            caption="正在核对作品信息…",
             reply_markup={"inline_keyboard": []},
         )
         with patch("app.handlers.plugin_handler.init.check_user", return_value=True):

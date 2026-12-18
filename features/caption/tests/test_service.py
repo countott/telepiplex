@@ -163,7 +163,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.host.call_capability = AsyncMock(return_value={"value": live})
         done = await self.run_command(["resume", token])
         self.assertEqual(done["state"], "completed")
-        self.assertIn("无需", done["status_text"])
+        self.assertEqual(done["status_text"], "无需再补字幕。")
         self.host.call_capability.assert_awaited_once_with("storage.provider", "get_file_info_batch", {
             "args": [[video["path"], sub["path"]]], "kwargs": {"fresh": True}}, deadline=120)
         live[sub["path"]]["file_id"] = "replacement"
@@ -256,8 +256,10 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("下一页", reply["actions"][0]["text"])
         self.feature.store.save_rows(op["operation_id"], "result", 10, rows[10:])
         reply = await self.feature.command({**self.owner, "args":"results abcdef012345"})
-        self.assertIn("下一页", reply["actions"][0]["text"])
-        next_page = reply["actions"][0]["data"]["keyboard"][0][0]["callback_data"]
+        self.assertNotIn("下一页", reply["actions"][0]["text"])
+        button = reply["actions"][0]["data"]["keyboard"][0][0]
+        self.assertEqual(button["text"], "下一页")
+        next_page = button["callback_data"]
         self.assertEqual(next_page, "caption:results:abcdef012345:2")
         payload = next_page.split(":", 1)[1]
         foreign = await self.feature.callback({**self.owner, "user_id": 2, "payload": payload})
@@ -311,6 +313,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         await op["task"]
         self.assertEqual([q.video_path for q in self.engine.queries], [items[2]["path"]])
         self.assertEqual([row["status"] for row in op["result"]["results"]], ["completed", "skipped", "skipped"])
+        self.assertEqual(op["status_text"].count(op["operation_id"][:12]), 1)
+        self.assertIn("查看并继续 /caption results", op["status_text"])
         token = op["operation_id"][:12]
         reply = await self.feature.command({**self.owner, "args": ["results", token]})
         action = reply["actions"][0]
@@ -372,6 +376,9 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("还剩 2 部", op["status_text"])
         self.assertIn("/Movies/A.mkv", op["status_text"])
         await self.feature.operation_control({**self.owner, "operation_id": op["operation_id"], "action": "exit"})
+        self.assertIn("已保留 2 份新字幕。", op["status_text"])
+        self.assertIn("2 个视频未处理。", op["status_text"])
+        self.assertEqual(op["status_text"].count("/caption resume"), 1)
         result = self.feature.store.result_page(op["operation_id"][:12], (10, 1), 1)
         self.assertEqual([(r["video_path"], r["status"]) for r in result["rows"]], [
             (rows[0]["path"], "pending"), (rows[2]["path"], "pending"),
@@ -445,7 +452,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         button = op["details"]["keyboard"][-1][0]
         await self.feature.callback({**self.owner, "payload": button["callback_data"].split(":", 1)[1]})
         await op["task"]
-        self.assertIn("已跳过本批全部 100 个视频", op["status_text"])
+        self.assertIn("已跳过全部 100 个视频", op["status_text"])
         self.assertIn("/caption resume", op["status_text"])
         self.assertFalse(any("正在补齐外挂字幕" in r["status_text"] for r in self.host.reports))
         self.assertFalse(self.engine.queries or self.host.chunks)
@@ -470,7 +477,10 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(placement["language"], "chi")
         self.assertEqual(self.host.calls[0][0], "media.search")
         self.assertFalse(any(c[0] == "download.provider" for c in self.host.calls))
-        self.assertIn("未验证", operation["status_text"])
+        self.assertIn("新增字幕 1 份", operation["status_text"])
+        self.assertNotIn("音画同步", operation["status_text"])
+        self.assertNotIn("/caption results", operation["status_text"])
+        self.assertNotIn("已有 0 份", operation["status_text"])
 
     async def test_large_subtitle_transferred_in_bounded_chunks(self):
         self.engine.content = "字幕内容" * 100000
@@ -586,7 +596,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.host.call_capability = AsyncMock(return_value={"rows":[
             {"status":"failed", "video_path":"Film.mkv", "reason":"media_changed"}]})
         reply = await self.feature.command({**self.owner, "args":"results 1234567890abcdef 2"})
-        self.assertIn("media_changed", reply["actions"][0]["text"])
+        self.assertIn("文件已变化或缺失，请重新扫描", reply["actions"][0]["text"])
         self.host.call_capability.assert_awaited_once_with("media.rename", "caption_results",
             {**self.owner, "page":2, "token":"1234567890abcdef"}, deadline=10)
 
@@ -702,12 +712,23 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(operation["result"]["processed_count"], 2)
         self.assertEqual([c[1] for c in self.host.calls[:2]], ["scan_library", "scan_library"])
 
+    async def test_no_match_explains_the_reason_once_and_keeps_recovery(self):
+        self.engine.report = {"status": "no_match", "source_profile": "balanced", "providers": []}
+        operation = await self.run_command(["Test"])
+        text = operation["status_text"]
+        self.assertEqual(text.splitlines()[0], "未找到合格字幕")
+        self.assertEqual(text.count("未找到"), 1)
+        self.assertNotIn("0 份", text)
+        self.assertIn("/caption_config", text)
+        self.assertNotIn("/caption results", text)
+        self.assertNotIn("--source", text)
+
     async def test_operational_failure_visible_and_not_reported_as_no_match(self):
         self.engine.report = {"status": "unavailable", "providers": [{"provider": "opensubtitles", "status": "auth_required"}], "rejections": []}
         operation = await self.run_command(["Test"])
         self.assertEqual(operation["state"], "failed")
-        self.assertIn("待补充授权", operation["status_text"])
-        self.assertNotIn("未找到通过", operation["status_text"])
+        self.assertIn("需要授权", operation["status_text"])
+        self.assertNotIn("未找到合格字幕", operation["status_text"])
         self.assertEqual(len(self.engine.queries), 1)
 
     async def test_source_retry_once_before_writing_and_only_for_transient_sources(self):
@@ -730,8 +751,10 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertLess(calls[1]["timeout_seconds"], 180)
         self.assertEqual(op["result"]["added_count"], 1)
         self.assertEqual(len(self.host.chunks), 1)
-        self.assertIn("自动重试", op["status_text"])
-        self.assertIn("访问额度受限", op["status_text"])
+        self.assertEqual(op["result"]["retried_count"], 1)
+        self.assertIn("新增字幕 1 份", op["status_text"])
+        self.assertNotIn("重试", op["status_text"])
+        self.assertNotIn("访问额度", op["status_text"])
 
     async def test_automatic_retry_stops_after_one_and_respects_remaining_budget(self):
         from unittest.mock import AsyncMock, patch
@@ -795,7 +818,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_no_eligible_sources_is_visible_without_a_false_source_outage(self):
         self.engine.report = {"status": "no_match", "reason": "no_eligible_sources", "providers": [], "rejections": []}
         operation = await self.run_command(["Test"])
-        self.assertIn("没有适用的已启用字幕来源", operation["status_text"])
+        self.assertIn("没有适用的字幕来源", operation["status_text"])
         self.assertNotIn("字幕来源暂时不可用", operation["status_text"])
 
     async def test_source_url_is_not_sent_to_metadata_search_and_is_retained(self):
@@ -1132,6 +1155,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response['operation']['revision'], 101)
         self.assertEqual(response['session']['state'], 'close')
         self.assertEqual(operation['state'], 'cancelled')
+        self.assertEqual(operation['status_text'], '已退出。')
         self.assertEqual(operation['details'], {})
         self.assertNotIn('inventory', operation)
         stale = await self.click_menu(operation, 'confirm')
@@ -1194,7 +1218,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
     async def test_empty_scan_can_return_without_search_or_write(self):
         self.host.pages = [{'snapshot_complete': True, 'media': [], 'next_cursor': ''}]
         operation = await self.run_command(['scan', '/Empty'])
-        self.assertIn('0 个视频', operation['status_text'])
+        self.assertEqual(operation['status_text'], '/Empty\n没有视频，请换个目录。')
         self.assertNotIn(':confirm', str(operation['details']))
         await self.click_menu(operation, 'back')
         await operation['task']
@@ -1269,7 +1293,7 @@ def test_late_failure_is_paged_durably_for_owner(tmp_path):
     op = {"operation_id": "abcdef0123456", "state":"running", "revision":1, "chat_id":1, "user_id":2,
           "cancel_event":asyncio.Event()}
     asyncio.run(feature._finish(op, feature._batch_result(rows)))
-    assert "target_conflict" in op["status_text"]
+    assert "已有同名字幕，未覆盖" in op["status_text"]
     assert op["result"]["results"] == [rows[-1], *rows[:49]]
     assert op["result"]["results_truncated"]
     assert feature.store.page("abcdef012345", (1,2), 1)[0]["video_path"] == "/Movies/1001.mkv"

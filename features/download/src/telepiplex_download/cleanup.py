@@ -12,7 +12,9 @@ MAXIMUM_VIDEO_SIZE_MIB = 10240
 
 
 class DownloadCleanupError(RuntimeError):
-    pass
+    def __init__(self, message, *, reason=""):
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -84,6 +86,6 @@ def plan_download_cleanup(
             rejected.append(path)
     if not retained:
         raise DownloadCleanupError(
-            "下载内容中没有达到最小体积门槛的视频文件"
+            "下载内容中没有达到最小体积门槛的视频文件", reason="no_video"
         )
     return CleanupPlan(tuple(retained), tuple(rejected))

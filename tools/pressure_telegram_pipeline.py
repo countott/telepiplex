@@ -29,6 +29,9 @@ for source in (ROOT, SDK_SOURCE):
         sys.path.insert(0, str(source))
 
 
+from app.runtime.telegram_text import CALLBACK_ACK, PROCESS_RELEASE, VERIFY_WORK
+
+
 def percentile_summary(values) -> dict:
     ordered = sorted(float(value) for value in values)
     if not ordered:
@@ -172,8 +175,8 @@ class SimulatedTelegramRequest(BaseRequest):
         started_ns = time.monotonic_ns()
         text = str(params.get("text") or params.get("caption") or "")
         is_busy_edit = endpoint in {"editMessageText", "editMessageCaption"} and text in {
-            "正在确认媒体身份…",
-            "正在处理所选片源…",
+            VERIFY_WORK,
+            PROCESS_RELEASE,
         }
         intended_wait_ms = (
             self.busy_latency_ms if is_busy_edit else self.telegram_latency_ms
@@ -303,7 +306,7 @@ class SimulatedTelegramRequest(BaseRequest):
         if not operation_id:
             return
         timeline = self.timelines[operation_id]
-        if endpoint == "answerCallbackQuery" and text == "处理中...":
+        if endpoint == "answerCallbackQuery" and text == CALLBACK_ACK:
             current = timeline.get("callback_ack_ns")
             timeline["callback_ack_ns"] = (
                 completed_ns if current is None else min(current, completed_ns)

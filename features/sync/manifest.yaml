@@ -1,6 +1,6 @@
 plugin_id: sync
 name: sync
-version: 2.2.1
+version: 2.2.2
 host_api: ">=1.11,<2.0"
 entry_point: telepiplex_sync.runtime:main
 provides:
@@ -11,7 +11,7 @@ subscribes: []
 publishes: []
 commands:
   - name: sync
-    description: 查看 Plex 任务
+    description: Plex 入库任务
   - name: scan
     description: 扫描 Plex 媒体库
   - name: sync_config
