@@ -107,6 +107,19 @@ plugins:
           branch: main
           commit: 164c739eb09f2f7b1827a8807471232b22661cdb
         url: https://github.com/countott/telepiplex/releases/download/caption-v1.12.1/caption-1.12.1.tpx
+      1.12.2:
+        host_api: '>=1.11,<2.0'
+        provides:
+        - subtitle.caption
+        requires:
+        - media.rename
+        - media.search
+        - storage.provider
+        sha256: 63f417bb34a077fc802946d7d31369f0e8d3ff1ee76f99bdcb8824244b554e35
+        source:
+          branch: main
+          commit: 749302a5fef3ce422662e5e29f71e332b88bbd02
+        url: https://github.com/countott/telepiplex/releases/download/caption-v1.12.2/caption-1.12.2.tpx
       1.2.0:
         host_api: '>=1.9,<2.0'
         provides:
@@ -2056,5 +2069,5 @@ plugins:
           branch: main
           commit: 164c739eb09f2f7b1827a8807471232b22661cdb
         url: https://github.com/countott/telepiplex/releases/download/sync-v2.2.2/sync-2.2.2.tpx
-release: download-v2.11.0
+release: caption-v1.12.2
 schema_version: 1
