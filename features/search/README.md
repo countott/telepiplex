@@ -28,7 +28,7 @@
 
 2.9.0 起将 `reject_keywords` 改为硬过滤，命中即从搜索结果排除，不再用默认负分代替拒绝。显式 `keyword_scores` 是完整分数表，省略的 `prefer_*` 和拒绝列表不再被默认回补；旧配置显式保留的 `prefer_*` 仍兼容，但新配置只需拒绝列表、关键词分和站点分。来源关键词 `BluRay`、`BDRip`、`WEB` 按实际识别的来源归一计分：蓝光别名只计一档，WEB-DL、WEBRip 和 WEBMux 统一为 WEB；`Remux` 分仅作用于明确蓝光来源，WEB REMUX 和来源不明的 REMUX 不受此项影响。其他关键词及内置做种、体积分保持原有规则。升级后应检查拒绝列表，不需要再为已拒绝关键词设置负分。
 
-搜索结果继续将网络来源简写为 `WEB`，蓝光来源简写为 `BD`；来源不明的 REMUX 保留原标签。展示和评分共用来源识别。[完整评分片段](examples/scoring.yaml) 可替换主配置 `features.search` 下的整个 `scoring` 段；默认模板提供较小的起点。格式识别详见 [格式识别拓扑](../../docs/media-release-format-topology.md)；未知字段保持未知，候选补充信息有冲突时不混用。
+搜索结果按蓝光重封、蓝光压制、流媒体、流媒体压制等中文来源分组。仅标 REMUX 时显示“重封装”。显示分组不改变来源评分。[完整评分片段](examples/scoring.yaml) 可替换主配置 `features.search` 下的整个 `scoring` 段。格式识别详见[格式识别拓扑](../../docs/media-release-format-topology.md)。
 
 2.7.0 增强片源报告中的音轨、视频编码和动态范围识别，兼容更多命名分隔符与格式别名。未提供的声道、编码和画面规格保持未知，不根据编码名称猜测声道数。
 
@@ -54,7 +54,7 @@ search 2.11.2 使用 Wikipedia 与 Wikidata 的统一身份图确定根作品，
 
 例如 `/pr Some.Show.S01E01 1080p`。Telepiplex 只移除命令与 query 首尾空白，保留内部空格、换行、引号和标点，直接发送到 Prowlarr 的 `/api/v1/search`。此入口不做媒体身份识别、query 改写、电影/剧集分类限制、片源身份门禁或质量评分；索引器范围与连接设置沿用 Search 的 `search.prowlarr` 配置，具体查询语法和召回范围由 Prowlarr 及索引器决定。
 
-结果按每页 5 条展示资源标题、大小、做种数、发布时间和索引器。默认最新优先，可按时间、标题、大小、Peers、索引器、抓取数、文件数、分类或协议排序；同一排序按钮再次点击切换升降序。排序与翻页只使用本次已获取的结果，不会重复请求索引器，也不受普通搜索的 12 条质量排序展示上限限制。Prowlarr 的搜索 API 没有通用排序参数，此处使用其返回字段实现同类排序；Peers 按 `seeders * 1000000 + leechers` 排序。同一资源来自不同索引器时保留独立行，按钮绑定稳定资源身份，不因重排选错资源。
+结果按每页 5 条展示资源标题、大小、做种数、发布时间和索引器。默认最新优先，可按时间、标题、大小、Peers、索引器、抓取数、文件数、分类或协议排序；同一排序按钮再次点击切换升降序。排序与翻页只使用本次已获取的结果，不会重复请求索引器，也不受普通搜索每个分辨率页的展示上限限制。Prowlarr 的搜索 API 没有通用排序参数，此处使用其返回字段实现同类排序；Peers 按 `seeders * 1000000 + leechers` 排序。同一资源来自不同索引器时保留独立行，按钮绑定稳定资源身份，不因重排选错资源。
 
 选择片源后，从公共配置的 `shared.directory_roles.media_categories` 选择保存目录，再复用 `download.provider.submit`、链接转磁力、任务所有权交接和幂等提交。Usenet 或缺少下载链接的结果仍可查看，但不提供投递按钮。原文 query 不是已确认的媒体身份，因此提交中省略 `media_metadata`；下载完成后，rename 复用现有文件识别和媒体确认流程。能搜索到资源不代表 rename 一定能识别，无法确定身份时仍按现有流程处理。
 
@@ -77,6 +77,12 @@ search 2.11.2 使用 Wikipedia 与 Wikidata 的统一身份图确定根作品，
 
 候选海报补全只处理前五项中缺少有效海报的候选。TMDB、豆瓣、TVDB 并发读取，按此优先级选择；某项的最佳结果确定后即可结束该项等待，所有候选确定后立即返回。更高优先级仍在读取时，低优先级结果不会抢先胜出，整轮仍受原有总超时限制。取消会回收本次补全创建的等待任务；来源调度器中的共享请求仍按自身超时收尾。
 
+选中候选后，若重新读取的身份资料缺少海报或只有较低优先级的图片，确认卡会沿用该候选的海报。Host 最多缓存 20 张未加编号的海报，5 分钟内可直接上传。地区优先显示已确认的名称，只有 Wikidata 编号时沿用该候选的地区名称。
+
+普通搜索按 2160p、1080p、其他的顺序显示非空页。8K 归入“其他”。每页独立取评分靠前的片源，数量由 `search.prowlarr.result_limit` 控制，范围为 1 到 12。页内按来源分组，组内保留排名。明确标注超分的片源单列在页尾。分辨率按钮在编号上方，切页只使用已有结果。站点仍在返回结果时，手动选择的页会保留。点编号会停止余下的查询，返回时回到选中的页。
+
+列表每条片源占一行，例如 `① 64.9GB · DV HDR10 · 10bit · 7.1无损`。标题中的缺项可以用已有的排序标题、文件名、同哈希磁力显示名和通过筛选的同哈希站点记录补齐。冲突信息会被忽略，不额外读取种子描述。点编号后可核对站点原始标题、来源、做种状态和文件数。下载后，Download 会从保留的视频文件名和资源目录名补充规格。详见[片源格式识别](../../docs/media-release-format-topology.md)。
+
 ## 身份确认后的元数据补全
 
 用户选择候选或发送唯一稳定链接后，search 才进入多维度元数据补全。锚点稳定 ID 不允许被补充来源改写：
@@ -87,7 +93,7 @@ search 2.11.2 使用 Wikipedia 与 Wikidata 的统一身份图确定根作品，
 4. 精确 P4529 豆瓣条目在候选展示前写入权威简中根标题；没有精确绑定时，只对前五个候选使用标题之外至少两个强字段形成唯一匹配，歧义结果不写入中文标题；豆瓣不提供整剧季集结构；
 5. 仅当作品已确认是日本动画电影或剧集时，AniList 才作为“动漫发行条目可靠源”加入。绑定优先使用 Wikidata P8729（AniList ID），该 ID 失效时可继续验证 P4086（MyAnimeList ID）；只有完全没有可用跨站 ID 时，才允许标题、年份和媒体类型唯一匹配，显式 ID 冲突不会被标题结果静默覆盖。AniList 负责条目的日文原名、罗马字名、正式英文名、发行格式、状态、年份、时长和集数校验，relation edge 只保留为有界审计证据。它不接管 Wikipedia/Wikidata 的作品根，也不提供季集拓扑；豆瓣继续负责可靠简中标题。AniList 不可用时记录未解析状态，不改写已确认作品根。
 
-字段以来源事实逐项收敛，不使用后返回覆盖，也不记录 Search AI 决策。海报优先级为 TMDB、豆瓣、Wikipedia、占位图、纯文本。日本动画的 search 私有 v1 合同同时保存 `work_root_ref`、`anime_entry_ref`、绑定方式与 AniList 条目事实；AniList 集数只能用于条目校验，不能参与 TVDB/TMDB 拓扑裁决。向 Download/Rename 交付的 `media_metadata v2` 增加成对的 `identity.naming_title` 与 `identity.naming_title_kind`（`english` / `romaji`）；已绑定的 AniList 条目会成为 `primary_ref`，作品根仍保留在 `provider_refs`。其中 `title_en` 是已验证英文名，`title_original` 是原语种标题，`naming_title` 是最终命名外文标题，三者语义独立。日本动画优先使用来源提供的 Romaji，缺失时使用已验证英文；真人作品（含日本真人）及非日本动画使用英文。动画判定结合分类与产地；产地缺失时才以动画证据加原语言辅助判定，不本地音译。只有可靠 Romaji 而无英文时，`title_en` 可为空；合同不携带海报、演员、分级、国家、relation evidence、完整分集表或 `naming_metadata`。Plex 需要的丰富资料继续由 Plex 自身 provider 完成。Rename 完成即为本链路终态，不自动触发 Plex 扫描。
+字段以来源事实逐项收敛，不使用后返回覆盖，也不记录 Search AI 决策。确认卡的海报优先级为 TMDB、豆瓣、TVDB、Wikipedia、Wikidata。日本动画的 search 私有 v1 合同同时保存 `work_root_ref`、`anime_entry_ref`、绑定方式与 AniList 条目事实；AniList 集数只能用于条目校验，不能参与 TVDB/TMDB 拓扑裁决。向 Download/Rename 交付的 `media_metadata v2` 增加成对的 `identity.naming_title` 与 `identity.naming_title_kind`（`english` / `romaji`）；已绑定的 AniList 条目会成为 `primary_ref`，作品根仍保留在 `provider_refs`。其中 `title_en` 是已验证英文名，`title_original` 是原语种标题，`naming_title` 是最终命名外文标题，三者语义独立。日本动画优先使用来源提供的 Romaji，缺失时使用已验证英文；真人作品（含日本真人）及非日本动画使用英文。动画判定结合分类与产地；产地缺失时才以动画证据加原语言辅助判定，不本地音译。只有可靠 Romaji 而无英文时，`title_en` 可为空；合同不携带海报、演员、分级、国家、relation evidence、完整分集表或 `naming_metadata`。Plex 需要的丰富资料继续由 Plex 自身 provider 完成。Rename 完成即为本链路终态，不自动触发 Plex 扫描。
 
 ## 剧集范围菜单
 
@@ -111,7 +117,7 @@ search 2.11.2 使用 Wikipedia 与 Wikidata 的统一身份图确定根作品，
 - 单季和已播合集使用 `Canonical Title Sxx` 等季度查询。
 - 单集：`Canonical Title SxxExx`。
 
-Prowlarr 仍按 Indexer 和 query 有界并发搜索，执行身份与范围硬门禁、去重和质量排序，最多展示 12 个结果。电影片源标题必须包含匹配年份；剧集资源按已确认范围验证。特殊内容在进入资源搜索前即被排除。
+Prowlarr 仍按 Indexer 和 query 有界并发搜索，执行身份与范围硬门禁、去重和质量排序，每个分辨率页最多展示 12 条结果。电影片源标题必须包含匹配年份；剧集资源按已确认范围验证。特殊内容在进入资源搜索前即被排除。
 
 以第一季已播 8/22 集为例，选择“已播合集（第 01–08 集）”时，片源须明确匹配 `S01E01-E08`，也可由同一标题中的 `S01` 和 `第01-08集` 共同标明范围。仅写 `S01` 或 `Complete`、缺集、超出范围或跨季的结果不会入选。若点击时已播集数发生变化，先刷新菜单供用户重新选择。
 
@@ -125,7 +131,7 @@ search 提供 `media.search.resolve_metadata` 与持久冻结的 `media.search.c
 
 从 `/search_config` 或 `/config` 中的 Search 设置进入 Host 配置页。同一分组的地址、凭据和参数可以一起修改并确认保存。只修改允许跨来源编辑的接口参数时，可点“选择其他来源”继续暂存。地址和凭据限当前分组，公共目录与共享 TMDB 凭据分别确认。
 
-- Prowlarr：地址、API Key、总超时、单站超时、状态超时、站点 IDs、优先站点 IDs、其他站点延迟和结果数量。
+- Prowlarr：地址、API Key、总超时、单站超时、状态超时、站点 IDs、优先站点 IDs、其他站点延迟和各分辨率页的片源数量上限。
 - TMDB、TVDB：启停、API 地址和超时；TMDB 凭据由 Search 与 Sync 共享，TVDB 使用自身凭据及可选 Subscriber PIN。
 - AniList：启停、GraphQL 地址和超时。
 - Wikipedia：启停、语言顺序、超时、请求间隔、查询数及限流冷却。

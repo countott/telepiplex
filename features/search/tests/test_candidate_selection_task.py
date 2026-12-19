@@ -13,7 +13,10 @@ from tests.test_feature_service import FakeHost, FakeRuntime, frozen_douban_movi
 
 
 def setup_selection():
-    feature = SearchFeature(config={}, host=FakeHost())
+    feature = SearchFeature(
+        config={}, host=FakeHost(),
+        indexer_loader=lambda: [], indexer_summary=lambda _items: {},
+    )
     runtime = FakeRuntime()
     feature.bind_runtime(runtime)
     operation = feature._new_operation({"chat_id": 10, "user_id": 1}, state="awaiting_input",
@@ -107,7 +110,6 @@ def test_movie_confirmation_starts_one_release_worker_and_reports_selected_ident
         feature.config["category_folder"] = [{"kind": "live_action_movie", "name": "电影", "path": "/Movies"}]
         feature._hydrate_selected_candidate = AsyncMock(return_value=deepcopy(movie))
         feature.release_search = Mock(return_value=[])
-        feature.indexer_loader = lambda: []
         await feature.callback(request)
         await runtime.run("search-select-")
         assert len(runtime.tasks) == 1
@@ -122,6 +124,45 @@ def test_movie_confirmation_starts_one_release_worker_and_reports_selected_ident
         assert movie["media_metadata"]["identity"]["english_title"] in identities[0]["status_text"]
         assert not feature._continuation_snapshot(dict(request, resume_operation_id=stored["operation_id"]))
         assert not runtime.tasks
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("exact_poster,source,expected", [
+    ("", "", "https://img.example/chosen.jpg"),
+    ("https://img.example/another.jpg", "douban", "https://img.example/chosen.jpg"),
+    ("https://img.example/wiki.jpg", "wikipedia", "https://img.example/chosen.jpg"),
+    ("https://img.example/tmdb.jpg", "tmdb", "https://img.example/tmdb.jpg"),
+])
+def test_selected_grid_poster_and_region_labels_survive_exact_read_and_cache(exact_poster, source, expected):
+    async def run():
+        feature, runtime, stored, request = setup_selection()
+        movie = frozen_douban_movie_candidate()
+        movie["poster_url"] = "https://img.example/chosen.jpg"
+        movie["media_metadata"]["identity"].update(
+            poster_url=movie["poster_url"], poster_source="douban", countries=["美国", "英国"],
+        )
+        exact = deepcopy(movie)
+        exact["poster_url"] = exact_poster
+        exact["media_metadata"]["identity"].update(
+            poster_url=exact_poster, poster_source=source, countries=["Q145", "Q30"],
+        )
+        stored["candidates"] = [dict(movie, poster_url="https://img.example/other.jpg"), movie]
+        request["payload"] = "select:selected:1"
+        feature.config["category_folder"] = [{"kind": "live_action_movie", "name": "电影", "path": "/Movies"}]
+        feature._hydrate_uncached_candidate = AsyncMock(return_value=deepcopy(exact))
+        fresh = await feature._hydrate_selected_candidate(
+            movie, metadata_id="first", raw_query="movie", require_anchor=True,
+        )
+        assert fresh["poster_url"] == expected
+        assert fresh["media_metadata"]["identity"]["countries"] == ["Q145", "Q30"]
+        feature.release_search = Mock(return_value=[])
+        await feature.callback(request)
+        await runtime.run("search-select-")
+        await runtime.run("search-releases-")
+        feature._hydrate_uncached_candidate.assert_awaited_once()
+        report, = [r for r in feature.host.reports if r["stage"] == "identity_confirmation"]
+        assert report["details"]["photo_url"] == expected
+        assert "美国、英国" in report["status_text"] and "Q145" not in report["status_text"]
     asyncio.run(run())
 
 

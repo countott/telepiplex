@@ -2041,6 +2041,47 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first_request[1]["command"], "echo")
         self.assertEqual(first_request[1]["args"], ["hello", "world"])
 
+    async def test_caption_reply_uses_only_current_owned_result_and_preserves_explicit_arguments(self):
+        from app.handlers.plugin_handler import COORDINATOR_KEY, ROUTER_KEY, dynamic_command_gateway
+
+        token = "f" * 12
+        segment = SimpleNamespace(role="caption", owner_plugin_id="caption", operation_id="op",
+                                  segment_id="seg", rendered_revision=3, message_id=42)
+        record = SimpleNamespace(plugin_id="caption", state="completed", revision=3,
+                                 details={"caption_reply": ["results", token]})
+        coordinator = Mock()
+        coordinator.find_message_segment.return_value = segment
+        coordinator.get_segment.return_value = segment
+        coordinator.get.return_value = record
+        client, router = AsyncMock(), Mock()
+        client.request.return_value = {"actions": []}
+        router.command_route.return_value = SimpleNamespace(plugin_id="caption", client=client)
+        update, context, _ = self._request([], user_id=1)
+        context.application.bot_data.update({ROUTER_KEY: router, COORDINATOR_KEY: coordinator})
+        message = update.effective_message
+
+        async def dispatch(text):
+            message.text = text
+            await dynamic_command_gateway(update, context)
+            return client.request.await_args.args[1]["args"]
+
+        with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+            message.reply_to_message = None
+            self.assertEqual(await dispatch("/caption"), [])
+            message.reply_to_message = SimpleNamespace(message_id=42, text="/caption remove " + token)
+            self.assertEqual(await dispatch("/caption@mybot"), ["results", token])
+            coordinator.find_message_segment.assert_called_once_with(10, 1, 42)
+            self.assertEqual(await dispatch("/caption scan /Movies"), ["scan", "/Movies"])
+            coordinator.get_segment.return_value = SimpleNamespace(message_id=43)
+            self.assertEqual(await dispatch("/caption"), [])
+            coordinator.get_segment.return_value = segment
+            segment.rendered_revision = 2
+            self.assertEqual(await dispatch("/caption"), [])
+            segment.rendered_revision = 3
+            for invalid in (["remove", token], ["resume", "bad"], ["results", token, "1"]):
+                record.details["caption_reply"] = invalid
+                self.assertEqual(await dispatch("/caption"), [])
+
     async def test_feature_session_routes_followup_text_and_closes_explicitly(self):
         from app.handlers.plugin_handler import (
             dynamic_command_gateway,

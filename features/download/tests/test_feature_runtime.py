@@ -1343,6 +1343,43 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.events[0][1]["chat_id"], 10)
         self.assertEqual(self.host.notifications, [])
 
+    async def test_verified_filename_and_folder_specs_are_visible_before_sealing(self):
+        stem = "Spider-Man - Brand New Day (2026) (2160p UHD BluRay x265 10bit DV HDR10+"
+        folder = stem + " TrueHD Atmos 7.1 r00t)"
+        filename = stem + " r00t).mkv"
+        self.client.wait_for_download = lambda *args, **kwargs: {
+            "resource_name": folder, "info_hash": "hash-1", "progress": 100,
+        }
+        self.client.get_file_tree = lambda path: [{
+            "name": filename, "relative_path": filename, "path": path + "/" + filename,
+            "is_dir": False, "file_id": "1", "size": 200 * 1024 * 1024,
+        }]
+        await self.feature.download_capability({
+            "method": "submit",
+            "payload": {
+                "link": "magnet:?xt=urn:btih:" + "1" * 40,
+                "selected_path": "/Downloads", "operation_id": "op-specs",
+                "operation_revision": 0, "chat_id": 10, "user_id": 1,
+            },
+            "context": {"idempotency_key": "download-specs"},
+        })
+        await self.runtime.tasks.pop("download-specs")
+        reports = [report for report in self.host.reports if report["stage"] in ("downloaded", "handoff_rename")]
+        self.assertEqual([report["stage"] for report in reports], ["downloaded", "handoff_rename"])
+        self.assertEqual([report["status_text"] for report in reports], [
+            "下载完成\n文件名和目录名标注 · 4K · 蓝光压制 · DV HDR10+ · 10bit · 7.1无损",
+        ] * 2)
+        self.assertEqual(self.host.events[0][1]["resource_name"], folder)
+
+    def test_completion_does_not_borrow_specs_from_another_video_or_selected_path(self):
+        from telepiplex_download.service import _download_completion_text
+
+        paths = ["/4K.TrueHD/Show/Show.S01E01.1080p.mkv", "/4K.TrueHD/Show/Show.S01E02.AAC.mkv"]
+        self.assertEqual(_download_completion_text("Show", paths), "下载完成")
+        self.assertEqual(_download_completion_text("Show.2160p.TrueHD", paths[:1]),
+                         "下载完成\n文件名标注 · FHD")
+        self.assertEqual(_download_completion_text("Show.1080p", paths), "下载完成\n目录名标注 · FHD")
+
     async def test_download_stage_seals_before_rename_event_is_published(self):
         original_seal = self.host.seal_operation_segment
 

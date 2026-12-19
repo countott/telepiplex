@@ -72,6 +72,50 @@ def test_independent_full_release_examples(title, expected):
         assert getattr(specs, key) == value, (key, specs)
 
 
+@pytest.mark.parametrize("suffix,codecs,effects,layout", [
+    ("HEVC10bit.TrueHDAtmos7.1", ("TrueHD",), ("Atmos",), "7.1"),
+    ("x26510bit.DDP5.1Atmos", ("DD+",), ("Atmos",), "5.1"),
+    ("H.26510-bit.DolbyTrueHD7.1Atmos", ("TrueHD",), ("Atmos",), "7.1"),
+    ("HEVC.10bit.DDP5 1", ("DD+",), (), "5.1"),
+    ("HEVC.10bit.HDR10.7.1", (), (), "7.1"),
+    ("HEVC.10bit.TrueHDAtmosphere", (), (), ""),
+    ("HEVC.10bit.AAC 5 1 Mbps", ("AAC",), (), ""),
+])
+def test_joined_or_flattened_technical_labels(suffix, codecs, effects, layout):
+    specs = parse_release_specs("Movie.2026.2160p." + suffix)
+    assert (specs.video_codec, specs.bit_depth) == ("HEVC", "10bit")
+    assert (specs.audio_codecs, specs.immersive_formats, specs.channel_layout) == (codecs, effects, layout)
+
+
+@pytest.mark.parametrize("pixel_format,expected", [
+    ("YUV444", ""), ("YUV 4:4:4", ""), ("yuv444p", ""),
+    ("YUV444.8bit", "8bit"), ("yuv444p10le", "10bit"), ("yuv444p12be", "12bit"),
+    ("yuv420p10le", "10bit"),
+])
+def test_chroma_subsampling_does_not_determine_bit_depth(pixel_format, expected):
+    specs = parse_release_specs("Movie.2160p.HEVC." + pixel_format)
+    assert specs.bit_depth == expected
+    assert ("10bit" in specs.summary()) == (expected == "10bit")
+    assert specs.channels is None
+
+
+@pytest.mark.parametrize("tracks,expected", [
+    ("FLAC2.0.DTS5.1", "5.1有损"),
+    ("DTS5.1.FLAC2.0", "5.1有损"),
+    ("2.0.FLAC.5.1.DTS", "5.1有损"),
+    ("DTS-HD.MA.5.1.DTS-HD.HRA.7.1", "7.1高码"),
+    ("DTS-HD.7.1.TrueHD.7.1", "7.1无损"),
+    ("TrueHD.7.1.DTS-HD.7.1", "7.1无损"),
+    ("DD+5.1.Atmos.FLAC.Stereo", "5.1有损"),
+    ("AAC.6CH.PCM.2CH", "6声道有损"),
+    ("AAC.7.1.4.Atmos.TrueHD.7.1", "7.1.4有损"),
+    ("Atmos.7.1", "7.1"),
+])
+def test_channel_count_wins_before_quality_and_both_describe_one_track(tracks, expected):
+    specs = parse_release_specs("Movie.2026.2160p." + tracks)
+    assert specs.audio_label == expected
+
+
 @pytest.mark.parametrize("title", [
     "Movie.3.0.2026",
     "Movie.5.1.2026",

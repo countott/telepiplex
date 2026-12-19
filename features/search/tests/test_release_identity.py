@@ -62,6 +62,33 @@ def test_confirmed_evidence_is_order_independent_and_rejects_conflicts():
     candidates, conflicts = confirmed_releases([second, dict(first, title="Test.Work.2021.1080p")], contract)
     assert not gate_releases(candidates, contract).eligible and stable_release_id(first) in conflicts
 
+def test_same_hash_preserves_compatible_specs_across_waves_and_full_search(monkeypatch):
+    from telepiplex_search import release_score
+    from telepiplex_search.release_identity import IncrementalReleases, confirmed_releases
+    from telepiplex_search.release_report import release_confirmation
+
+    monkeypatch.setattr(release_score, "_get_scoring_config", lambda: {})
+    contract = {"identity": {"english_title": "Test Work", "year": "2020", "aliases": ["Test Work"]},
+                "retrieval": {"media_type": "movie", "scope": "movie"}}
+    first = {"title": "Test.Work.2020.2160p.BluRay.x265", "magnet_url": "magnet:?xt=urn:btih:" + "a"*40}
+    second = dict(first, title=first["title"] + ".10bit", sort_title="Test Work 2020 2160p TrueHD Atmos 7 1")
+    other = dict(first, magnet_url="magnet:?xt=urn:btih:" + "b"*40, title=first["title"] + ".HDR10")
+    for order in ([first, second, other], [second, other, first]):
+        full, conflicts = confirmed_releases(order, contract)
+        assert not conflicts
+        window = IncrementalReleases(contract)
+        for n in range(1, 4):
+            _, ranked = window.update(order[:n], 10)
+        for result in (full, ranked):
+            assert len(result) == 2
+            short = next(row for row in result if row["magnet_url"] == first["magnet_url"])
+            assert short["title"] == first["title"]
+            text = release_confirmation("plan", "id", short, "/电影")["text"]
+            assert "4K · 10bit\n蓝光压制 · 7.1 声道 · 无损" in text
+            assert "HDR10" not in text
+            assert "7.1 声道" not in release_confirmation("plan", "id", other, "/电影")["text"]
+
+
 def test_incremental_rank_visits_only_changed_releases(monkeypatch):
     from telepiplex_search import release_score
     from telepiplex_search.release_identity import IncrementalReleases, confirmed_releases

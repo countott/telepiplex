@@ -6,9 +6,10 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import replace
+from urllib.parse import parse_qsl, urlsplit
 from weakref import WeakValueDictionary
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, MessageEntity
 from telegram.error import BadRequest
 from telegram.ext import ApplicationHandlerStop
 from telepiplex_plugin_sdk.diagnostics import REDACTED, new_trace_id, set_diagnostic_context
@@ -18,7 +19,7 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - package-imported test/runtime fallback
     from app import init
 from app.runtime.interaction_coordinator import TERMINAL_STATES, OperationRecord
-from app.runtime.poster_grid import build_identity_poster, build_poster_grid
+from app.runtime.poster_grid import build_identity_poster, build_poster_grid, cached_identity_poster
 from app.runtime.search_timeouts import expire_interaction, interrupt_search
 from app.runtime.telegram_text import CALLBACK_ACK, PROCESS_RELEASE, TASK_STATUS, VERIFY_WORK, bounded_photo_caption
 from app.utils.log_sanitizer import sanitize_log_text
@@ -1612,6 +1613,23 @@ def deduplicate_terminal_controls(rows):
     return result
 
 
+def _release_details_url(value):
+    if not isinstance(value, str) or not value or len(value) > 2048 or re.search(r"[\s\\]", value):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
+            return None
+        if parsed.port == 0:
+            return None
+    except ValueError:
+        return None
+    if any(re.search("passkey|api[_-]?key|token|password|secret|authkey", name, re.I)
+           for name, _ in parse_qsl(parsed.query)):
+        return None
+    return value
+
+
 def _feature_status_rows(record: OperationRecord, router, *, segment=None):
     if record.state != "awaiting_input" and not (
         record.state == "running"
@@ -1635,6 +1653,11 @@ def _feature_status_rows(record: OperationRecord, router, *, segment=None):
                 continue
             text = str(raw_button.get("text") or "").strip()
             callback_data = str(raw_button.get("callback_data") or "")
+            if (not callback_data and text and record.plugin_id == "search"
+                    and record.stage == "release_confirmation"):
+                if url := _release_details_url(raw_button.get("url")):
+                    buttons.append(InlineKeyboardButton(text, url=url))
+                continue
             namespace, separator, _payload = callback_data.partition(":")
             rendered_callback_data = (
                 _encode_segment_callback(callback_data, segment)
@@ -1887,6 +1910,8 @@ def _segment_callback_busy_text(segment, callback_data="") -> str:
         return "正在退出搜索…"
     if callback_data.startswith("search:release_back:"):
         return "正在返回搜索结果…"
+    if callback_data.startswith("search:release_page:"):
+        return "正在切换片源…"
     if segment.role == "identity":
         return VERIFY_WORK
     if segment.role == "search":
@@ -1987,6 +2012,25 @@ async def reconcile_segment_projection(
         )
 
 
+def _segment_text_styles(text, details):
+    """Style plain-text headings without parsing provider titles as markup."""
+    prefixes = details.get("bold_prefixes")
+    if not isinstance(prefixes, list):
+        return {}
+    prefixes = [value for value in prefixes if isinstance(value, str) and value]
+    entities = []
+    offset = 0
+    for line in text.splitlines(keepends=True):
+        for prefix in prefixes:
+            if line.startswith(prefix):
+                entities.append(MessageEntity(
+                    type=MessageEntity.BOLD, offset=offset, length=len(prefix.encode("utf-16-le")) // 2,
+                ))
+                break
+        offset += len(line.encode("utf-16-le")) // 2
+    return {"entities": entities} if entities else {}
+
+
 async def _restore_inactive_segment_projection(application, record, segment):
     projection = segment.projection
     text = str(
@@ -2020,6 +2064,7 @@ async def _restore_inactive_segment_projection(application, record, segment):
                 message_id=segment.message_id,
                 text=text,
                 reply_markup=None,
+                **_segment_text_styles(text, details),
             )
     except Exception as exc:
         if not _message_not_modified(exc):
@@ -2279,6 +2324,7 @@ async def _send_new_segment_message(application, router, record, segment):
                 chat_id=record.chat_id,
                 text=text,
                 reply_markup=markup,
+                **_segment_text_styles(text, record.details),
             ),
             "text",
         )
@@ -2344,6 +2390,7 @@ async def _edit_segment_message(application, record, segment, *, markup):
                 message_id=segment.message_id,
                 text=text,
                 reply_markup=markup,
+                **_segment_text_styles(text, record.details),
             )
         except Exception as exc:
             if not _message_not_modified(exc):
@@ -2521,7 +2568,7 @@ async def _segment_photo_media(record, *, upload_confirmed=False):
         # Final identity always wins over any leftover candidate grid fields.
         # Sending/promoting uploads bytes so Telegram need not fetch hotlinked URLs.
         if photo_url and not upload_confirmed:
-            return photo_url
+            return cached_identity_poster(photo_url) or photo_url
         return await asyncio.to_thread(
             build_identity_poster, (record.status_text or "Telepiplex").splitlines()[0], photo_url,
         )

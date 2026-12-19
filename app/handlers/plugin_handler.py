@@ -519,6 +519,34 @@ async def _interrupt_unowned_operations(context):
         await render_operation(context.application, router, record)
 
 
+def _caption_reply_args(update, coordinator):
+    """Resolve a reply from the owned result message, never from quoted text."""
+    reply = getattr(update.effective_message, "reply_to_message", None)
+    message_id = getattr(reply, "message_id", None)
+    if coordinator is None or type(message_id) is not int or message_id <= 0:
+        return []
+    segment = coordinator.find_message_segment(
+        update.effective_chat.id, update.effective_user.id, message_id,
+    )
+    if segment is None or segment.role not in {"rename", "caption"}:
+        return []
+    # find_message_segment also recognizes retired messages for keyboard cleanup.
+    current = coordinator.get_segment(segment.segment_id)
+    if current is None or current.message_id != message_id:
+        return []
+    record = coordinator.get(segment.operation_id)
+    if (record is None or record.state not in TERMINAL_STATES
+            or record.plugin_id != segment.owner_plugin_id or record.plugin_id != segment.role
+            or segment.rendered_revision != record.revision):
+        return []
+    args = record.details.get("caption_reply")
+    length = 16 if record.plugin_id == "rename" else 12
+    if (isinstance(args, list) and len(args) == 2 and args[0] in ("resume", "results")
+            and isinstance(args[1], str) and re.fullmatch(rf"[0-9a-f]{{{length}}}", args[1])):
+        return args
+    return []
+
+
 async def dynamic_command_gateway(update, context):
     if not init.check_user(update.effective_user.id):
         return
@@ -560,6 +588,8 @@ async def dynamic_command_gateway(update, context):
             epochs[key] = epochs.get(key, 0) + 1
     try:
         epoch = settings_epoch(context, update)
+        if command == "caption" and route.plugin_id == "caption" and not args:
+            args = _caption_reply_args(update, context.application.bot_data.get(COORDINATOR_KEY))
         result = await route.client.request(
             "command.dispatch",
             {

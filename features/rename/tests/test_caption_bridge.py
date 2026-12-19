@@ -800,14 +800,14 @@ async def test_retry_misses_and_unprocessed_episodes_once_after_organization(tmp
     assert jobs.claim("retry")
     jobs.update("retry", "completed", {"event_payload": saved})
     note = _caption_completion_note({"event_payload": saved})
-    assert f"/caption resume {token}" in note
+    assert "用 /caption 回复这条消息，继续补字幕" in note
     assert "3 个视频尚未补齐字幕" in note
-    assert note.count(token) == 1
+    assert token not in note
     assert "unavailable" not in note
     finished = {"event_payload": saved, "organized": True, "cleanup_complete": True}
     note = _caption_completion_note(finished)
-    assert f"查看并继续 /caption results {token}" in note
-    assert note.count(token) == 1
+    assert "用 /caption 回复这条消息，查看字幕明细" in note
+    assert token not in note
     details = jobs.caption_results(token, 10, 1, 1)
     assert details["can_resume"]
     assert "继续" not in _caption_completion_note({**finished, "cleanup_complete": False})
@@ -901,3 +901,20 @@ async def test_partial_nonprefix_receipts_exclude_only_the_acknowledged_file():
     assert calls == [["1","2","3"],["1","2"],["1"]]
     assert data["caption_result"]["processed_count"] == 3
     assert "pending" not in data["caption_result"]
+
+
+def test_missing_language_explains_why_subtitles_were_skipped_without_exposing_task_code():
+    from telepiplex_rename.service import _caption_completion_note, _caption_reply
+
+    token = "a" * 16
+    result = {"status": "partial", "issue_counts": {"original_language_unknown": 1},
+              "retry": [{"file_id": "video"}], "resume": token, "results_id": token}
+    outcome = {"organized": True, "cleanup_complete": True, "event_payload": {"caption_result": result}}
+    assert _caption_completion_note(outcome).strip().splitlines() == [
+        "原声语言未确认，暂未查找字幕。", "用 /caption 回复这条消息，继续补字幕。",
+    ]
+    assert _caption_reply(outcome) == ["resume", token]
+    outcome["cleanup_complete"] = False
+    assert _caption_reply(outcome) == ["results", token]
+    assert "继续" not in _caption_completion_note(outcome)
+    assert "/caption" not in _caption_completion_note(outcome, cancelled=True)

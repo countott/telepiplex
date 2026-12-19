@@ -4,7 +4,31 @@ from __future__ import annotations
 
 import hashlib
 from bisect import insort
+from urllib.parse import parse_qsl, urlsplit
+
 from telepiplex_plugin_sdk.magnet import magnet_info_hash
+
+
+def _release_link(item):
+    return (item.get("magnet_url") or item.get("magnetUrl") or item.get("magnet")
+            or item.get("download_url") or item.get("downloadUrl") or "")
+
+
+def alternate_titles(item, *, link=None):
+    """Same-release labels only. Never use another magnet's display name."""
+    names = [item.get("sort_title") or item.get("sortTitle"), item.get("fileName") or item.get("filename")]
+    digest = magnet_info_hash(link if link is not None else _release_link(item))
+    if digest:
+        keys = ("magnet_url", "magnetUrl", "magnet", "download_url", "downloadUrl", "guid")
+        for value in dict.fromkeys(str(item.get(key) or "").strip() for key in keys):
+            if magnet_info_hash(value) == digest:
+                names.extend(name for field, name in parse_qsl(urlsplit(value).query) if field.casefold() == "dn")
+    if link is None and isinstance(item.get("_spec_titles"), (tuple, list)):
+        names.extend(item["_spec_titles"])
+    return tuple(dict.fromkeys(
+        name for name in names if isinstance(name, str) and name and name != item.get("title")
+        and len(name) <= 2048 and "://" not in name and not name.lower().startswith("magnet:")
+    ))[:12]
 
 
 def _magnet_identity(value: str) -> str:
@@ -17,11 +41,7 @@ def _magnet_identity(value: str) -> str:
 
 def stable_release_id(item: dict) -> str:
     release = item if isinstance(item, dict) else {}
-    magnet = _magnet_identity(
-        release.get("magnet_url") or release.get("magnetUrl") or release.get("magnet")
-        or release.get("download_url") or release.get("downloadUrl")
-        or ""
-    )
+    magnet = _magnet_identity(_release_link(release))
     if magnet:
         identity = f"magnet:{magnet}"
     else:
@@ -87,10 +107,21 @@ class _EvidenceGroup:
     def __init__(self):
         self.best = None
         self.seeders = []
+        self.titles = set()
         self.count = 0
+
+    def _collect_titles(self, item):
+        if magnet_info_hash(_release_link(item)):
+            self.titles.update(alternate_titles(item))
+            self.titles.add(str(item.get("title") or "")[:2048])
 
     def add(self, item, contract):
         order, decision, eligible = _evidence(item, contract)
+        # Defer reading alternate names until a second row actually arrives.
+        if self.count == 1 and self.best[3]:
+            self._collect_titles(self.best[1])
+        if self.count and eligible:
+            self._collect_titles(item)
         if self.best is None or order < self.best[0]:
             self.best = order, item, decision, eligible
         try:
@@ -102,6 +133,10 @@ class _EvidenceGroup:
     def winner(self):
         order, item, decision, eligible = self.best
         merged = dict(item)
+        if self.count > 1 and eligible and self.titles:
+            extra = self.titles.difference((item.get("title"), *alternate_titles(item), ""))
+            if extra:
+                merged["_spec_titles"] = [*item.get("_spec_titles", ()), *sorted(extra)[:12]]
         if self.count > 1 and self.seeders:
             values = [value for _, _, value in self.seeders]
             merged.update(_explicit_seeders=values, seeders=max(values))

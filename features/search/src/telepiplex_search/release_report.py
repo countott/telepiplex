@@ -2,29 +2,32 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from functools import lru_cache
 import re
-from dataclasses import replace
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import urlsplit
 
 from .release_formats import (
-    AUDIO_CODEC_PARENTS,
+    SOURCE_LABELS,
     ReleaseSpecs,
+    merge_release_specs,
     normalize_release_text,
     parse_release_specs,
-    release_source_profile,
 )
-from .release_identity import stable_release_id
+from .release_identity import alternate_titles, stable_release_id
 
 
 _CIRCLED = tuple("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳")
-_RESULT_LINE_LIMIT = 180
-_GROUP_TOKEN = re.compile(r"(?i)(?:-|[ ._])([a-z][a-z0-9]{1,19})$")
-_KNOWN_TRAILING_TOKENS = {
-    "aac", "ac3", "atmos", "av1", "avc", "bluray", "dd", "ddp",
-    "dts", "dtsma", "dtsx", "dv", "dovi", "eac3", "flac", "h264",
-    "h265", "hdr", "hdr10", "hevc", "remastered", "remux", "truehd",
-    "uhd", "web", "webdl", "webrip", "x264", "x265",
+_PAGES = {"2160p": "2160p", "1080p": "1080p", "other": "其他"}
+_SOURCE_ICONS = {
+    "bd_remux": "💿", "bd_rip": "💿", "web": "🌐", "web_rip": "🌐",
+    "dvd_remux": "📀", "dvd_rip": "📀", "bd_disc": "💽", "dvd_disc": "💽",
+    "tv": "📺", "bd": "💿", "dvd": "📀", "remux": "🎞️", "hd_dvd": "💽",
+    "vhs": "📼", "vcd": "💿", "screener": "🎬", "workprint": "🎬",
+    "cam": "🎥", "telecine": "🎞️", "other": "🎞️", "": "❔",
 }
+_HEADINGS = {kind: f"{icon} {SOURCE_LABELS[kind]}" for kind, icon in _SOURCE_ICONS.items()}
+_HEADINGS["upscale"] = "⬆️ 超分"
 
 
 def circled_number(number: int) -> str:
@@ -40,126 +43,25 @@ def _clip(value, limit: int) -> str:
     return text[:max(1, limit - 1)].rstrip() + "…"
 
 
-def _safe_int(value) -> int:
+def _count(value) -> int | None:
     try:
-        return int(value or 0)
-    except (TypeError, ValueError):
-        return 0
+        number = int(value)
+        return number if number >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
-def _approx_size_label(value) -> str:
-    size = max(0, _safe_int(value))
+def _size_label(value) -> str:
+    size = _count(value)
     if not size:
-        return "未知大小"
-    gib = size / 1024 ** 3
-    if abs(gib - round(gib)) < 0.05:
-        return f"{max(1, int(round(gib)))} GB"
-    return f"{gib:.1f} GB"
+        return "大小未知"
+    if size < 1024**3:
+        return f"{max(1, round(size / 1024**2))}MB"
+    return f"{size / 1024**3:.1f}".removesuffix(".0") + "GB"
 
 
-def _matches(title: str, pattern: str) -> bool:
-    return re.search(pattern, title, re.IGNORECASE) is not None
-
-
-def _audio_tier(specs: ReleaseSpecs) -> str:
-    channels = specs.channels
-    if channels is None:
-        return "?ch沉浸" if specs.immersive else "?ch"
-    if specs.immersive:
-        return f"{channels}ch沉浸"
-    if channels == 2:
-        return "2ch立体"
-    if channels > 2:
-        return f"{channels}ch环绕"
-    return f"{channels}ch"
-
-
-_SCALAR_FORMAT_FIELDS = (
-    "resolution", "source", "video_codec", "bit_depth", "container", "frame_rate",
-)
-
-
-def _merge_dynamic_ranges(left: tuple, right: tuple) -> tuple | None:
-    labels = set(left) | set(right)
-    if "SDR" in labels and len(labels) > 1:
-        return None
-    if "HLG" in labels and labels.intersection({"HDR10", "HDR10+"}):
-        return None
-    if "HDR10+" in labels:
-        labels.difference_update({"HDR10", "HDR"})
-    elif labels.intersection({"HDR10", "HLG"}):
-        labels.discard("HDR")
-    return tuple(
-        label for label in ("DV", "HDR10+", "HDR10", "HDR", "HLG", "SDR")
-        if label in labels
-    )
-
-
-def _is_audio_parent(parent: str, child: str) -> bool:
-    seen = set()
-    while child in AUDIO_CODEC_PARENTS and child not in seen:
-        seen.add(child)
-        child = AUDIO_CODEC_PARENTS[child]
-        if child == parent:
-            return True
-    return False
-
-
-def _merge_audio_codecs(left: tuple, right: tuple) -> tuple | None:
-    if left and right and not any(
-        a == b or _is_audio_parent(a, b) or _is_audio_parent(b, a)
-        for a in left for b in right
-    ):
-        return None
-    codecs = tuple(dict.fromkeys((*left, *right)))
-    # A parent and subtype explicitly listed in one title may be separate
-    # tracks. Refining a generic fallback must not erase that evidence.
-    independent_parents = {
-        codec for group in (left, right) for codec in group
-        if any(_is_audio_parent(codec, other) for other in group)
-    }
-    return tuple(
-        codec for codec in codecs
-        if codec in independent_parents
-        or not any(_is_audio_parent(codec, other) for other in codecs)
-    )
-
-
-def _merge_specs(primary: ReleaseSpecs, alternative: ReleaseSpecs) -> ReleaseSpecs:
-    """Fill missing fields from compatible evidence of this same release."""
-    for name in _SCALAR_FORMAT_FIELDS:
-        left, right = getattr(primary, name), getattr(alternative, name)
-        if left and right and left != right:
-            return primary
-    dynamic_range = _merge_dynamic_ranges(
-        primary.dynamic_range, alternative.dynamic_range,
-    )
-    if dynamic_range is None:
-        return primary
-    audio_codecs = _merge_audio_codecs(
-        primary.audio_codecs, alternative.audio_codecs,
-    )
-    if audio_codecs is None:
-        return primary
-    if (
-        primary.channels is not None and alternative.channels is not None
-        and primary.channels != alternative.channels
-    ):
-        return primary
-    missing = {
-        name: getattr(primary, name) or getattr(alternative, name)
-        for name in _SCALAR_FORMAT_FIELDS
-    }
-    return replace(
-        primary, **missing,
-        dynamic_range=dynamic_range,
-        audio_codecs=audio_codecs,
-        channels=(
-            primary.channels if primary.channels is not None
-            else alternative.channels
-        ),
-        immersive=primary.immersive or alternative.immersive,
-    )
+def _fields(*values) -> str:
+    return " · ".join(filter(None, values))
 
 
 def _editions(title: str) -> list[str]:
@@ -173,269 +75,197 @@ def _editions(title: str) -> list[str]:
         (r"director(?:'s)?[ ._-]?cut", "Director's Cut"),
         (r"(?<!\w)unrated(?!\w)", "Unrated"),
     ):
-        if _matches(title, pattern):
+        if re.search(pattern, title, re.I):
             labels.append(label)
     return labels
 
 
-def _compact_source(source: str, title: str) -> str:
-    family, _ = release_source_profile(title)
-    if family:
-        return "BD" if family in {"BluRay", "BDRip"} else family
-    return {"WEB-DL": "WEB", "WEBRip": "WEB", "WEBMux": "WEB", "BluRay": "BD"}.get(source, source)
-
-
-def _specifications(item: dict) -> str:
-    title = str(item.get("title") or "")
+@lru_cache(maxsize=2048)
+def _specifications(title: str, alternatives: tuple[str, ...]) -> ReleaseSpecs:
     specs = parse_release_specs(title)
-    source_label = _compact_source(specs.source, title)
-    fallback_titles = [item.get("sort_title") or item.get("sortTitle")]
-    for key in ("magnet_url", "magnetUrl", "download_url", "downloadUrl"):
-        value = str(item.get(key) or "")
-        if value.casefold().startswith("magnet:?"):
-            try:
-                fallback_titles.extend(parse_qs(urlsplit(value).query).get("dn", ()))
-            except ValueError:
-                continue
-    for fallback in dict.fromkeys(str(value) for value in fallback_titles if value):
-        merged = _merge_specs(specs, parse_release_specs(fallback))
-        if merged is not specs and source_label in {"", "REMUX"}:
-            source_label = _compact_source(merged.source, fallback) or source_label
-        specs = merged
-    labels = list(filter(None, (specs.resolution, source_label)))
-    labels.extend(specs.dynamic_range)
-    labels.extend(filter(None, (
-        specs.video_codec, specs.bit_depth, specs.container, specs.frame_rate,
-    )))
-    labels.extend(_editions(normalize_release_text(title)))
-    if specs.audio_codecs:
-        labels.append(" / ".join(specs.audio_codecs))
-    labels.append(_audio_tier(specs))
-    return " · ".join(dict.fromkeys(labels))
+    for fallback in alternatives:
+        specs = merge_release_specs(specs, parse_release_specs(fallback))
+    return specs
 
 
-def _compact_scope(value) -> str:
-    scope = _clip(value or "门禁通过", 28)
-    if scope in {"电影", "门禁通过", "movie"}:
-        return "整片"
-    season = re.fullmatch(r"第\s*(\d+)\s*季整季", scope)
-    if season:
-        return f"第{season.group(1)}季整季"
-    return scope
+def release_specs(item: dict) -> ReleaseSpecs:
+    return _specifications(str(item.get("title") or ""), alternate_titles(item))
+
+
+def _seed_status(item: dict) -> str:
+    seeders = _count(item.get("seeders"))
+    peers = _count(item.get("leechers"))
+    if seeders is None:
+        return "⚪ 做种情况未知"
+    status = "🟢 活种" if seeders else "🟠 疑似死种" if peers else "🔴 死种"
+    counts = _fields(f"做种 {seeders}", f"下载中 {peers}" if peers is not None else "")
+    return f"{status}　{counts}"
 
 
 def release_confirmation(plan_id: str, release_id: str, item: dict, selected_path: str) -> dict:
     """Expose the original provider facts before any download is submitted."""
     title = str(item.get("title") or "未提供标题")
-    lines = [f"下载到 115 · {_clip(selected_path, 200)}", title[:2200]]
-    alternative = str(item.get("sort_title") or item.get("sortTitle") or "")
-    if alternative and alternative != title:
-        lines.append("排序标题：" + alternative[:600])
-    facts = [_clip(item.get("indexer"), 100), _approx_size_label(item.get("size"))]
-    if seeders := _clip(item.get("seeders"), 30):
-        facts.append(f"做种 {seeders}")
-    if files := _clip(item.get("files"), 30):
-        facts.append(f"{files} 个文件")
-    if item.get("publish_date"):
-        facts.append(_clip(item["publish_date"], 60))
-    lines.append(" · ".join(filter(None, facts)))
-    specs = _specifications(item)
-    if specs != "?ch":
-        lines.append("推测规格：" + _clip(specs, 300))
+    specs = release_specs(item)
+    heading = f"下载到 115 · {_clip(selected_path, 200)}"
+    picture = _fields(_size_label(item.get("size")), specs.resolution_label or "分辨率未知",
+                      specs.range_label, specs.bit_depth, specs.frame_rate)
+    channels = f"{specs.channel_layout} 声道" if specs.channel_layout else specs.channel_label
+    source = _fields("超分" if specs.upscaled else "", SOURCE_LABELS[specs.source_kind],
+                     channels, specs.audio_tier, *_editions(normalize_release_text(title)))
+    status = _seed_status(item)
+    lines = [heading, title[:2200], "", picture, source, "", status]
+    site = _clip(item.get("indexer"), 100)
+    files = _count(item.get("files"))
+    facts = _fields(f"站点 {site}" if site else "", f"共 {files} 个文件" if files is not None else "")
+    if facts:
+        lines.append(facts)
+    if published := _clip(item.get("publish_date"), 60):
+        lines.append("发布于 " + re.split(r"[T ]", published, 1)[0])
     keyboard = [[{
         "text": "确认下载", "callback_data": f"search:release_confirm:{plan_id}:{release_id}",
     }, {"text": "返回结果", "callback_data": f"search:release_back:{plan_id}"}]]
     info_url = str(item.get("info_url") or "")
     try:
         parsed = urlsplit(info_url)
-        if parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username:
+        if parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None:
             keyboard.append([{"text": "查看站点详情", "url": info_url}])
     except ValueError:
         pass
     keyboard.append([{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}])
-    return {"text": "\n".join(lines), "data": {"keyboard": keyboard}}
+    return {"text": "\n".join(lines), "data": {
+        "keyboard": keyboard, "bold_prefixes": [heading, picture, status.split("　")[0]],
+    }}
 
 
-def _shared_scope(items: list[dict]) -> str:
-    scopes = {
-        scope
-        for scope in (
-            _compact_scope(item.get("scope_label"))
-            for item in items
-        )
-        if scope != "整片"
-    }
-    if len(scopes) == 1:
-        return scopes.pop()
-    return ""
-
-
-def _release_group(title: str) -> str:
-    match = _GROUP_TOKEN.search(str(title or "").strip())
-    if match is None:
+def _shared_scope(items) -> str:
+    scopes = {_clip(item.get("scope_label"), 28) for item in items}
+    scopes.difference_update({"", "整片", "电影", "门禁通过", "movie"})
+    if len(scopes) != 1:
         return ""
-    candidate = match.group(1)
-    key = candidate.casefold().replace("+", "")
-    if (
-        key in _KNOWN_TRAILING_TOKENS
-        or re.fullmatch(
-            r"(?:19|20)\d{2}|\d{3,4}p|s\d{1,2}(?:e\d{1,3})?|"
-            r"\d+(?:\.\d+)?",
-            key,
-        )
-    ):
-        return ""
-    return candidate
+    return re.sub(r"^第\s*(\d+)\s*季整季$", r"第\1季整季", scopes.pop())
 
 
-def _display_versions(ranked) -> list[dict]:
+def _page_key(resolution: str) -> str:
+    return resolution if resolution in _PAGES else "other"
+
+
+def release_page_key(item: dict) -> str:
+    # Scoring already parsed the primary title. Only consult alternate names
+    # here when the resolution is missing, even for a large incremental batch.
+    resolution = parse_release_specs(item.get("title")).resolution or release_specs(item).resolution
+    return _page_key(resolution)
+
+
+def display_versions(ranked, limit=12) -> list[dict]:
+    """Take the highest ranked distinct versions independently on each page."""
     versions = []
-    by_fingerprint = {}
-    for item in ranked or []:
+    seen = set()
+    counts = dict.fromkeys(_PAGES, 0)
+    for item in ranked or ():
         if not isinstance(item, dict):
             continue
-        title = re.sub(
-            r"[\s._-]+", " ", str(item.get("title") or "").casefold()
-        ).strip()
-        size = _safe_int(item.get("size"))
-        fingerprint = (title, size) if title and size else (
-            stable_release_id(item),
-        )
-        existing = by_fingerprint.get(fingerprint)
-        if existing is None:
-            representative = dict(item)
-            representative["_source_count"] = 1
-            versions.append(representative)
-            by_fingerprint[fingerprint] = representative
-        else:
-            existing["_source_count"] += 1
-            values = list(existing.get("_explicit_seeders") or [])
-            if not values:
-                try:
-                    values.append(int(existing.get("seeders")))
-                except (TypeError, ValueError):
-                    pass
-            try:
-                values.append(int(item.get("seeders")))
-            except (TypeError, ValueError):
-                pass
-            existing["_explicit_seeders"] = values
-            if values:
-                existing["seeders"] = max(values)
-    return versions[:12]
-
-
-def _seed_status(item: dict) -> str:
-    raw_values = (
-        item.get("_explicit_seeders")
-        if isinstance(item.get("_explicit_seeders"), list)
-        else [item.get("seeders")] if "seeders" in item else []
-    )
-    values = []
-    for raw in raw_values:
-        try:
-            values.append(int(raw))
-        except (TypeError, ValueError):
+        page = release_page_key(item)
+        if counts[page] >= limit:
             continue
-    if not values:
-        return "疑似死种"
-    maximum = max(values)
-    if maximum >= 3:
-        return "活种"
-    if maximum >= 1:
-        return "疑似死种"
-    return "死种"
+        title = re.sub(r"[\s._-]+", " ", str(item.get("title") or "").casefold()).strip()
+        size = _count(item.get("size"))
+        fingerprint = (title, size) if title and size else (stable_release_id(item),)
+        if fingerprint in seen:
+            continue
+        # Same-hash facts were merged before ranking. Separate magnets with
+        # matching titles must keep the selected site's own seed counts.
+        seen.add(fingerprint)
+        counts[page] += 1
+        versions.append(item)
+        if all(count >= limit for count in counts.values()):
+            break
+    return versions
 
 
-def _result_lines(index: int, item: dict) -> tuple[str, str]:
-    specification = _clip(
-        f"{_CIRCLED[index]} {_specifications(item)}",
-        _RESULT_LINE_LIMIT,
-    )
-    availability = (
-        f"   {_approx_size_label(item.get('size'))}"
-        f"｜{_seed_status(item)}"
-    )
-    return specification, availability
+@dataclass(frozen=True)
+class ReleasePage:
+    """One projection supplies both the visible numbers and their stable IDs."""
+
+    key: str
+    available: tuple[str, ...]
+    rows: tuple[tuple[str, dict, ReleaseSpecs], ...]
+
+    @classmethod
+    def from_versions(cls, versions, requested=""):
+        pages = {}
+        for item in versions:
+            specs = release_specs(item)
+            sections = pages.setdefault(_page_key(specs.resolution), {})
+            kind = "upscale" if specs.upscaled else specs.source_kind
+            sections.setdefault(kind, []).append((kind, item, specs))
+        available = tuple(key for key in _PAGES if key in pages)
+        key = requested if requested in pages else next(iter(available), "")
+        sections = pages.get(key, {})
+        rows = tuple(row for kind in _HEADINGS for row in sections.get(kind, ()))
+        return cls(key, available, rows)
+
+    def keyboard(self, plan_id):
+        keyboard = []
+        if self.available:
+            keyboard.append([{
+                "text": ("✓ " if key == self.key else "") + _PAGES[key],
+                "callback_data": f"search:release_page:{plan_id}:{key}",
+            } for key in self.available])
+        buttons = [{
+            "text": _CIRCLED[index],
+            "callback_data": f"search:release:{plan_id}:{stable_release_id(item)}",
+        } for index, (_, item, _) in enumerate(self.rows)]
+        width = 4 if len(buttons) > 6 else 3
+        keyboard.extend(buttons[i:i + width] for i in range(0, len(buttons), width))
+        keyboard.append([{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}])
+        return keyboard
+
+    def render(self, plan_id, query, indexer_summary):
+        summary = indexer_summary or {}
+        total = _count(summary.get("total_indexers")) or len(summary.get("enabled_indexers") or [])
+        completed = _count(summary.get("completed_indexers"))
+        if completed is None:
+            completed = total
+        failed = sum(isinstance(row, dict) for row in summary.get("down_indexers") or ())
+        final = summary.get("final", completed >= total)
+        progress = f"已查 {completed}/{total} 站点" if total else ""
+        failures = f"失败 {failed}" if failed else ""
+        scope = _shared_scope(item for _, item, _ in self.rows)
+        title = _clip(query, 120) or "未知作品"
+        lines = [_fields(title, progress, failures, scope)]
+        bold = [title]
+        if not self.rows:
+            if final and total and failed >= total:
+                lines.append("所有站点查询失败，请检查搜索服务。")
+            elif final:
+                lines.append("没找到匹配片源。试试 /pr 原文搜索。")
+            elif not progress:
+                lines.append("正在查询站点…")
+        previous = None
+        for index, (kind, item, specs) in enumerate(self.rows):
+            if kind != previous:
+                heading = _HEADINGS[kind]
+                lines.extend(("", heading))
+                bold.append(heading)
+                previous = kind
+            resolution = (specs.resolution_label or "分辨率未知") if self.key == "other" else ""
+            row = _fields(_size_label(item.get("size")), resolution, specs.range_label,
+                          specs.bit_depth, specs.audio_label)
+            lines.append(f"{_CIRCLED[index]} {row}")
+        if self.rows and not final:
+            lines.extend(("", "选片源将停止搜索。"))
+        return {"text": "\n".join(lines), "data": {
+            "keyboard": self.keyboard(plan_id), "bold_prefixes": bold,
+        }}
 
 
-def release_keyboard(plan_id: str, ranked) -> list[list[dict]]:
-    releases = _display_versions(ranked)
-    buttons = [{
-        "text": _CIRCLED[index],
-        "callback_data": (
-            f"search:release:{plan_id}:{stable_release_id(item)}"
-        ),
-    } for index, item in enumerate(releases)]
-    keyboard = [
-        buttons[index:index + 3]
-        for index in range(0, len(buttons), 3)
-    ]
-    keyboard.append([{
-        "text": "退出",
-        "callback_data": f"search:cancel:{plan_id}",
-    }])
-    return keyboard
+def release_keyboard(plan_id: str, ranked, *, page="") -> list[list[dict]]:
+    return ReleasePage.from_versions(display_versions(ranked), page).keyboard(plan_id)
 
 
 def format_release_report(
-    query: str,
-    gate,
-    ranked: list[dict],
-    indexer_summary: dict,
-    *,
-    search_queries: list[str] | None = None,
+    query: str, gate, ranked: list[dict], indexer_summary: dict, *,
+    search_queries: list[str] | None = None, page="",
 ) -> str:
-    del gate
-    summary = indexer_summary if isinstance(indexer_summary, dict) else {}
-    enabled = summary.get("enabled_indexers") or []
-    total = _safe_int(summary.get("total_indexers") or len(enabled))
-    completed = _safe_int(
-        summary.get("completed_indexers")
-        if summary.get("completed_indexers") is not None
-        else total
-    )
-    down = [
-        item for item in summary.get("down_indexers") or []
-        if isinstance(item, dict)
-    ]
-    releases = [
-        item for item in (ranked or [])
-        if isinstance(item, dict)
-    ][:12]
-    displayed = _display_versions(releases)
-    failed = len(down)
-    final = bool(
-        summary.get("final")
-        if summary.get("final") is not None
-        else completed >= total
-    )
-    scope = _shared_scope(displayed)
-    if scope:
-        title_limit = max(1, 120 - len(scope) - 3)
-        title = f"{_clip(query, title_limit) or '未知作品'} · {scope}"
-    else:
-        title = _clip(query, 120) or "未知作品"
-    del search_queries
-    lines = [title if final else f"正在搜索：{title}"]
-    if not displayed and final and total and failed >= total:
-        lines.append("所有站点查询失败，请检查搜索服务。")
-    else:
-        progress = f"已查 {completed}/{total} 站点" if total else ""
-        if failed:
-            progress += f" · 失败 {failed}" if progress else f"{failed} 个站点失败"
-        if displayed:
-            action = "选编号看详情" if final else "选片源将停止搜索"
-            lines.append(" · ".join(filter(None, (progress, action))))
-        elif final:
-            if failed:
-                lines.append(progress)
-            lines.append("没找到匹配片源。试试 /pr 原文搜索。")
-        else:
-            lines.append(progress or "正在查询站点…")
-    for index, item in enumerate(displayed):
-        lines.extend(_result_lines(index, item))
-    text = "\n".join(lines)
-    if len(text) > 4096:
-        text = text[:4095].rstrip() + "…"
-    return text
+    del gate, search_queries
+    return ReleasePage.from_versions(display_versions(ranked), page).render("", query, indexer_summary)["text"]

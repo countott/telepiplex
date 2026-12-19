@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, OrderedDict
 from io import BytesIO
 import socket
+import threading
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import Request, urlopen
@@ -23,6 +25,11 @@ LABEL_HEIGHT = 72
 GAP = 18
 MAX_IMAGE_BYTES = 6 * 1024 * 1024
 _CIRCLED_NUMBERS = tuple("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳")
+_POSTER_TTL = 300
+_POSTER_CACHE_SIZE = 20
+_POSTER_CACHE_MAX_BYTES = 1024 * 1024
+_POSTER_LOCK = threading.Lock()
+_POSTERS: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
 
 
 class PosterGridUnavailable(RuntimeError):
@@ -235,6 +242,7 @@ def _card(
         canvas = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), "#111318")
         canvas.paste(card, (0, 0))
         card = canvas
+        _remember_poster(poster_url, image)
     draw = ImageDraw.Draw(card)
     draw.rectangle(
         (0, CARD_HEIGHT - LABEL_HEIGHT, CARD_WIDTH, CARD_HEIGHT),
@@ -255,19 +263,55 @@ def _card(
     return card, image is not None, requested, failure
 
 
-def build_identity_poster(title: str, poster_url: str = "", *, timeout: float = 5) -> BytesIO:
-    """Upload the selected poster (or its title), without candidate numbering."""
-    image, reason = _download_image(poster_url, timeout=timeout)
-    if image is None:
-        if poster_url:
-            _log_download_failure(0, poster_url, reason)
-        image = _placeholder(0, title)
+def _identity_jpeg(image: Image.Image) -> bytes:
     image.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
     output = BytesIO()
     image.save(output, format="JPEG", quality=88, optimize=True)
-    output.seek(0)
+    return output.getvalue()
+
+
+def _remember_poster(url: str, image: Image.Image) -> None:
+    """Cache the uncropped image without making the grid depend on encoding it."""
+    try:
+        payload = _identity_jpeg(image)
+    except (OSError, ValueError):
+        return
+    if len(payload) > _POSTER_CACHE_MAX_BYTES:
+        return
+    with _POSTER_LOCK:
+        _POSTERS[url] = (time.monotonic() + _POSTER_TTL, payload)
+        _POSTERS.move_to_end(url)
+        while len(_POSTERS) > _POSTER_CACHE_SIZE:
+            _POSTERS.popitem(last=False)
+
+
+def _poster_stream(payload: bytes) -> BytesIO:
+    output = BytesIO(payload)
     output.name = "telepiplex-identity.jpg"
     return output
+
+
+def cached_identity_poster(poster_url: str) -> BytesIO | None:
+    """Give every upload its own stream, including retries of the same edit."""
+    with _POSTER_LOCK:
+        entry = _POSTERS.get(poster_url)
+        if entry is None:
+            return None
+        if entry[0] <= time.monotonic():
+            del _POSTERS[poster_url]
+            return None
+        return _poster_stream(entry[1])
+
+
+def build_identity_poster(title: str, poster_url: str = "", *, timeout: float = 5) -> BytesIO:
+    """Upload the selected poster (or its title), without candidate numbering."""
+    if cached := cached_identity_poster(poster_url):
+        return cached
+    image, reason = _download_image(poster_url, timeout=timeout)
+    if image is None:
+        _log_download_failure(0, poster_url, reason)
+        image = _placeholder(0, title)
+    return _poster_stream(_identity_jpeg(image))
 
 
 def build_poster_grid(

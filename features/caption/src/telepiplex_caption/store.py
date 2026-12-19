@@ -6,6 +6,8 @@ from pathlib import Path
 import sqlite3
 import time
 
+from .interaction import caption_reply_hint
+
 
 class CaptionStore:
     def __init__(self, path: Path):
@@ -116,7 +118,9 @@ class CaptionStore:
             return None
         value = json.loads(row[0])
         if value.get("state") in {"running", "awaiting_input", "cancelling"}:
+            resume = value.get("scan_confirmed")
             value.update(state="interrupted", control="", stage="interrupted",
+                         details={"caption_reply": ["resume", operation_id[:12]]} if resume else {},
                          status_text=("字幕任务因模块重启中断，已写入的字幕保留。" +
-                             (f"继续 /caption resume {operation_id[:12]}" if value.get("scan_confirmed") else "可重新发起。")))
+                             ("\n" + caption_reply_hint("resume") if resume else "可重新发起。")))
         return value

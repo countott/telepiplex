@@ -25,7 +25,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 ## What it does
 
 - **Confirm the work before finding a release.** Wikipedia and Wikidata discover works; TVDB, TMDB, Douban, and AniList enrich confirmed records within their respective roles. You choose between ambiguous matches. Search does not require AI.
-- **Search for a movie, full series, season, pack of aired episodes, or single episode.** Query your Prowlarr indexers, validate identity, year, and episode scope, then deduplicate and rank up to 12 releases.
+- **Search for a movie, full series, season, pack of aired episodes, or single episode.** Query your Prowlarr indexers, validate identity, year, and episode scope, then deduplicate and rank releases. Browse up to 12 releases per resolution page (2160p, 1080p, or other), grouped by source.
 - **Download to 115 and track progress.** Authorize through a QR code or Access/Refresh Tokens, choose a destination, and follow download status with automatic token refresh.
 - **Organize actual files.** Identify movies, episodes, and external subtitles individually, and generate consistent paths and filenames. Files without a reliable mapping stay in place; destination conflicts are reported separately.
 - **Manage modules in Telegram.** Install, configure, update, enable, disable, and roll back Features. Routine Feature updates do not require restarting the Host container.
@@ -179,10 +179,10 @@ Send `/caption`, choose a folder and confirm the scan. Telepiplex processes titl
 
 If no subtitle qualifies and a source is temporarily unavailable, Telepiplex waits two seconds and retries just the affected sources once, within the original time and candidate limits. Empty results, rate limits and requests for authorization do not trigger a retry.
 
-Send the full command from the result message in the same chat. `/caption results <token>` lists ten videos per page, with unfinished items first. Choose “核对未完成项” or send `/caption resume <token>` to review the remaining files. Tap “开始补字幕” to start.
+In Telegram, choose **Reply** on the result message that offers subtitle follow-up and send `/caption`. For one video, review the file directly. For a batch, review the details and tap “核对未完成项”. Each page shows ten videos, with unfinished items first. Tap “开始补字幕” to start. Older messages with `/caption results <token>` and `/caption resume <token>` still work in the original chat.
 
-- A 12-character token resumes a manual scan. Verified successes are skipped and changed files are reported separately.
-- A 16-character token covers unsuccessful searches and videos still waiting for a search after download and organization. Replaced or missing files are listed separately. You can continue with the verified videos in place. An incomplete directory listing or ambiguous organization records stop the whole attempt.
+- A manual scan skips verified successes and reports changed files separately.
+- After download and organization, you can review unsuccessful searches and videos still waiting for a search together. Replaced or missing files are listed separately. You can continue with the verified videos in place. An incomplete directory listing or ambiguous organization records stop the whole attempt.
 
 ### Manage Plex
 
@@ -322,7 +322,7 @@ The post-rename prompt for a series expires after 60 seconds. Pause new download
 
 Host 3.16.1 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.7.0. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
 
-Use the cancel button for pending handoffs, `/caption results <token>` for detailed results and `/caption resume <token>` for verified remaining files. See the [local test results for iterations 16–20](archive/audits/2026-12-18-iterations-16-20.md) (in Chinese). Earlier SDK versions cannot read the new `episode_range` field.
+Use the cancel button for pending handoffs. Reply to the subtitle result with `/caption` to see details or review the remaining files. See the [local test results for iterations 16–20](archive/audits/2026-12-18-iterations-16-20.md) (in Chinese). Earlier SDK versions cannot read the new `episode_range` field.
 
 `main` is the active source branch for Core/Host and all five Features. The Host uses `telepiplex-v<semver>` tags, with release commits verified as contained in remote `main`. The release workflow publishes `ghcr.io/<owner>/telepiplex:<semver>` and `latest`, then creates a GitHub Release titled `Telepiplex <semver>` for that tag explicitly marked **Latest**. An ordinary `main` push does not update official images or Latest entry points.
 

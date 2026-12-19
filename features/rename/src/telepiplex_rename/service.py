@@ -88,6 +88,18 @@ def _pending_range(items):
     return f"S{season:02}E{start:02}" + (f"–E{end:02}" if start != end else "")
 
 
+def _caption_reply(outcome):
+    result = (outcome.get("event_payload") or {}).get("caption_result") or {}
+    token = result.get("results_id")
+    resume = result.get("resume") if outcome.get("organized", True) and outcome.get("cleanup_complete", True) else None
+    if resume and not (token == resume and len(result.get("items") or []) > 1 and outcome.get("organized")):
+        return ["resume", resume]
+    if token and (resume or result.get("issue_counts") or result.get("pending")
+                  or result.get("retry") or result.get("status") == "partial"):
+        return ["results", token]
+    return []
+
+
 def _caption_completion_note(outcome, *, cancelled=False):
     result = (outcome.get("event_payload") or {}).get("caption_result") or {}
     if not result:
@@ -112,6 +124,9 @@ def _caption_completion_note(outcome, *, cancelled=False):
         missing = max(sum(issues.values()), retry) + pending
         if set(issues) == {"target_conflict"} and not pending:
             lines.append(f"{missing} 份字幕与现有文件重名，未覆盖。")
+        elif set(issues) == {"original_language_unknown"} and not pending:
+            prefix = f"{missing} 个视频的" if missing > 1 else ""
+            lines.append(f"{prefix}原声语言未确认，暂未查找字幕。")
         elif set(issues) == {"no_match"} and not pending:
             lines.append(f"{missing} 个视频没找到匹配字幕。")
         elif pending == missing and (episodes := _pending_range(result["pending"])):
@@ -125,16 +140,9 @@ def _caption_completion_note(outcome, *, cancelled=False):
     if result.get("ignored_new_files"):
         lines.append(f"{result['ignored_new_files']} 个新增文件留在原目录。")
 
-    # The results page has its own resume button for mixed batches.
-    token = result.get("results_id") if not cancelled else None
-    can_resume = not cancelled and outcome.get("organized", True) and outcome.get("cleanup_complete", True)
-    resume = result.get("resume") if can_resume else None
-    if resume and token == resume and len(result.get("items") or []) > 1 and outcome.get("organized"):
-        lines.append(f"查看并继续 /caption results {token}")
-    elif resume:
-        lines.append(f"继续 /caption resume {resume}")
-    elif token and (issues or pending or retry or result.get("status") == "partial"):
-        lines.append(f"明细 /caption results {token}")
+    if not cancelled and (reply := _caption_reply(outcome)):
+        action = "继续补字幕" if reply[0] == "resume" else "查看字幕明细"
+        lines.append(f"用 /caption 回复这条消息，{action}。")
     for source in result.get("attribution") or []:
         if source.get("provider") == "assrt":
             lines.append("字幕服务由 assrt.net 提供")
@@ -3009,6 +3017,7 @@ class RenameFeature:
         media_metadata = (outcome.get("event_payload") or {}).get("media_metadata") or {}
         is_series = (media_metadata.get("identity") or {}).get("media_type") == "series"
         terminal_text = _organization_report(outcome)
+        caption_reply = _caption_reply(outcome)
         terminal_report = self._advance_operation(
             operation_id,
             state="completed" if complete else "failed",
@@ -3030,6 +3039,7 @@ class RenameFeature:
                 ) if complete else "failed",
                 "final_path": outcome.get("final_path"),
                 "effect_receipt": facts["effect_receipt"],
+                **({"caption_reply": caption_reply} if caption_reply else {}),
                 **({"next_actions": {
                     "kind": "post_rename",
                     "media_metadata": deepcopy(media_metadata),

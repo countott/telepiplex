@@ -93,7 +93,7 @@ from .direct_plan import (
     build_direct_entity_plan,
 )
 from .input_contract import classify_search_input, contains_url
-from .identity_presentation import build_identity_presentation
+from .identity_presentation import build_identity_presentation, country_labels, retain_candidate_presentation
 from .log_sanitizer import sanitize_log_value
 from .metadata_resolutions import MetadataResolutionStore
 from .subtitle_context import build_subtitle_context
@@ -114,7 +114,9 @@ from .prowlarr_waves import plan_prowlarr_waves
 from .source_schedule import SourceRequestKey, SourceScheduler
 from .release_gate import gate_releases
 from .release_identity import confirmed_releases, stable_release_id, IncrementalReleases
-from .release_report import circled_number, format_release_report, release_keyboard, release_confirmation
+from .release_report import (
+    ReleasePage, circled_number, display_versions, release_confirmation, release_page_key,
+)
 from .release_score import rank_releases
 from .raw_search import RawSearch
 from .search_plan import (
@@ -435,9 +437,7 @@ def _candidate_display_title(
 
 def _candidate_facts(candidate: dict) -> str:
     identity = (candidate.get("media_metadata") or {}).get("identity") or {}
-    countries = "、".join(dict.fromkeys(
-        _text(item) for item in identity.get("countries") or () if _text(item)
-    ))
+    countries = "、".join(country_labels(identity.get("countries")) or candidate.get("display_countries") or ())
     providers = dict.fromkeys(
         _text(link.get("provider")).casefold()
         for link in candidate.get("source_links") or ()
@@ -554,11 +554,7 @@ def _metadata_candidate_ref(candidate: dict) -> str:
 def _metadata_candidate_preview(candidate: dict) -> dict:
     contract = candidate.get("media_metadata") or {}
     identity = contract.get("identity") or {}
-    countries = [
-        _text(item)
-        for item in identity.get("countries") or ()
-        if _text(item)
-    ]
+    countries = country_labels(identity.get("countries")) or candidate.get("display_countries") or []
     return {
         "ref": _metadata_candidate_ref(candidate),
         "title": _text(
@@ -1044,14 +1040,16 @@ class SearchFeature:
         if cached is not None:
             self._log_measurement("search.content_cache.hit", search_session_id=metadata_id,
                                   cache_kind="hydrated")
-            return rebind_metadata(cached, metadata_id)
-        result = await self._hydrate_uncached_candidate(
-            candidate, metadata_id=metadata_id, raw_query=raw_query,
-            require_anchor=require_anchor,
-        )
-        ttl = self._inventory_cache_ttl(result)
-        result["_inventory_expires_at"] = self.content_cache.now() + ttl
-        self.content_cache.put("hydrated", key, result, ttl)
+            result = rebind_metadata(cached, metadata_id)
+        else:
+            result = await self._hydrate_uncached_candidate(
+                candidate, metadata_id=metadata_id, raw_query=raw_query,
+                require_anchor=require_anchor,
+            )
+            ttl = self._inventory_cache_ttl(result)
+            result["_inventory_expires_at"] = self.content_cache.now() + ttl
+            self.content_cache.put("hydrated", key, result, ttl)
+        retain_candidate_presentation(candidate, result)
         return result
 
     @staticmethod
@@ -1443,7 +1441,7 @@ class SearchFeature:
         result = {
             "status": "resolved",
             "media_metadata": contract,
-            "presentation": build_identity_presentation(private_contract),
+            "presentation": build_identity_presentation(private_contract, selected),
             # Caption needs the original language to choose its priority policy.
             # Keep enrichment outside the frozen minimal v2 naming identity.
             "subtitle_context": build_subtitle_context(private_contract, selected),
@@ -1594,23 +1592,19 @@ class SearchFeature:
             stored["selection_frozen"] = False
             if stored.get("kind") == "raw":
                 return self.raw_search.present(plan_id, stored)
-            summary = deepcopy(stored.get("indexer_summary") or {})
-            was_searching = summary.get("final") is False
-            summary["final"] = True
-            text = format_release_report(
-                (stored.get("identity_presentation") or {}).get("title")
-                or (stored.get("plan") or {}).get("raw_query") or "搜索结果",
-                None, stored.get("results") or [], summary,
-            )
-            if was_searching:
-                text += "\n已停止查询其他站点。"
-            details = {"keyboard": release_keyboard(plan_id, stored.get("results") or [])}
-            return {"actions": [], "operation": self._advance_operation(
-                stored["operation_id"], state="awaiting_input", stage="release_selection",
-                status_text=text, control="exit", details=details,
-            )}
+            return self._show_release_page(plan_id, stored)
         if stored.get("kind") == "raw" and action != "cancel":
             return self.raw_search.callback(action, plan_id, stored, parts[2:])
+        if action == "release_page":
+            operation = self.operations[stored["operation_id"]]
+            running = (
+                operation.get("state") == "running" and operation.get("stage") == "prowlarr_search"
+                and (operation.get("details") or {}).get("allow_running_callbacks") is True
+            )
+            selecting = operation.get("state") == "awaiting_input" and operation.get("stage") == "release_selection"
+            if stored.get("selection_frozen") or not (running or selecting) or len(parts) != 3:
+                return {"actions": [], "operation": self._operation_view(operation)}
+            return self._show_release_page(plan_id, stored, parts[2], running=running)
         choice_stages = {
             "confirm": {"plan_confirmation", "candidate_selection", "prowlarr_recovery"},
             "scope": {"plan_confirmation", "candidate_selection", "series_scope", "series_scope_number"},
@@ -2137,6 +2131,45 @@ class SearchFeature:
             )
             self._release_plan(plan_id)
 
+    @staticmethod
+    def _release_view(plan_id, stored, *, requested="", fallback="", running=False):
+        page = ReleasePage.from_versions(
+            stored.get("results") or (), requested or stored.get("release_page", ""),
+        )
+        if requested in page.available:
+            # Only a deliberate page choice pins the view during discovery.
+            # A late 2160p result can otherwise take priority over 1080p.
+            stored["release_page"] = page.key
+        elif requested:
+            page = ReleasePage.from_versions(stored.get("results") or (), stored.get("release_page", ""))
+        contract = stored.get("private_confirmed_contract") or {}
+        identity = contract.get("identity") or {}
+        title = _text(identity.get("chinese_title") or identity.get("official_english_title")
+                      or identity.get("english_title") or identity.get("canonical_latin_title"))
+        if title and (year := _text(identity.get("year"))):
+            title = f"{title} ({year})"
+        title = title or (stored.get("plan") or {}).get("raw_query") or fallback or "搜索结果"
+        summary = dict(stored.get("indexer_summary") or {})
+        stopped = not running and summary.get("final") is False
+        if stopped:
+            summary["final"] = True
+        view = page.render(plan_id, title, summary)
+        if running:
+            view["data"]["allow_running_callbacks"] = True
+        elif stopped:
+            view["text"] += "\n已停止查询其他站点。"
+        return view
+
+    def _show_release_page(self, plan_id, stored, requested="", *, running=False):
+        view = self._release_view(plan_id, stored, requested=requested, running=running)
+        return {"actions": [], "operation": self._advance_operation(
+            stored["operation_id"],
+            state="running" if running else "awaiting_input",
+            stage="prowlarr_search" if running else "release_selection",
+            status_text=view["text"], control="cancel" if running else "exit",
+            details=view["data"],
+        )}
+
     def _preview_release(self, plan_id, stored, release_id):
         operation = self.operations[stored["operation_id"]]
         if stored.get("selection_frozen"):
@@ -2146,6 +2179,8 @@ class SearchFeature:
         item = (stored.get("release_by_id") or {}).get(release_id)
         if item is None:
             raise FeatureError("invalid_release", "selected release is invalid")
+        if stored.get("kind") != "raw":
+            stored["release_page"] = release_page_key(item)
         stored.update(pending_release_id=release_id, selection_frozen=True, release_search_stopped=True)
         self._cancel_release_tasks(stored)
         preview = release_confirmation(plan_id, release_id, item, stored.get("selected_path") or "")
@@ -3091,6 +3126,7 @@ class SearchFeature:
                         exc = degraded_exc
                     else:
                         ensure_current()
+                        retain_candidate_presentation(degraded, candidate)
                         stored["candidates"][index].update(
                             deepcopy(candidate)
                         )
@@ -3811,7 +3847,7 @@ class SearchFeature:
             return result
         stored["selected_path"] = route["path"]
         stored["identity_presentation"] = build_identity_presentation(
-            contract
+            contract, stored.get("selected_candidate")
         )
         return self._start_release_search_task(plan_id, stored)
 
@@ -3871,7 +3907,7 @@ class SearchFeature:
         plan = stored["plan"]
         stored["release_search_phase"] = "metadata_validation"
         contract = confirm_media_metadata(plan)
-        presentation = build_identity_presentation(contract)
+        presentation = build_identity_presentation(contract, stored.get("selected_candidate"))
         projection_candidate = deepcopy(
             stored.get("selected_candidate") or {}
         )
@@ -4203,12 +4239,14 @@ class SearchFeature:
         stored["release_search_phase"] = "release_processing"
         window = stored.get("_release_window")
         if window is not None and self.release_rank is rank_releases and window.contract is contract:
-            gate, results = window.update(raw_items, self._release_limit())
+            gate, results = window.update(raw_items, len(raw_items))
             conflicts = window.conflicts
         else:
             deduplicated, conflicts = confirmed_releases(raw_items, contract)
             gate = gate_releases(deduplicated, contract)
-            results = self.release_rank(list(gate.eligible), self._release_limit())
+            results = self.release_rank(list(gate.eligible), len(gate.eligible))
+        # Global truncation here would starve the other resolution pages.
+        results = display_versions(results, self._release_limit())
         if runtime_context.logger:
             log_search_event(
                 runtime_context.logger,
@@ -4246,32 +4284,14 @@ class SearchFeature:
         *,
         ranked=None,
     ) -> dict:
-        gate, results = ranked if ranked is not None else self._update_release_results(
-            stored,
-            raw_items,
-            contract,
-        )
-        text = format_release_report(
-            _text(
-                (stored.get("identity_presentation") or {}).get("title")
-            ) or query,
-            gate,
-            results,
-            indexer_summary,
-            search_queries=stored.get("active_prowlarr_queries") or [],
-        )
-        if not results:
-            self._release_plan(plan_id)
-            return self._closed(text)
+        if ranked is None:
+            self._update_release_results(stored, raw_items, contract)
         stored["indexer_summary"] = indexer_summary
-        keyboard = release_keyboard(plan_id, results)
-        return {
-            "actions": [{
-                "kind": "edit_message",
-                "text": text,
-                "data": {"keyboard": keyboard},
-            }]
-        }
+        view = self._release_view(plan_id, stored, fallback=query)
+        if not stored.get("results"):
+            self._release_plan(plan_id)
+            return self._closed(view["text"])
+        return {"actions": [{"kind": "edit_message", **view}]}
 
     async def _confirm_and_search_indexers(
         self,
@@ -4455,11 +4475,7 @@ class SearchFeature:
                 return
             raise error
 
-        def schedule_incremental_report(
-            gate,
-            results,
-            summary,
-        ) -> None:
+        def schedule_incremental_report() -> None:
             nonlocal incremental_report_dirty, incremental_report_task
             if (
                 incremental_report_task is not None
@@ -4472,9 +4488,6 @@ class SearchFeature:
                     plan_id,
                     stored,
                     " | ".join(queries),
-                    deepcopy(gate),
-                    deepcopy(results),
-                    deepcopy(summary),
                 )
             )
             stored["incremental_report_task"] = incremental_report_task
@@ -4596,7 +4609,7 @@ class SearchFeature:
                 if len(raw_items) != ranked_count:
                     ranked = self._update_release_results(stored, raw_items, contract)
                     ranked_count = len(raw_items)
-                gate, results = ranked
+                _, results = ranked
                 first_wave_complete = bool(first_wave_ids) and all(
                     states[indexer_id]["finalized"]
                     for indexer_id in first_wave_ids
@@ -4621,7 +4634,7 @@ class SearchFeature:
                 )
                 stored["indexer_summary"] = summary
                 if results and search_incomplete:
-                    schedule_incremental_report(gate, results, summary)
+                    schedule_incremental_report()
             await settle_incremental_report(
                 cancel=bool(
                     stored.get("selection_frozen")
@@ -4690,34 +4703,19 @@ class SearchFeature:
         plan_id,
         stored,
         query,
-        gate,
-        results,
-        indexer_summary,
     ):
-        stored["indexer_summary"] = deepcopy(indexer_summary)
         now = time.monotonic()
         last_report = float(stored.get("last_incremental_report") or 0)
         if last_report and now - last_report < 1.25:
             return
-        text = format_release_report(
-            _text(
-                (stored.get("identity_presentation") or {}).get("title")
-            ) or query,
-            gate,
-            results,
-            indexer_summary,
-            search_queries=stored.get("active_prowlarr_queries") or [],
-        )
+        view = self._release_view(plan_id, stored, fallback=query, running=True)
         await self._report_operation(
             stored["operation_id"],
             state="running",
             stage="prowlarr_search",
-            status_text=text,
+            status_text=view["text"],
             control="cancel",
-            details={
-                "allow_running_callbacks": True,
-                "keyboard": release_keyboard(plan_id, results),
-            },
+            details=view["data"],
         )
         stored["last_incremental_report"] = time.monotonic()
 
@@ -4749,42 +4747,13 @@ class SearchFeature:
                 f"error_kind={sanitize_log_value(error_kind, max_chars=120)} "
                 f"remaining={len(remaining)}"
             )
+        view = self._release_view(plan_id, stored)
         if remaining:
-            report = format_release_report(
-                _text(
-                    (stored.get("identity_presentation") or {}).get("title")
-                )
-                or " | ".join(
-                    stored.get("active_prowlarr_queries") or []
-                ),
-                stored.get("gate_report"),
-                remaining,
-                stored.get("indexer_summary") or {},
-                search_queries=(
-                    stored.get("active_prowlarr_queries") or []
-                ),
-            )
-            text = (
-                "链接不可用，已移除此片源。"
-                "\n"
-                f"{report}"
-            )
-            keyboard = release_keyboard(plan_id, remaining)
+            view["text"] = "链接不可用，已移除此片源。\n" + view["text"]
         else:
-            text = (
-                "没有可用下载链接。"
-                "退出后重搜。"
-            )
-            keyboard = [[{
-                "text": "退出",
-                "callback_data": f"search:cancel:{plan_id}",
-            }]]
+            view["text"] = "没有可用下载链接。退出后重搜。"
         return {
-            "actions": [{
-                "kind": "edit_message",
-                "text": text,
-                "data": {"keyboard": keyboard},
-            }],
+            "actions": [{"kind": "edit_message", **view}],
             "release_resolution_recovered": True,
         }
 

@@ -662,7 +662,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(self.search_queries, [("English Title", "movie")])
         self.assertIn(
-            "中文标题 (English Title)",
+            "中文标题 (2024)",
             self.host.reports[-1]["status_text"],
         )
         self.assertEqual(self.host.reports[-1]["state"], "awaiting_input")
@@ -1606,7 +1606,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("keyboard", action.get("data") or {})
         self.assertNotIn(plan_id, self.feature.plans)
 
-    async def test_twelve_results_render_four_rows_of_three(self):
+    async def test_twelve_results_render_resolution_then_three_rows_of_four(self):
         from telepiplex_search.series_scope import apply_series_scope
 
         contract = series_ranked_search_plan()["candidates"][0][
@@ -1642,9 +1642,73 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             [len(row) for row in keyboard[:-1]],
-            [3, 3, 3, 3],
+            [1, 4, 4, 4],
         )
         self.assertEqual(len(stored["results"]), 12)
+
+    async def test_pages_during_discovery_keep_running_and_return_to_the_chosen_resolution(self):
+        from telepiplex_search.release_identity import IncrementalReleases
+        from telepiplex_search.release_score import rank_releases
+
+        plan_id = await self._prepare_search()
+        stored = self.feature.plans[plan_id]
+        stored["selected_path"] = "/Movies"
+        contract = stored["plan"]["media_metadata"]
+        stored["private_confirmed_contract"] = contract
+        stored["_release_window"] = IncrementalReleases(contract)
+        self.feature.release_rank = rank_releases
+        self.feature.config["search"]["prowlarr"]["result_limit"] = 1
+        operation = self.feature.operations[stored["operation_id"]]
+        task = asyncio.create_task(asyncio.Event().wait())
+        self.addCleanup(task.cancel)
+        operation["task"] = task
+        releases = [
+            {"title": f"English.Title.2024.{scan}.WEB-DL.Group{number}", "seeders": number,
+             "size": (number + 1) * 1024**3, "magnet_url": f"magnet:?xt=urn:btih:{number:040x}"}
+            for number, scan in enumerate(("1080p", "8K", "2160p", "2160p"), start=1)
+        ]
+
+        async def update(count):
+            self.feature._update_release_results(stored, releases[:count], contract)
+            stored["indexer_summary"] = {"completed_indexers": count, "total_indexers": 5, "final": False}
+            stored.pop("last_incremental_report", None)
+            await self.feature._report_incremental_releases(plan_id, stored, "English Title")
+
+        async def click(payload, user=1):
+            return await self.feature.callback({"payload": payload.removeprefix("search:"),
+                                                "user_id": user, "chat_id": 10})
+
+        await update(2)
+        self.assertEqual(operation["details"]["keyboard"][0][0]["text"], "✓ 1080p")
+        await update(3)
+        tabs = operation["details"]["keyboard"][0]
+        self.assertEqual([button["text"] for button in tabs], ["✓ 2160p", "1080p", "其他"])
+        self.assertEqual((await click(tabs[2]["callback_data"], user=2))["session"]["state"], "close")
+        self.assertNotIn("release_page", stored)
+        switched = (await click(tabs[2]["callback_data"]))["operation"]
+        self.assertEqual(switched["state"], "running")
+        self.assertTrue(switched["details"]["allow_running_callbacks"])
+        self.assertIn("① 3GB · 8K", switched["status_text"])
+        self.assertFalse(task.done())
+        await update(4)
+        self.assertEqual(len(stored["results"]), 3)
+        self.assertIn("中文标题 (2024) · 已查 4/5 站点", operation["status_text"])
+        self.assertEqual(operation["details"]["keyboard"][0][2]["text"], "✓ 其他")
+        preview = (await click(operation["details"]["keyboard"][1][0]["callback_data"]))["operation"]
+        self.assertIn(releases[1]["title"], preview["status_text"])
+        await asyncio.sleep(0)
+        self.assertTrue(task.cancelled())
+        stale = (await click(tabs[0]["callback_data"]))["operation"]
+        self.assertEqual(stale["stage"], "release_confirmation")
+        back = (await click(f"release_back:{plan_id}"))["operation"]
+        self.assertEqual(back["details"]["keyboard"][0][2]["text"], "✓ 其他")
+        self.assertIn("已停止查询其他站点", back["status_text"])
+        self.assertNotIn("选片源将停止搜索", back["status_text"])
+        switched = (await click(tabs[1]["callback_data"]))["operation"]
+        self.assertEqual(switched["state"], "awaiting_input")
+        self.assertIn("① 2GB", switched["status_text"])
+        self.assertEqual(self.search_queries, [])
+        self.assertEqual(self.host.calls, [])
 
     async def test_indexers_stream_independently_and_old_button_keeps_release(self):
         import time
@@ -1713,11 +1777,11 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertTrue(partial)
         self.assertIn(
-            "正在搜索：中文标题 (English Title)",
+            "中文标题 (2024) · 已查",
             partial[-1]["status_text"],
         )
         self.assertNotIn("Fast", partial[-1]["status_text"])
-        first_callback = partial[-1]["details"]["keyboard"][0][0][
+        first_callback = partial[-1]["details"]["keyboard"][1][0][
             "callback_data"
         ]
         first_release_id = first_callback.rsplit(":", 1)[-1]
@@ -1744,7 +1808,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             first_release_id,
             stored["release_by_id"],
         )
-        self.assertIn("中文标题 (English Title)", result["actions"][0]["text"])
+        self.assertIn("中文标题 (2024)", result["actions"][0]["text"])
         self.assertNotIn("Slow", result["actions"][0]["text"])
 
         await self.feature._submit_release(
@@ -2297,7 +2361,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.005)
 
         self.assertTrue(partial)
-        callback = partial[-1]["details"]["keyboard"][0][0][
+        callback = partial[-1]["details"]["keyboard"][1][0][
             "callback_data"
         ]
         release_id = callback.rsplit(":", 1)[-1]
@@ -2999,7 +3063,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Partial", str(
             stored["indexer_summary"]["down_indexers"]
         ))
-        self.assertIn("黑暗荣耀 (The Glory)", result["actions"][0]["text"])
+        self.assertIn("黑暗荣耀 (2022)", result["actions"][0]["text"])
 
     async def test_aggregate_whole_series_keeps_successful_variants(self):
         from telepiplex_search.adapters.prowlarr import ProwlarrRequestError
@@ -3045,7 +3109,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             ("The Glory Complete", "series"),
         ])
         self.assertEqual(len(stored["results"]), 1)
-        self.assertIn("黑暗荣耀 (The Glory)", result["actions"][0]["text"])
+        self.assertIn("黑暗荣耀 (2022)", result["actions"][0]["text"])
 
     async def test_release_preview_back_and_owner_checks_never_submit_download(self):
         from telepiplex_plugin_sdk import FeatureError
@@ -3079,7 +3143,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             "user_id": 1, "chat_id": 10,
         })
         await self.runtime.run("search-releases-")
-        release_callback = self.host.reports[-1]["details"]["keyboard"][0][0][
+        release_callback = self.host.reports[-1]["details"]["keyboard"][1][0][
             "callback_data"
         ]
         release_id = release_callback.rsplit(":", 1)[-1]
@@ -3255,10 +3319,10 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         ]
         self.assertEqual(
             [button["text"] for button in buttons],
-            ["①", "退出"],
+            ["✓ 1080p", "①", "退出"],
         )
         self.assertEqual(
-            buttons[0]["callback_data"],
+            buttons[1]["callback_data"],
             f"search:release:{plan_id}:{remaining_id}",
         )
         self.assertNotIn(
@@ -3343,7 +3407,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         owner = {"user_id": 1, "chat_id": 10}
         await self.feature.callback(dict(owner, payload=f"confirm:{plan_id}"))
         await self.runtime.run("search-releases-")
-        release = self.host.reports[-1]["details"]["keyboard"][0][0]["callback_data"].removeprefix("search:")
+        release = self.host.reports[-1]["details"]["keyboard"][1][0]["callback_data"].removeprefix("search:")
         await self.feature.callback(dict(owner, payload=release))
         submitted = await self.feature.callback(dict(owner, payload=release.replace("release:", "release_confirm:", 1)))
         await self.feature.operation_control({
@@ -3375,7 +3439,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             "user_id": 1, "chat_id": 10,
         })
         await self.runtime.run("search-releases-")
-        release_callback = self.host.reports[-1]["details"]["keyboard"][0][0][
+        release_callback = self.host.reports[-1]["details"]["keyboard"][1][0][
             "callback_data"
         ]
         submission = await self.feature.callback({
@@ -3419,7 +3483,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             "user_id": 1, "chat_id": 10,
         })
         await self.runtime.run("search-releases-")
-        release_callback = self.host.reports[-1]["details"]["keyboard"][0][0][
+        release_callback = self.host.reports[-1]["details"]["keyboard"][1][0][
             "callback_data"
         ]
         submission = await self.feature.callback({

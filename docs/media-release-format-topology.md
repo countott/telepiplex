@@ -1,8 +1,8 @@
 # Telepiplex 片源格式识别拓扑
 
-本说明对应 Search 2.11.1。识别对象是搜索结果中的资源命名信息，包括标题、同资源排序标题和 magnet 的显示名；它们是资源声明，不是对实际视频文件的检测结果。
+Search 和 Download 从资源名称读取明确标注的规格。搜索阶段先读片源标题，再核对同一条记录的排序标题、文件名和哈希相符的磁力链接显示名。通过筛选且种子哈希相同的其他站点记录也可以补充缺项。下载完成后，单个视频以已复核的文件名为准，资源目录名只补充相容信息。多视频目录只展示目录名标注。整个过程不探测音视频流。
 
-源码入口：`features/search/src/telepiplex_search/release_formats.py`。格式家族、正则、别名示例集中在声明式目录中。结果展示由 `release_report.py` 消费解析后的字段；展示与评分共用 `release_source_profile`，复用目录规则并检查 WEB/BD REMUX 的显式来源前缀。
+解析规则、合并逻辑和规格摘要位于 `sdk/src/telepiplex_plugin_sdk/release_formats.py`。Search 在 `release_report.py` 生成片源列表和确认详情。Download 复用同一套摘要。评分仍通过 `release_source_profile` 读取原始来源和 REMUX 标记。
 
 ## 数据路径
 
@@ -12,11 +12,11 @@ flowchart TD
     N --> C[声明式格式目录与声道语法]
     C --> V[分辨率 来源 编码 位深 动态范围 封装 帧率]
     C --> S[音频编码 声道 沉浸能力]
-    F[同资源排序标题或 magnet dn] --> P[独立解析]
+    F[同资源文件名、排序标题、磁力显示名或其他站点标题] --> P[独立解析]
     V --> M[按字段检查冲突并补缺]
     S --> M
     P --> M
-    M --> R[去重 规范标签 两行片源展示]
+    M --> R[分辨率分页 来源分组 单行规格]
     M --> U[缺失字段保持未知]
 ```
 
@@ -25,10 +25,10 @@ flowchart TD
 - “穷举”指对已声明的格式家族、别名、分隔符、组合和拒绝条件建立覆盖矩阵。资源名称是开放文本，无法承诺所有未来格式或随意拼写都能识别。
 - 同一复合标记只消费一次，避免 `DTS-HD MA` 同时显示为 `DTS-HD` 和 `DTS`，也避免 HE-AAC 配置退化成额外的 AAC 标签。
 - 只有显式证据才能提供声道、位深或 HDR。AAC、AC-4、TrueHD、Dual Audio、MKV、BT.2020、Main10 等标签不能互相推导能力。
-- `v2.0`、码率、帧率、编解码器编号和片名中的小数不能作为声道证据。声道布局数字求和用于紧凑层级，例如 `5.1 → 6ch`、`7.1.4 → 12ch`，不表示已经测得真实扬声器布局或对象数量。
+- `v2.0`、码率、帧率、编解码器编号和片名中的小数不能作为声道证据。多音轨比较时才对布局数字求和，界面保留 `5.1`、`7.1.4` 等原始布局。
 - 同资源补充信息只填缺失字段。分辨率、来源、编码、位深、动态范围、封装、帧率或已知声道矛盾时，拒绝该补充信息；先接受的补缺也参与后续冲突检查。
 - 兼容细化不算冲突：如 `DV` 补充兼容的 HDR10 层、HDR 细化为 HDR10+、AAC 细化为 HE-AAC。DTS-HD MA 与 DTS-HD HRA 等同层配置不能互相替换。标题明确列出的独立音轨仍全部保留。
-- 空缺字段保持未知；不根据文件体积、发布组、作品身份或下载后的另一个名称猜测参数。
+- 空缺字段保持未知。文件体积、发布组、目标路径和其他视频的名称都不能用来推断参数。
 
 ## 格式目录
 
@@ -54,7 +54,20 @@ flowchart TD
 
 ### 片源来源（source）
 
-解析器保留下面的标准来源标签。搜索结果中，`WEB-DL`、`WEBRip`、`WEBMux` 统一简写为 `WEB`，`BluRay` 简写为 `BD`。`REMUX` 只有在资源名称明确包含 WEB 或蓝光来源时才显示对应简写；单独的 `REMUX` 或 `UHDRemux` 不推断为蓝光来源。同资源补充名称仍须通过既有字段冲突检查。
+来源分组独立于评分。确认页保留原始来源。只标 WEB 的技术后缀归入流媒体，片名中的 Web 不参与归类。单独的 HEVC、AVC 无法区分重封与压制。
+
+| 列表分组 | 识别依据 |
+| --- | --- |
+| 蓝光重封、蓝光压制 | BD Remux、BluRay REMUX 归入重封。BDRip、BRRip、BluRay x264 或 x265 归入压制。 |
+| 流媒体、流媒体压制 | WEB-DL、WEB、WEBMux、WEB Remux 归入流媒体。WEBRip 归入流媒体压制。 |
+| DVD重封、DVD压制 | DVD Remux、DVDRip。 |
+| 蓝光原盘、DVD原盘 | BDMV、BD ISO 和 DVD ISO、VIDEO_TS。 |
+| 电视录制 | HDTV、UHDTV、TVRip、PDTV、SDTV、DSR。 |
+| 蓝光、DVD、重封装 | 仅标 BluRay 或 BD、DVD 或容量、REMUX 或 UHDRemux。 |
+| HD DVD、录像带、VCD | HD DVD、VHS、VCD 或 SVCD 及转制版本。 |
+| 预览版、工作样片、枪版、胶片转录 | Screener、Workprint、CAM 或 TS、Telecine 或 TC。文件扩展名 `.ts` 不作为枪版标志。 |
+| 其他来源、来源未明 | 已知但未单列的来源、无法确定来源的片源。 |
+| 超分 | 仅在明确标注 Upscale、Upscaled、AI Upscale 或超分时单列于本页最后。 |
 
 评分使用来源层级 `BluRay` / `BDRip` / `WEB`。`BDRip`、`BRRip` 等派生来源与 BluRay 分开，标题同时包含 BluRay 和 BDRip 时取 BDRip，不重复加两档分。`Remux` 的配置分只在已知蓝光来源上生效，WEB REMUX 只取 WEB 来源分，来源不明的 REMUX 不获得蓝光分。其余评分关键词仍按标题匹配；来源分与作品版本、分辨率、音轨、站点和做种、体积分共同参与总分。
 
@@ -221,11 +234,11 @@ flowchart TD
 
 | 写法 | 范围与解释 |
 | --- | --- |
-| 显式数量 | `1CH`–`32CH`，以及 `channel/channels/声道/聲道` 后缀；`2CH → 2ch立体`，`6CH → 6ch环绕`。 |
+| 显式数量 | `1CH`–`32CH`，以及 `channel/channels/声道/聲道` 后缀。例如 `2CH → 2声道`，`6CH → 6声道`。 |
 | 布局 | `主声道.LFE[.高度声道]`；主声道 1–22、LFE 0–2、高度 0–8，总数按显式数字求和。覆盖 `1.0`、`2.0`、`2.1`、`3.0`、`3.1`、`4.0`、`4.1`、`5.0`、`5.1`、`6.0`、`6.1`、`7.0`、`7.1`、`22.2` 及高度组合。 |
 | 紧凑布局 | 紧跟已识别音频编码的 `10/20/21/30/31/40/41/50/51/60/61/70/71`，如 `DD51 → 6ch`；孤立整数不采用此解释。 |
-| 高度示例 | `3.1.2 → 6ch`、`5.1.2 → 8ch`、`5.1.4 → 10ch`、`7.1.2 → 10ch`、`7.1.4 → 12ch`、`9.1.6 → 16ch`。 |
-| 多轨 | 同一资源有多个明确布局时，紧凑层级使用最大的显式总声道数；保留独立音频编码标签。 |
+| 高度布局的内部比较值 | `3.1.2 → 6ch`、`5.1.2 → 8ch`、`5.1.4 → 10ch`、`7.1.2 → 10ch`、`7.1.4 → 12ch`、`9.1.6 → 16ch`。 |
+| 多轨 | 优先选择已标注声道数最多的音轨，声道数相同时按无损、高码、有损的顺序选择。声道数与档次取自同一条音轨。 |
 
 布局需要技术后缀、相邻音频标记、明确声道后缀或纯布局文本等证据。先遮蔽编码名称和带单位的数值，再解析声道，防止 `AC3.5.1`、`DTS96/24.5.1` 被数字交叠吞掉，也防止 `7.1.3.0Mbps` 把码率数字吃成高度声道。
 
@@ -255,15 +268,19 @@ flowchart TD
 - 编码家族参照 [Matroska codec mappings](https://www.matroska.org/technical/codec_specs.html)。
 - 显式像素位深与声道布局参照 FFmpeg 的 [pixel formats](https://github.com/FFmpeg/FFmpeg/blob/master/libavutil/pixfmt.h) 和 [channel layouts](https://github.com/FFmpeg/FFmpeg/blob/master/libavutil/channel_layout.c)。
 - JOC 与 AC-4 的沉浸条件参照 Dolby 的 [DD+ JOC](https://professionalsupport.dolby.com/s/article/What-is-Dolby-Digital-Plus-JOC-Joint-Object-Coding) 和 [AC-4 Atmos detection](https://webapi.streaming.dolby.com/v0_9/help_files/topics/atmos_in_ac4__1.html)。
+- DTS 系列的压缩类型见 [Sony 的 DTS 格式说明](https://www.sony.com/electronics/support/articles/00025115)。
 - 上游资料用于核对格式语义，不引入按来源默认分辨率、按容器默认编码等推断。
 
 
 ## 展示约定
 
-规格顺序为：分辨率 → 来源 → 动态范围 → 视频编码 → 位深 → 封装 → 帧率 → 版本 → 音频编码 → 声道/沉浸层级。没有提供的可选字段不占位置；声道未知仍显示 `?ch`，已知沉浸但声道未知显示 `?ch沉浸`。每个片源保持两行，第二行继续显示大小和活跃状态。
+列表首行显示中文片名、年份和站点进度。分辨率页依次为 2160p、1080p、其他，跳过空页。8K 保留在“其他”，分辨率本身不代表超分。每页按现有评分选取最多 `result_limit` 条不同版本，再按来源分组。每条只出现一次，组内按评分顺序排列，编号与按钮共用同一份排序结果。
 
-格式目录扩展只影响规格识别与展示，不改变搜索排序、下载链接、资源按钮身份、作品元数据合同或 Rename 的文件操作。
+- 单行示例为 `① 64.9GB · DV HDR10 · 10bit · 7.1无损`。仅“其他”页在大小后补充分辨率。确认页和下载完成消息使用 `8K`、`4K`、`FHD`、`HD`、`SD` 等简写，1440p 和 1080i 保留扫描标记。
+- 同时标注 DV 和 HDR 时用空格连接，如 `DV HDR10+`。位深另用中点分隔。YUV 4:4:4 描述色度采样，只有 `yuv444p10le` 等明确的位深标记才能提供 10bit。
+- 多音轨先比较声道数，再比较档次。普通 DTS 5.1 显示 `5.1有损`，DTS-HD 或 DTS-HD HRA 7.1 显示 `7.1高码`，DTS-HD MA 或 TrueHD 7.1 显示 `7.1无损`。高码是格式档次，实际码率未经测量。仅有 `6CH` 时保留为 `6声道`。
+- 确认页保留站点原始标题和下载目录，另列来源、规格、站点、文件数与发布日期。做种数大于零显示活种，零做种且有人下载显示疑似死种，其余零做种显示死种。站点未提供做种数时显示做种情况未知。
 
 ## 验证
 
-别名和分隔符遍历测试保存在 `features/search/tests/test_release_formats.py`；独立书写预期值的实际展示组合矩阵保存在 `test_release_format_matrix.py`；已有 `test_release_report.py` 验证历史日志案例与展示合同。实际测试结果、命令和文件清单见 [本次交付](../archive/audits/2026-11-02-format-topology.md)。
+别名和分隔符遍历测试见 `features/search/tests/test_release_formats.py`。组合矩阵见 `test_release_format_matrix.py`。历史日志案例、分组和编号映射见 `test_release_report.py`，跨页回调与增量搜索见 `test_feature_service.py`。

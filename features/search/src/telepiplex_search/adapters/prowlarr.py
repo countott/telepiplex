@@ -13,6 +13,7 @@ from urllib.parse import quote, urljoin, urlparse
 import requests
 
 from ..context import runtime_context
+from ..release_identity import alternate_titles
 
 
 DEFAULT_PROWLARR_SEARCH_TIMEOUT = 200
@@ -165,17 +166,17 @@ def _magnet_from_item_fields(item: dict) -> str:
 def _normalize_result(item):
     magnet_url = _magnet_from_item_fields(item)
     download_url = magnet_url or item.get("downloadUrl") or item.get("download_url") or ""
-    return {
+    result = {
         "title": item.get("title") or "",
         "download_url": download_url,
         "magnet_url": magnet_url,
         "size": item.get("size") or 0,
-        "seeders": item.get("seeders") or 0,
+        "seeders": item.get("seeders"),
         "leechers": item.get("leechers"),
         "grabs": item.get("grabs"),
         "files": item.get("files"),
         "age_minutes": item.get("ageMinutes"),
-        "sort_title": item.get("sortTitle") or item.get("title") or "",
+        "sort_title": item.get("sortTitle") or item.get("sort_title") or item.get("title") or "",
         "categories": item.get("categories") or [],
         "indexer_id": item.get("indexerId"),
         "guid": item.get("guid") or "",
@@ -184,6 +185,12 @@ def _normalize_result(item):
         "protocol": item.get("protocol") or "",
         "info_url": item.get("guidUrl") or item.get("infoUrl") or item.get("info_url") or "",
     }
+    # An infoHash-derived link uses the short indexer title. Retain any
+    # fuller name on the original downloadUrl without changing submission.
+    extra = [name for name in alternate_titles(item, link=download_url) if name != result["sort_title"]]
+    if extra:
+        result["_spec_titles"] = extra
+    return result
 
 
 def search_prowlarr(

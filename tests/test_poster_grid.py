@@ -1,5 +1,7 @@
+import asyncio
 import hashlib
 from io import BytesIO
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
@@ -41,6 +43,31 @@ def jpeg_payload() -> bytes:
 
 
 class PosterGridTest(unittest.TestCase):
+    def test_optional_cache_encoding_failure_keeps_the_candidate_grid(self):
+        url = "https://img.example/uncached-grid.jpg"
+        with patch.object(poster_grid, "urlopen", return_value=ImageResponse(jpeg_payload(), url)), \
+                patch.object(poster_grid, "_identity_jpeg", side_effect=OSError("encode failed")):
+            image = build_poster_grid([{"number": 1, "poster_url": url}])
+            self.assertEqual(Image.open(image).format, "JPEG")
+        self.assertIsNone(poster_grid.cached_identity_poster(url))
+
+    def test_confirmed_edit_reuses_only_the_selected_uncropped_image_until_expiry(self):
+        from app.handlers.interaction_handler import _segment_photo_media
+
+        url = "https://img.example/selected-grid.jpg"
+        record = SimpleNamespace(status_text="所选作品", details={"identity_confirmed": True, "photo_url": url})
+        with patch.object(poster_grid, "urlopen", return_value=ImageResponse(jpeg_payload(), url)) as fetch:
+            build_poster_grid([{"number": 1, "title": "无图"}, {"number": 2, "poster_url": url}])
+            first = asyncio.run(_segment_photo_media(record))
+            self.assertEqual(Image.open(first).size, (32, 48))
+            first.close()
+            second = poster_grid.build_identity_poster("所选作品", url)
+            self.assertEqual(Image.open(second).size, (32, 48))
+            fetch.assert_called_once()
+        self.assertIsNone(poster_grid.cached_identity_poster(url + "?different"))
+        with patch.object(poster_grid.time, "monotonic", return_value=float("inf")):
+            self.assertIsNone(poster_grid.cached_identity_poster(url))
+
     def test_identity_poster_upload_has_no_candidate_number_or_strip(self):
         with patch.object(poster_grid, "urlopen", return_value=ImageResponse(
             jpeg_payload(), "https://img.example/selected.jpg",

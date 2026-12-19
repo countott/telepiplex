@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import unicodedata
+from urllib.parse import urlsplit
 
 
 _PROVIDER_LABELS = {
@@ -20,6 +22,45 @@ _MISSING = object()
 
 def _text(value) -> str:
     return " ".join(str(value or "").replace("\xa0", " ").split())
+
+
+def country_labels(values) -> list[str]:
+    """Unresolved Wikidata IDs belong to the evidence, not the card."""
+    if isinstance(values, str):
+        values = [values]
+    return list(dict.fromkeys(
+        label for value in values or ()
+        if (label := _text(value)) and not re.fullmatch(r"Q[0-9]+", label, re.I)
+    ))
+
+
+def _poster_url(value) -> str:
+    url = _text(value)
+    if not url.startswith("https://") or len(url) > 2048 or " " in url:
+        return ""
+    try:
+        parts = urlsplit(url)
+        return url if parts.hostname and parts.username is None else ""
+    except ValueError:
+        return ""
+
+
+def retain_candidate_presentation(preview: dict, selected: dict) -> None:
+    """Carry only this candidate's presentation across an exact source read."""
+    original = (preview.get("media_metadata") or {}).get("identity") or {}
+    identity = (selected.get("media_metadata") or {}).get("identity") or {}
+    # Localized regions are display hints only. Naming still uses the exact facts.
+    regions = country_labels(original.get("countries")) or country_labels(preview.get("display_countries"))
+    if regions:
+        selected["display_countries"] = regions
+    poster = _poster_url(preview.get("poster_url")) or _poster_url(original.get("poster_url"))
+    exact = _poster_url(identity.get("poster_url")) or _poster_url(selected.get("poster_url"))
+    source = _text(original.get("poster_source")).casefold()
+    priority = {"tmdb": 0, "douban": 1, "tvdb": 2, "wikipedia": 3, "wikidata": 4}
+    exact_source = _text(identity.get("poster_source")).casefold()
+    if poster and (not exact or priority.get(source, 5) <= priority.get(exact_source, 5)):
+        identity.update(poster_url=poster, poster_source=source)
+        selected["poster_url"] = poster
 
 
 def _normalized(value) -> str:
@@ -98,7 +139,7 @@ def _providers(contract: dict) -> list[str]:
     return providers
 
 
-def build_identity_presentation(contract: dict) -> dict:
+def build_identity_presentation(contract: dict, candidate: dict | None = None) -> dict:
     contract = contract if isinstance(contract, dict) else {}
     identity = contract.get("identity") or {}
     title = _title(identity)
@@ -108,12 +149,10 @@ def build_identity_presentation(contract: dict) -> dict:
         or identity.get("content_kind")
     ).casefold()
     media_label = "电影" if media_type == "movie" else "剧集"
-    countries = [
-        _text(item)
-        for item in identity.get("countries") or ()
-        if _text(item)
-    ]
-    country_label = "、".join(dict.fromkeys(countries))
+    countries = country_labels(identity.get("countries")) or country_labels(
+        (candidate or {}).get("display_countries")
+    )
+    country_label = "、".join(countries)
     provider_values = _providers(contract)
     provider_label = "、".join(
         _PROVIDER_LABELS.get(item, item)
@@ -144,9 +183,7 @@ def build_identity_presentation(contract: dict) -> dict:
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")).hexdigest()[:24]
-    photo_url = _text(identity.get("poster_url"))
-    if not photo_url.startswith("https://"):
-        photo_url = ""
+    photo_url = _poster_url(identity.get("poster_url")) or _poster_url((candidate or {}).get("poster_url"))
     return {
         "title": title,
         "title_status": (

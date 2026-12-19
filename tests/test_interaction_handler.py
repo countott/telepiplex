@@ -297,6 +297,39 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
                 assert secret not in logger.session.human_path.read_text(encoding="utf-8")
                 assert getattr(update.effective_message, field) == secret
 
+    def test_release_headings_use_utf16_positions_and_keep_untrusted_titles_plain(self):
+        from app.handlers.interaction_handler import _segment_text_styles
+
+        title = "🐈 <b>电影</b> (2026)"
+        text = title + " · 已查 2/2 站点\n\n💿 蓝光重封\n① 35GB"
+        styles = _segment_text_styles(text, {"bold_prefixes": [title, "💿 蓝光重封"]})
+        self.assertEqual(set(styles), {"entities"})
+        encoded = text.encode("utf-16-le")
+        self.assertEqual([
+            encoded[2 * e.offset:2 * (e.offset + e.length)].decode("utf-16-le")
+            for e in styles["entities"] if e.type == "bold"
+        ], [title, "💿 蓝光重封"])
+        self.assertEqual(_segment_text_styles(text, {}), {})
+
+    def test_only_release_confirmation_accepts_site_links_without_credentials(self):
+        from app.handlers.interaction_handler import operation_markup
+
+        urls = ("https://site.example/item/1", "https://site.example/?apikey=private",
+                "https://user@site.example", "https://site.example:invalid", "tg://another",
+                "https://site.example/?passkey=private")
+        router = Mock()
+        router.plugin_route.return_value = SimpleNamespace(
+            plugin_id="search", manifest=SimpleNamespace(callbacks=("search",)),
+        )
+        for revision, stage in enumerate(("release_selection", "release_confirmation"), 1):
+            record = self.coordinator.report("search", self.report(
+                revision=revision, state="awaiting_input", stage=stage, control="exit",
+                details={"keyboard": [[{"text": "查看站点详情", "url": url} for url in urls]]},
+            ))
+            rows = operation_markup(record, router).inline_keyboard
+            links = [button.url for row in rows for button in row if button.url]
+            self.assertEqual(links, [urls[0]] if stage == "release_confirmation" else [])
+
     def test_terminal_control_dedup_keeps_navigation_duplicates(self):
         from app.handlers.interaction_handler import operation_markup
 

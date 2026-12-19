@@ -22,7 +22,7 @@ from telepiplex_plugin_sdk.operation_cache import OperationCache
 
 from .bundled import CHUNK_BYTES, existing_subtitle, inspect_bundled
 from .engine import CaptionEngine
-from .interaction import metadata_choice_view, result_label, result_page_view, result_summary
+from .interaction import caption_reply_hint, metadata_choice_view, result_label, result_page_view, result_summary
 from .metadata import make_query, metadata_query, original_language, same_work, scan_groups, scan_probe, video_items
 from .store import CaptionStore
 
@@ -240,7 +240,7 @@ class CaptionFeature:
         if match := re.fullmatch(rf"results\s+({_TASK_CODE})(?:\s+([1-9][0-9]{{0,4}}))?", args):
             return await self._results(request, match[1], int(match[2] or 1))
         if re.match(r"(?:results|resume)(?:\s|$)", args):
-            return _response("请从原对话复制 12 或 16 位任务码。\n/caption results <任务码> [页码]\n/caption resume <任务码>")
+            return _response("请用 /caption 回复原对话中的结果消息。旧消息请复制其中的完整命令。")
         if not args or args == "scan":
             return self._start(request, "menu", "")
         if args.startswith("scan") and args[4:5].isspace():
@@ -266,7 +266,7 @@ class CaptionFeature:
         else:
             result = await asyncio.to_thread(self.store.result_page, token, (chat_id, user_id), page)
         if not result.get("rows"):
-            return _response("本页没有可查看的字幕记录，请核对原会话、任务码和页码。")
+            return _response("本页没有可查看的字幕记录。请回到原对话，从结果消息重新查看。")
         text, keyboard = result_page_view(token, page, result)
         return _response(text, keyboard=keyboard, edit=edit)
 
@@ -397,7 +397,7 @@ class CaptionFeature:
                     "invalid_cursor": "找不到原任务，请在原对话重试或重新扫描。",
                     "media_changed": "视频已变化或缺失，未写入字幕。请重新扫描。",
                     "media_not_found": "找不到整理后的目录，请核对目录并重新扫描。",
-                }.get(reason, "未写入字幕，请稍后用原任务码重试。")
+                }.get(reason, "未写入字幕，请稍后从原任务的结果消息重试。")
             else:
                 text = "字幕未补齐。" + (resume or "请稍后再试。")
             await self._report(operation, state="failed", stage="failed", control="", status_text=text,
@@ -527,7 +527,8 @@ class CaptionFeature:
             if changed:
                 await asyncio.to_thread(self.store.save_rows, operation["operation_id"], "result", 0, excluded)
                 text = f"{len(changed)} 个文件已变化或缺失，请重新扫描。"
-                text += f"\n明细 /caption results {operation['operation_id'][:12]}"
+                operation["caption_action"] = "results"
+                text += "\n" + caption_reply_hint("results")
             else:
                 text = "无需再补字幕。"
             await self._report(operation, state="failed" if changed else "completed",
@@ -892,12 +893,13 @@ class CaptionFeature:
             result["can_resume"] = can_resume
         # The details view already offers a resume button for unfinished batches.
         if len(rows) > 1 and not all(row.get("status") == "skipped" for row in rows):
-            link = "查看并继续" if result.get("can_resume") else "明细"
-            text += f"\n{link} /caption results {token}"
+            operation["caption_action"] = "results"
         elif result.get("can_resume"):
-            text += f"\n继续 /caption resume {token}"
+            operation["caption_action"] = "resume"
         elif rows and rows[0].get("reason") == "media_changed":
-            text += f"\n明细 /caption results {token}"
+            operation["caption_action"] = "results"
+        if action := operation.get("caption_action"):
+            text += "\n" + caption_reply_hint(action)
 
         review = (operation.get("inventory") or {}).get("review", [])
         if review:
@@ -1137,7 +1139,8 @@ class CaptionFeature:
             if not remaining and all(row["status"] == "completed" for row in rows):
                 return ""
             note = f"\n{remaining} 个视频未处理。" if remaining else ""
-            return note + f"\n继续 /caption resume {operation['operation_id'][:12]}"
+            operation["caption_action"] = "resume"
+            return note + "\n" + caption_reply_hint("resume")
         return ""
 
     async def operation_snapshot(self, request):
@@ -1163,6 +1166,8 @@ class CaptionFeature:
 
     def _change(self, operation, **changes):
         operation.update(changes)
+        if operation["state"] in TERMINAL and (action := operation.pop("caption_action", None)):
+            operation["details"]["caption_reply"] = [action, operation["operation_id"][:12]]
         operation["revision"] += 1
         self.store.save(operation)
 

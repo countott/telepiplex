@@ -107,6 +107,11 @@ def result_page_view(token, page, result):
     return "\n".join(lines), keyboard
 
 
+def caption_reply_hint(action):
+    label = "继续补字幕" if action == "resume" else "查看字幕明细"
+    return f"用 /caption 回复这条消息，{label}。"
+
+
 def _countries(value: object) -> str:
     values = [value] if isinstance(value, str) else value
     if not isinstance(values, (list, tuple)):

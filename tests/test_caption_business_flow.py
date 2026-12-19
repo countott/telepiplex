@@ -133,6 +133,7 @@ class BundledMemory115(SubtitleMemory115):
 @pytest.mark.parametrize("language,extension,bundled", [
     ("chi", "srt", "transient"),
     ("chi", "srt", "retry"),
+    ("chi", "srt", "unknown_language"),
     ("chi", "ass", "direct"), ("chi", "ass", "choice"), ("chi", "ass", None), ("cht", "srt", None), ("chi", "ass", "movie"), ("chi", "ass", "series"),
 ])
 def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, monkeypatch, language, extension, bundled):
@@ -179,7 +180,7 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
         provider = SyntheticProvider()
         harness = host_fixture.OperationPipelineEndToEndTest()
         await harness.asyncSetUp()
-        storage = BundledMemory115(expected_content, series) if bundled and bundled not in {"retry", "transient"} else SubtitleMemory115()
+        storage = BundledMemory115(expected_content, series) if bundled and bundled not in {"retry", "transient", "unknown_language"} else SubtitleMemory115()
         storage.choice = bundled == "choice"
         features, clients = {}, {}
         names = ("search", "download", "rename", "caption")
@@ -197,6 +198,8 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
         async def resolve(request):
             assert request["method"] == "resolve_metadata"
             metadata_calls.append(deepcopy(request["payload"]))
+            if bundled == "unknown_language":
+                return {"status": "resolved", "media_metadata": deepcopy(contract), "subtitle_context": {"imdb_id": "tt0116282"}}
             return {"status": "resolved", "media_metadata": deepcopy(contract), "subtitle_context": {"original_language": "en", "imdb_id": "tt0116282"}}
 
         message_ids = iter(range(300, 2000))
@@ -258,7 +261,7 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
                     "link": "magnet:?xt=urn:btih:" + "b" * 40,
                     "selected_path": "/Movies", "chat_id": 10, "user_id": 1,
                     **({"media_metadata": contract} if bundled != "direct" else {}),
-                    **({"subtitle_context": {"original_language": "en"}} if bundled and bundled != "direct" else {}),
+                    **({"subtitle_context": {"original_language": "en"}} if bundled and bundled not in {"direct", "unknown_language"} else {}),
                 }, deadline=20, idempotency_key="caption-e2e-download")
                 if storage.choice:
                     async with asyncio.timeout(5):
@@ -293,14 +296,55 @@ def test_caption_download_then_rename_and_standalone_across_host_rpc(tmp_path, m
                     assert "沿用包内字幕 2 份" in renamed["result"]["terminal_operation_report"]["status_text"]
                     return
                 canonical = f"/Movies/冰血暴 (1996) ⋯ Fargo/Fargo.{language}.{extension}"
-                if bundled == "retry":
+                if bundled in {"retry", "unknown_language"}:
                     # No timeout, just a normal miss. Resume must target the organized video.
                     from app.handlers import plugin_handler
                     result = renamed["result"]["event_payload"]["caption_result"]
                     token = result["resume"]
                     assert len(token) == 16 and token == result["results_id"]
                     assert "pending" not in result and not upload_chunks and canonical not in storage.nodes
-                    assert f"/caption resume {token}" in renamed["result"]["terminal_operation_report"]["status_text"]
+                    terminal = renamed["result"]["terminal_operation_report"]
+                    assert "用 /caption 回复这条消息，继续补字幕" in terminal["status_text"]
+                    assert token not in terminal["status_text"]
+                    result_id = next(call.kwargs["message_id"] for call in bot.edit_message_text.call_args_list
+                                     if call.kwargs.get("text") == terminal["status_text"])
+                    reply = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_chat=SimpleNamespace(id=10),
+                        effective_message=SimpleNamespace(reply_to_message=SimpleNamespace(message_id=result_id)))
+                    assert plugin_handler._caption_reply_args(reply, harness.coordinator) == ["resume", token]
+                    reply.effective_user.id = 2
+                    assert not plugin_handler._caption_reply_args(reply, harness.coordinator)
+                    if bundled == "unknown_language":
+                        assert "原声语言未确认，暂未查找字幕。" in terminal["status_text"]
+                        assert not provider.queries
+                        reply.effective_user.id = 1
+                        reply.effective_message.text = "/caption"
+                        reply.effective_message.reply_text = AsyncMock()
+                        reply.callback_query = None
+                        reply.update_id = 204
+                        context = SimpleNamespace(application=app, user_data={})
+                        with patch.object(plugin_handler.init, "check_user", return_value=True):
+                            await interaction_handler.operation_gate(reply, context)
+                            await plugin_handler.dynamic_command_gateway(reply, context)
+                        await drain("caption")
+                        active = harness.coordinator.active(10, 1)
+                        assert active.stage == "inventory_confirmation" and active.details["total"] == 1
+                        assert not provider.queries
+                        for expected in ("inventory_confirmation", "original_language"):
+                            active = harness.coordinator.active(10, 1)
+                            assert active.stage == expected
+                            segment = harness.coordinator.get_active_segment(active.operation_id)
+                            markup = interaction_handler.operation_markup(active, harness.router, segment=segment)
+                            reply.update_id += 1
+                            reply.effective_message = SimpleNamespace(message_id=segment.message_id)
+                            reply.callback_query = SimpleNamespace(data=markup.inline_keyboard[0][0].callback_data,
+                                                                  message=reply.effective_message, answer=AsyncMock())
+                            with patch.object(plugin_handler.init, "check_user", return_value=True):
+                                await interaction_handler.operation_gate(reply, context)
+                                await plugin_handler.dynamic_callback_gateway(reply, context)
+                            await drain("caption")
+                        assert canonical in storage.nodes and len(storage.added) == 1
+                        assert len(provider.queries) == 1 and provider.queries[0].video_path.endswith("/Fargo.mkv")
+                        return
                     response = await clients["caption"].request("command.dispatch", {
                         "command": "caption", "args": ["results", token], "chat_id": 10, "user_id": 1,
                     }, deadline=10)

@@ -137,7 +137,9 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.feature.bind_runtime(self.runtime)
         self.assertIsNone(self.feature.store.resume(token, (10,2)))
         self.assertEqual(len(self.feature.store.resume(token, (10,1))[1]), 73)
-        self.assertIn(token, self.feature.store.get(op["operation_id"])["status_text"])
+        recovered = self.feature.store.get(op["operation_id"])
+        self.assertNotIn(token, recovered["status_text"])
+        self.assertEqual(recovered["details"]["caption_reply"], ["resume", token])
         # Lose the final acknowledgement. Its durable intent must still be reconciled.
         with sqlite3.connect(self.feature.store.path) as db:
             db.execute("DELETE FROM file_rows WHERE kind='result' AND position=72")
@@ -222,7 +224,7 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.host.call_capability.assert_not_awaited()
         interrupted = await self.run_command(["resume", token])
         self.assertEqual(interrupted["details"]["reason"], "inventory_incomplete")
-        self.assertIn("原任务码", interrupted["status_text"])
+        self.assertIn("原任务的结果消息", interrupted["status_text"])
         self.assertNotIn("inventory", interrupted)
         self.assertFalse(self.engine.queries)
 
@@ -313,8 +315,9 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         await op["task"]
         self.assertEqual([q.video_path for q in self.engine.queries], [items[2]["path"]])
         self.assertEqual([row["status"] for row in op["result"]["results"]], ["completed", "skipped", "skipped"])
-        self.assertEqual(op["status_text"].count(op["operation_id"][:12]), 1)
-        self.assertIn("查看并继续 /caption results", op["status_text"])
+        self.assertNotIn(op["operation_id"][:12], op["status_text"])
+        self.assertIn("用 /caption 回复这条消息，查看字幕明细", op["status_text"])
+        self.assertEqual(op["details"]["caption_reply"], ["results", op["operation_id"][:12]])
         token = op["operation_id"][:12]
         reply = await self.feature.command({**self.owner, "args": ["results", token]})
         action = reply["actions"][0]
@@ -351,7 +354,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.engine.queries)
         op["session"]["expires"] = 0
         await self.feature.message({**self.owner, "text": "1"})
-        self.assertIn("/caption resume", op["status_text"])
+        self.assertIn("用 /caption 回复这条消息，继续补字幕", op["status_text"])
+        self.assertEqual(op["details"]["caption_reply"], ["resume", op["operation_id"][:12]])
         self.assertEqual([r["status"] for r in self.feature.store.page(op["operation_id"][:12], (10, 1), 1)],
                          ["skipped", "pending"])
 
@@ -378,7 +382,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         await self.feature.operation_control({**self.owner, "operation_id": op["operation_id"], "action": "exit"})
         self.assertIn("已保留 2 份新字幕。", op["status_text"])
         self.assertIn("2 个视频未处理。", op["status_text"])
-        self.assertEqual(op["status_text"].count("/caption resume"), 1)
+        self.assertEqual(op["status_text"].count("/caption"), 1)
+        self.assertEqual(op["details"]["caption_reply"], ["resume", op["operation_id"][:12]])
         result = self.feature.store.result_page(op["operation_id"][:12], (10, 1), 1)
         self.assertEqual([(r["video_path"], r["status"]) for r in result["rows"]], [
             (rows[0]["path"], "pending"), (rows[2]["path"], "pending"),
@@ -453,7 +458,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         await self.feature.callback({**self.owner, "payload": button["callback_data"].split(":", 1)[1]})
         await op["task"]
         self.assertIn("已跳过全部 100 个视频", op["status_text"])
-        self.assertIn("/caption resume", op["status_text"])
+        self.assertIn("用 /caption 回复这条消息，继续补字幕", op["status_text"])
+        self.assertEqual(op["details"]["caption_reply"], ["resume", op["operation_id"][:12]])
         self.assertFalse(any("正在补齐外挂字幕" in r["status_text"] for r in self.host.reports))
         self.assertFalse(self.engine.queries or self.host.chunks)
         self.assertEqual(len(self.feature.store.page(op["operation_id"][:12], (10, 1), 10)), 10)
@@ -622,7 +628,8 @@ class ServiceTest(unittest.IsolatedAsyncioTestCase):
         changed_op = await self.run_command(["resume", token])
         self.assertEqual(changed_op["stage"], "media_changed")
         self.assertNotIn("keyboard", changed_op["details"])
-        self.assertIn("/caption results", changed_op["status_text"])
+        self.assertIn("查看字幕明细", changed_op["status_text"])
+        self.assertEqual(changed_op["details"]["caption_reply"], ["results", changed_op["operation_id"][:12]])
         self.host.pages = [dict(page, media=[video], changed=[video["path"], *changed[:1]])]
         malformed = await self.run_command(["resume", token])
         self.assertEqual(malformed["details"]["reason"], "inventory_incomplete")

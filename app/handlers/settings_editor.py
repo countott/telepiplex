@@ -31,7 +31,7 @@ FIELD_LABELS = {
     'minimum_video_size_mib':'最小视频体积（MiB）','source_profile':'字幕来源方案',
     'languages':'语言顺序','indexer_ids':'启用站点 ID','first_wave_indexer_ids':'优先站点 ID',
     'indexer_timeout':'单个站点超时（秒）','status_timeout':'站点状态查询超时（秒）',
-    'wave_delay':'分批搜索间隔（秒）','result_limit':'最多显示的片源数',
+    'wave_delay':'分批搜索间隔（秒）','result_limit':'每个分辨率页最多显示的片源数',
     'min_interval':'最短请求间隔（秒）','max_queries':'最多查询次数',
     'rate_limit_cooldown':'限流后等待时间（秒）','cache_ttl':'缓存时间（秒）',
     'max_concurrency':'同时请求数上限','circuit_breaker_failures':'连续失败几次后暂停',
