@@ -100,7 +100,7 @@ docker logs -f telepiplex
 
 可以先填写主配置，再安装模块。也可以发送 `/config` 选择公共配置或模块设置，确认后保存到同一份主配置。
 
-请先升级 Host 至 3.16.1，再更新对应插件。Download、Search、Rename 和 Caption 的普通设置由 Host 直接打开。`/search_config`、`/rename_config` 和 `/caption_config` 保留为快捷入口。115 授权由 Download 执行，Sync 保留原入口。
+请先升级 Host 至 3.17.0，再更新对应插件。Download、Search、Rename 和 Caption 的普通设置由 Host 直接打开。`/search_config`、`/rename_config` 和 `/caption_config` 保留为快捷入口。115 授权由 Download 执行，Sync 保留原入口。
 
 进入普通配置分组后，可以连续修改多个字段。面板会标出“待保存”，显示修改摘要并隐藏敏感值。点字段可修改或撤销本项。点“确认保存”统一校验并写入，点“取消全部修改”或发送 `/q` 放弃整组。校验失败可继续修正。若其他操作改了同一字段，请重新打开分组核对。
 
@@ -308,21 +308,21 @@ Host API 1.11 支持公共配置导航、路径语义和按包声明的超时范
 
 | 组件 | 版本 |
 | --- | --- |
-| Host | `3.16.1` |
-| SDK | `2.7.0` |
-| `download` | `2.10.1` |
-| `search` | `2.17.1` |
-| `rename` | `2.12.1` |
+| Host | `3.17.0` |
+| SDK | `2.8.0` |
+| `download` | `2.11.0` |
+| `search` | `2.18.0` |
+| `rename` | `2.12.2` |
 | `sync` | `2.2.2` |
-| `caption` | `1.12.1` |
+| `caption` | `1.12.2` |
 
-本轮更新精简了 Telegram 搜索、确认和任务结果。整理完成后直接显示文件位置，有遗漏时再提示如何处理。
+确认作品时可选择剪辑版本。片源按分辨率和来源分组，文件大小后显示画幅。下载完成后，消息会注明规格来自文件名还是目录名。用 `/caption` 回复字幕结果即可查看明细或继续处理。
 
-Host 保留剧集整理后 60 秒有效的静态选择卡。建议在没有运行中任务时依次更新 Host、Search、Caption、Download、Rename 和 Sync。Rename 会将保留的包内字幕和视频一起规范命名，只为缺字幕的视频发起外部检索。关闭自动补字幕仍会检查包内字幕。
+Host 保留剧集整理后 60 秒有效的静态选择卡。建议在没有运行中任务时依次更新 Host、Search、Caption、Download 和 Rename。Sync 保持 2.2.2。Rename 会将保留的包内字幕和视频一起规范命名，只为缺字幕的视频发起外部检索。关闭自动补字幕仍会检查包内字幕。
 
-Host 3.16.1 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
+Host 3.17.0 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
 
-新包要求 Host API 1.11，随包提供 SDK 2.7.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
+新包要求 Host API 1.11，随包提供 SDK 2.8.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
 
 `main` 是 Core/Host 与五个 Feature 的有效源码分支。Host 使用 `telepiplex-v<semver>` tag，发布前验证提交已包含在远端 `main`；正式流水线生成 `ghcr.io/<owner>/telepiplex:<semver>` 与 `latest` 镜像，创建标题为 `Telepiplex <semver>` 的 GitHub Release 并强制设为 **Latest**。普通 `main` push 不更新正式镜像或 Latest 入口。
 
