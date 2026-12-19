@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from .anchored_candidate import AnchoredCandidate
+from .edition_evidence import merge_edition_options
 from .entity_graph import CandidateEntity, EvidenceFact, normalize_title
 from .prowlarr_query import build_prowlarr_query_chain
 from .series_topology import (
@@ -1050,6 +1051,9 @@ def build_media_metadata_v1(
         "items": inventory,
         "evidence": {
             "anchor_fact_id": candidate.anchor_fact_id,
+            "edition_options": merge_edition_options(*(
+                fact.edition_options for fact in primary_facts
+            )),
             "source_links": [
                 link.to_dict() for link in candidate.source_links
             ],

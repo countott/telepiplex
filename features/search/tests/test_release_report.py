@@ -259,8 +259,33 @@ class ReleaseReportTest(unittest.TestCase):
 
     def test_catalog_integration_keeps_normalized_edition_markers(self):
         item = {"title": "Movie_1080p_IMAX_Remastered_AAC_2CH"}
-        self.assertEqual(self._specification_row(item), "① 大小未知 · 2声道有损")
-        self.assertIn("Remastered · IMAX", release_confirmation("p", "r", item, "/电影")["text"])
+        self.assertEqual(self._specification_row(item), "① 大小未知 · IMAX · 2声道有损")
+        preview = release_confirmation("p", "r", item, "/电影")["text"]
+        self.assertIn("大小未知 · IMAX · FHD", preview)
+        self.assertIn("Remastered", preview)
+        self.assertEqual(preview.count(" · IMAX"), 1)
+
+    def test_only_explicit_framing_appears_after_size_on_every_resolution_page(self):
+        for name, expected in (
+            ("2160p.IMAX.DV.HDR10.10bit", "IMAX · DV HDR10 · 10bit"),
+            ("1080p.Open.Matte.10bit", "OPEN · 10bit"),
+            ("8K.Widescreen.HDR10", "WIDE · 8K · HDR10"),
+            ("2160p.IMAX.Enhanced.Audio.HDR10", "HDR10"),
+            ("2160p.IMAX.Camera.HDR10", "HDR10"),
+            ("2160p.1.90:1.HDR10", "HDR10"),
+            ("2160p.IMAX.Widescreen.HDR10", "HDR10"),
+        ):
+            with self.subTest(name=name):
+                item = {"title": "Film.2026." + name, "size": 4 * 1024**3}
+                self.assertEqual(self._specification_row(item), "① 4GB · " + expected)
+                framing = expected.split(" · ")[0]
+                if framing in {"IMAX", "OPEN", "WIDE"}:
+                    preview = release_confirmation("p", "r", item, "/电影")["text"]
+                    self.assertIn(f"4GB · {framing} · ", preview)
+        self.assertIn("4GB · IMAX", self._specification_row({
+            "title": "Film.2026.2160p", "fileName": "Film.2026.IMAX.DTS-HD.MA.5.1.mkv",
+            "size": 4 * 1024**3,
+        }))
 
     def test_fallback_can_refine_audio_families_without_replacing_siblings(self):
         for title, fuller, expected in (

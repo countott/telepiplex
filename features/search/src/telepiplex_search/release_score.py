@@ -4,6 +4,7 @@ import math
 import re
 
 from .context import runtime_context
+from .release_editions import is_edition_keyword
 from .release_formats import normalize_release_text, parse_release_specs, release_source_profile
 
 
@@ -73,7 +74,9 @@ def _keyword_score_entries(scoring: dict) -> list[tuple[str, int]]:
         if keyword.lower() not in emitted:
             entries.append((keyword, score))
 
-    return entries
+    # Older configurations boosted multiple synonyms for the same cut.
+    # Selection now handles these independently of technical preferences.
+    return [(key, score) for key, score in entries if not is_edition_keyword(key)]
 
 
 def _indexer_score(indexer: str, scoring: dict) -> tuple[int, str]:

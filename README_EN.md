@@ -141,7 +141,9 @@ Send an exact title, optionally with a year or explicit episode range:
 
 You can also send a work page link from Douban, Wikipedia, Wikidata, TVDB, TMDB, or AniList directly to the conversation. Do not prefix links with `/s`.
 
-Confirm the title and episode range, then select a release number. Check the original title and destination folder before choosing “确认下载” (Confirm download). After the download, `rename` organizes your files if enabled. Otherwise, Telepiplex shows the destination and tells you it skipped automatic organization.
+After you confirm a title, Telepiplex shows alternate cuts documented in the metadata, such as a director’s cut or an extended cut. Choose an edition to see releases with that label. Choose “不限版本” (Any edition) to include unlabeled releases. Once the search finishes, “切换版本” (Switch edition) filters the results without searching again. When a release specifies the framing, IMAX, OPEN (open matte), or WIDE (widescreen) appears after the file size.
+
+Select the episode range if needed, then select a release number. Check the original title and destination folder before choosing “确认下载” (Confirm download). After the download, `rename` organizes your files if enabled. Otherwise, Telepiplex shows the destination and tells you it skipped automatic organization.
 
 If you know the release name, try `/pr Interstellar 2014 2160p`. This searches the exact text you enter and skips title confirmation. Select the release and destination, then confirm the download.
 

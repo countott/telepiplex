@@ -109,7 +109,7 @@ def _scope_coordinates(contract: dict) -> tuple[str, int | None, int | None]:
     return scope, season, episode
 
 
-def _scope(contract: dict, media_type: str) -> str:
+def scope_label(contract: dict, media_type: str) -> str:
     scope, season, episode = _scope_coordinates(contract)
     if media_type == "movie":
         return "电影"
@@ -159,12 +159,12 @@ def build_identity_presentation(contract: dict, candidate: dict | None = None) -
         for item in provider_values
     )
     scope, season_number, episode_number = _scope_coordinates(contract)
-    scope_label = _scope(contract, media_type)
+    scope_text = scope_label(contract, media_type)
     year = _text(identity.get("year")) or "年份未知"
     # The same poster is used for search and organization. Keep progress separate.
     facts = [media_label]
-    if scope_label != media_label:
-        facts.append(scope_label)
+    if scope_text != media_label:
+        facts.append(scope_text)
     facts.extend(filter(None, (country_label, provider_label)))
     text = f"{title} {year}\n" + "｜".join(facts)
     stable_identity = {
@@ -173,7 +173,7 @@ def build_identity_presentation(contract: dict, candidate: dict | None = None) -
         "year": year,
         "media_type": media_type,
         "scope": scope,
-        "scope_label": scope_label,
+        "scope_label": scope_text,
         "season_number": season_number,
         "episode_number": episode_number,
     }

@@ -7,6 +7,8 @@ import time
 
 import requests
 
+from ..edition_evidence import merge_edition_options
+
 
 WIKIDATA_ENDPOINT = "https://www.wikidata.org/w/api.php"
 USER_AGENT = (
@@ -30,6 +32,12 @@ _SERIES_TYPES = {
 }
 _JAPANESE_LANGUAGE = "Q5287"
 _ANIMATION_TYPES = {"Q63952888"}
+_DURATION_CUTS = {
+    "Q240862": "directors_cut",
+    "Q914242": "extended",
+    "Q26225765": "theatrical",
+}
+_IMAX_RATIOS = {"Q22987783": "1.43:1", "Q30302737": "1.90:1"}
 _CACHE_LOCK = threading.Lock()
 _ENTITY_CACHE: dict[str, tuple[float, dict]] = {}
 
@@ -79,6 +87,49 @@ def _quantity(entity: dict, property_id: str) -> int | None:
         if parsed >= 0:
             return parsed
     return None
+
+
+def _edition_options(entity: dict, media_type: str) -> list[dict]:
+    """Read only qualified durations and expanded IMAX aspect ratios."""
+    if not media_type:
+        return []
+    observations = []
+    for prop in ("P2047", "P2061"):
+        for claim in (entity.get("claims") or {}).get(prop) or ():
+            if not isinstance(claim, dict) or claim.get("rank") == "deprecated":
+                continue
+            snak = claim.get("mainsnak") or {}
+            value = (snak.get("datavalue") or {}).get("value")
+            if not isinstance(value, dict):
+                continue
+            # P518 identifies the part this statement applies to. A bare
+            # runtime, a 1.90:1 ratio, or IMAX equipment cannot name a cut.
+            qualifiers = (claim.get("qualifiers") or {}).get("P518") or ()
+            for qualifier in qualifiers:
+                if not isinstance(qualifier, dict):
+                    continue
+                part = (qualifier.get("datavalue") or {}).get("value")
+                if not isinstance(part, dict):
+                    continue
+                part_id = _text(part.get("id"))
+                row = {"provider": "wikidata", "scope": media_type}
+                if prop == "P2047" and part_id in _DURATION_CUTS:
+                    if not _text(value.get("amount")):
+                        continue
+                    row["tags"] = [_DURATION_CUTS[part_id]]
+                    if _text(value.get("unit")).rsplit("/", 1)[-1] == "Q7727":
+                        minutes = _text(value["amount"]).removeprefix("+")
+                        if minutes.isdecimal() and len(minutes) <= 4 and int(minutes):
+                            row["minutes"] = int(minutes)
+                elif prop == "P2061" and part_id == "Q188575":
+                    ratio = _IMAX_RATIOS.get(_text(value.get("id")))
+                    if not ratio:
+                        continue
+                    row.update(tags=["imax"], aspect_ratio=ratio)
+                else:
+                    continue
+                observations.append(row)
+    return merge_edition_options(observations)
 
 
 def _year(entity: dict) -> str:
@@ -195,6 +246,7 @@ def _normalize(entity: dict) -> dict:
         "episode_count": _quantity(entity, "P1113"),
     }
     result["media_type"] = is_media_work(result)
+    result["edition_options"] = _edition_options(entity, result["media_type"])
     return result
 
 

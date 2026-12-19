@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .edition_evidence import merge_edition_options
 from .media_metadata_v1 import MetadataV1Error
 
 
@@ -138,6 +139,7 @@ def candidate_preview_metadata(
         "items": [],
         "evidence": {
             "anchor_fact_id": candidate.anchor_fact_id,
+            "edition_options": merge_edition_options(anchor.edition_options),
             "source_links": [link.to_dict() for link in candidate.source_links],
             "poster_assets": [item.to_dict() for item in candidate.poster_assets],
             "provider_statuses": {link.provider: "ok" for link in candidate.source_links},

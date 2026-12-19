@@ -462,6 +462,39 @@ class ReleaseGateTest(unittest.TestCase):
             1,
         )
 
+    def test_explicit_movie_special_edition_is_separate_from_special_features(self):
+        contract = {
+            "identity": {"english_title": "Film", "year": "2026"},
+            "retrieval": {"media_type": "movie", "scope": "movie"},
+        }
+        valid = [
+            "Film.2026.Special.Edition", "Film.Special.Edition.2026",
+            "Film.终极版.2026", "Film.Open.Matte.2026",
+        ]
+        invalid = [
+            "Film.2026.Special", "Film.2026.Special.Edition.Extras",
+            "Film.2026.Special.Edition.Bonus", "Film.2026.Special.Edition.Specials",
+            "Film.Special.Effects.2026", "Film.Final.Destination.2026",
+            "Film.Special.Edition.2001",
+        ]
+        result = gate_releases(
+            [release(title, f"{i:02x}") for i, title in enumerate(valid + invalid)], contract,
+        )
+        self.assertEqual([item["title"] for item in result.eligible], valid)
+        self.assertEqual(result.rejection_counts, {
+            "unsupported_special_content": 4, "identity_mismatch": 2, "year_mismatch": 1,
+        })
+
+    def test_series_special_edition_is_still_rejected(self):
+        result = gate_releases(
+            [
+                release("The.Office.US.S01E01.Special.Edition", "a"),
+                release("The.Office.US.SpecialEdition.S01E01", "b"),
+            ],
+            series_contract(scope="episode", expected_seasons=(1,), season=1, episode=1),
+        )
+        self.assertEqual(result.rejection_counts, {"unsupported_special_content": 2})
+
     def test_movie_release_without_year_is_rejected(self):
         contract = {
             "identity": {

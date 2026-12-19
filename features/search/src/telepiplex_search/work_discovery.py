@@ -625,6 +625,7 @@ def _discover_root_works(
             "original_language": _text(entity.get("original_language")),
             "season_count": entity.get("season_count"),
             "episode_count": entity.get("episode_count"),
+            "edition_options": entity.get("edition_options") or [],
             "cover_url": _text(page.get("cover_url")),
             "source_provider": provider,
         }

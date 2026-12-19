@@ -8,6 +8,8 @@ import re
 import unicodedata
 from telepiplex_plugin_sdk.magnet import magnet_info_hash
 
+from .release_editions import edition_prefix_length
+
 
 _TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
 _YEAR = re.compile(r"^(?:19|20)\d{2}$")
@@ -216,7 +218,7 @@ def _identity_match(
         if release_tokens[:len(alias)] != alias:
             continue
         tail = release_tokens[len(alias):]
-        if tail and not _is_release_marker(tail[0]):
+        if tail and not _is_release_marker(tail[0]) and not edition_prefix_length(tail):
             continue
         return True, (0, len(alias)), "identity:" + " ".join(alias)
     return False, (0, 0), ""
@@ -248,17 +250,21 @@ def _release_years(
             last_title_token.string, last_title_token.end(),
         )
     }
-    for index in range(end, len(release_tokens)):
+    index = end
+    while index < len(release_tokens):
         token = release_tokens[index]
         if _YEAR.fullmatch(token):
             years[matches[index].start()] = token
+        elif width := edition_prefix_length(release_tokens[index:index + 4]):
+            index += width
+            continue
         elif (
             token not in _YEAR_PREFIX_WORDS
             and not _SCOPE_NUMBER.fullmatch(token)
-            and release_tokens[index - 1:index + 2] != ("director", "s", "cut")
         ):
             # Only clearly marked years can follow technical tags and groups.
             break
+        index += 1
     return tuple(years[position] for position in sorted(years))
 
 
@@ -272,7 +278,9 @@ def _contains_special_content(
     start, end = alias_span
     tokens = tokens[:start] + tokens[end:]
     for index, token in enumerate(tokens):
-        if token in _SPECIAL_WORDS:
+        if media_type == "movie" and tokens[index:index + 2] == ("special", "edition"):
+            continue
+        if token in _SPECIAL_WORDS or (media_type != "movie" and token == "specialedition"):
             return True
         if re.fullmatch(r"s00|sp\d*", token):
             return True

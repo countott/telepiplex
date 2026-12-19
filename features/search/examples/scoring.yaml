@@ -6,16 +6,10 @@ scoring:
     # 分辨率
     1080p: 50, 2160p: 100, 4K: 100, UHD: 100,
 
-    # 特别版本
+    # 画质修复与收藏发行。内容版本在搜索前选择，旧配置中的版本加分会被忽略。
     4K修复: 150, "Collector's Edition": 150, "Collectors Edition": 150,
-    "Director Cut": 150, "Director's Cut": 150, "Directors Cut": 150,
-    Extended: 150, "Final Cut": 150, Remaster: 150, Remastered: 150,
-    Restoration: 150, Restored: 150, "Special Edition": 150, "Ultimate Edition": 150,
-    Uncensored: 150, Uncut: 150, Unrated: 150,
-    修复版: 150, 加长剪辑版: 150, 加长版: 150, 完整版: 150,
-    导剪: 150, 导演剪辑版: 150, 收藏版: 150, 无修正: 150,
-    无删减: 150, 无码: 150, 未分级版: 150, 未删减: 150,
-    特别版: 150, 终极版: 150, 重制版: 150, 重置版: 150,
+    Remaster: 150, Remastered: 150, Restoration: 150, Restored: 150,
+    修复版: 150, 收藏版: 150, 重制版: 150, 重置版: 150,
 
     # 动态范围：HDR10+ 与 HDR10 累加为 6
     DV: 7, DoVi: 7, "Dolby Vision": 7,

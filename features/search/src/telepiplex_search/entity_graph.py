@@ -139,6 +139,7 @@ class EvidenceFact:
     source_season_number: int | None = None
     complex_signals: tuple[str, ...] = ()
     stable_fact_id: str = ""
+    edition_options: tuple[dict, ...] = ()
 
     @property
     def normalized_titles(self) -> frozenset[str]:
@@ -437,6 +438,7 @@ def _fact(
         cast=_unique_records(raw.get("cast") or []),
         crew=_unique_records(raw.get("crew") or []),
         certifications=_unique_text(raw.get("certifications") or []),
+        edition_options=_unique_records(raw.get("edition_options")),
         backdrop_urls=_unique_text(raw.get("backdrop_urls") or []),
         season_count=_optional_integer(raw.get("season_count")),
         episode_count=_optional_integer(raw.get("episode_count")),
@@ -790,6 +792,7 @@ def _merge_fact_group(facts: list[EvidenceFact]) -> EvidenceFact:
                 "cast": fact.cast,
                 "crew": fact.crew,
                 "certifications": fact.certifications,
+                "edition_options": fact.edition_options,
                 "backdrop_urls": fact.backdrop_urls,
                 "season_count": fact.season_count,
                 "episode_count": fact.episode_count,
@@ -901,6 +904,9 @@ def _merge_fact_group(facts: list[EvidenceFact]) -> EvidenceFact:
         certifications=_sorted_unique_text(
             value for fact in facts for value in fact.certifications
         ),
+        edition_options=_unique_records(
+            value for fact in facts for value in fact.edition_options
+        ),
         backdrop_urls=_sorted_unique_text(
             value for fact in facts for value in fact.backdrop_urls
         ),
@@ -996,6 +1002,7 @@ def _occurrence_fact(fact: EvidenceFact) -> EvidenceFact:
             "cast": fact.cast,
             "crew": fact.crew,
             "certifications": fact.certifications,
+            **({"edition_options": fact.edition_options} if fact.edition_options else {}),
             "backdrop_urls": fact.backdrop_urls,
             "season_count": fact.season_count,
             "episode_count": fact.episode_count,

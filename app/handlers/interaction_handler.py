@@ -1912,6 +1912,17 @@ def _segment_callback_busy_text(segment, callback_data="") -> str:
         return "正在返回搜索结果…"
     if callback_data.startswith("search:release_page:"):
         return "正在切换片源…"
+    if callback_data.startswith("search:edition:"):
+        choice = callback_data.rsplit(":", 1)[-1]
+        if choice == "back":
+            return "正在返回结果…" if segment.role == "search" else "正在返回…"
+        if choice == "change":
+            return "正在打开版本列表…"
+        if choice.startswith("p"):
+            return "正在翻页…"
+        if segment.role == "search":
+            return "正在显示全部片源…" if choice in {"all", "any"} else "正在筛选片源…"
+        return "正在确认版本…"
     if segment.role == "identity":
         return VERIFY_WORK
     if segment.role == "search":

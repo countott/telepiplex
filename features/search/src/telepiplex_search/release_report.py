@@ -7,6 +7,8 @@ from functools import lru_cache
 import re
 from urllib.parse import urlsplit
 
+from .edition_selection import edition_label
+from .release_editions import FRAMING_LABELS, release_tags
 from .release_formats import (
     SOURCE_LABELS,
     ReleaseSpecs,
@@ -64,19 +66,28 @@ def _fields(*values) -> str:
     return " · ".join(filter(None, values))
 
 
-def _editions(title: str) -> list[str]:
+def _size_and_framing(item: dict, tags: frozenset[str]) -> str:
+    framing = next((label for tag, label in FRAMING_LABELS.items() if tag in tags), "")
+    return _fields(_size_label(item.get("size")), framing)
+
+
+def _editions(item: dict, tags: frozenset[str]) -> list[str]:
+    title = normalize_release_text(item.get("title") or "")
     labels = []
     for pattern, label in (
         (r"(?<!\w)hybrid(?!\w)", "Hybrid"),
         (r"(?<!\w)remastered(?!\w)", "Remastered"),
-        (r"(?<!\w)imax(?!\w)", "IMAX"),
         (r"(?<!\w)extended(?!\w)", "Extended"),
         (r"(?<!\w)criterion(?!\w)", "Criterion"),
         (r"director(?:'s)?[ ._-]?cut", "Director's Cut"),
         (r"(?<!\w)unrated(?!\w)", "Unrated"),
     ):
+        if item.get("gate_evidence") and label not in {"Hybrid", "Remastered", "Criterion"}:
+            continue
         if re.search(pattern, title, re.I):
             labels.append(label)
+    if item.get("gate_evidence") and (edition := edition_label(tags)):
+        labels.append(edition)
     return labels
 
 
@@ -106,12 +117,13 @@ def release_confirmation(plan_id: str, release_id: str, item: dict, selected_pat
     """Expose the original provider facts before any download is submitted."""
     title = str(item.get("title") or "未提供标题")
     specs = release_specs(item)
+    tags = release_tags(item)
     heading = f"下载到 115 · {_clip(selected_path, 200)}"
-    picture = _fields(_size_label(item.get("size")), specs.resolution_label or "分辨率未知",
+    picture = _fields(_size_and_framing(item, tags), specs.resolution_label or "分辨率未知",
                       specs.range_label, specs.bit_depth, specs.frame_rate)
     channels = f"{specs.channel_layout} 声道" if specs.channel_layout else specs.channel_label
     source = _fields("超分" if specs.upscaled else "", SOURCE_LABELS[specs.source_kind],
-                     channels, specs.audio_tier, *_editions(normalize_release_text(title)))
+                     channels, specs.audio_tier, *_editions(item, tags))
     status = _seed_status(item)
     lines = [heading, title[:2200], "", picture, source, "", status]
     site = _clip(item.get("indexer"), 100)
@@ -220,7 +232,7 @@ class ReleasePage:
         keyboard.append([{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}])
         return keyboard
 
-    def render(self, plan_id, query, indexer_summary):
+    def render(self, plan_id, query, indexer_summary, *, edition="", can_switch=False):
         summary = indexer_summary or {}
         total = _count(summary.get("total_indexers")) or len(summary.get("enabled_indexers") or [])
         completed = _count(summary.get("completed_indexers"))
@@ -232,11 +244,24 @@ class ReleasePage:
         failures = f"失败 {failed}" if failed else ""
         scope = _shared_scope(item for _, item, _ in self.rows)
         title = _clip(query, 120) or "未知作品"
-        lines = [_fields(title, progress, failures, scope)]
+        lines = [_fields(title, progress, failures, scope, edition if self.rows or not final else "")]
         bold = [title]
+        keyboard = self.keyboard(plan_id)
+        if can_switch:
+            keyboard[-1].insert(0, {
+                "text": "切换版本",
+                "callback_data": f"search:edition:{plan_id}:change",
+            })
         if not self.rows:
             if final and total and failed >= total:
                 lines.append("所有站点查询失败，请检查搜索服务。")
+            elif can_switch and edition:
+                lines.append(f"没找到标注为「{edition}」的片源。")
+                keyboard.insert(0, [{
+                    "text": "查看全部片源", "callback_data": f"search:edition:{plan_id}:all",
+                }])
+            elif final and edition:
+                lines.append("没找到任何版本的片源。试试用 /pr 加片名搜索。")
             elif final:
                 lines.append("没找到匹配片源。试试 /pr 原文搜索。")
             elif not progress:
@@ -249,13 +274,13 @@ class ReleasePage:
                 bold.append(heading)
                 previous = kind
             resolution = (specs.resolution_label or "分辨率未知") if self.key == "other" else ""
-            row = _fields(_size_label(item.get("size")), resolution, specs.range_label,
+            row = _fields(_size_and_framing(item, release_tags(item)), resolution, specs.range_label,
                           specs.bit_depth, specs.audio_label)
             lines.append(f"{_CIRCLED[index]} {row}")
         if self.rows and not final:
             lines.extend(("", "选片源将停止搜索。"))
         return {"text": "\n".join(lines), "data": {
-            "keyboard": self.keyboard(plan_id), "bold_prefixes": bold,
+            "keyboard": keyboard, "bold_prefixes": bold,
         }}
 
 

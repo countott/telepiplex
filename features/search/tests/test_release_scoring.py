@@ -84,6 +84,33 @@ def test_legacy_explicit_prefer_lists_still_work():
     assert keyword_points("Feature.2160p") == 35
 
 
+def test_old_content_version_scores_do_not_affect_technical_ranking():
+    content = [
+        "Director Cut", "Director's Cut", "Directors Cut", "Director’s_Cut", "Extended",
+        "Final Cut", "Special Edition", "Ultimate Edition", "Uncensored", "Uncut", "Unrated",
+        "加长剪辑版", "加长版", "完整版", "导剪", "导演剪辑版", "无修正", "无删减", "无码",
+        "未分级版", "未删减", "特别版", "终极版", "IMAX", "Open Matte", "Theatrical",
+    ]
+    scoring = {
+        "keyword_scores": {**dict.fromkeys(content, 150), "2160p": 100, "1080p": 50},
+        "prefer_source": ["Extended"],
+    }
+    runtime_context.configure({"search": {"scoring": scoring}})
+    assert keyword_points("Feature.1080p." + ".".join(content)) == 50
+    assert keyword_points("Feature.2160p") == 100
+    assert scoring["keyword_scores"]["Extended"] == 150
+
+
+def test_repair_packaging_custom_scores_and_explicit_rejections_are_preserved():
+    keys = ["4K修复", "Remaster", "Remastered", "Restoration", "Restored",
+            "Collector's Edition", "收藏版", "重制版", "Extended Audio", "中字", "国配"]
+    runtime_context.configure({"search": {"scoring": {
+        "keyword_scores": dict.fromkeys(keys, 3), "reject_keywords": ["Uncut"],
+    }}})
+    assert keyword_points("Feature." + ".".join(keys)) == 3 * len(keys)
+    assert not rank_releases([{"title": "Film.Uncut.1080p", "magnet_url": "magnet:?x"}], 12)
+
+
 def test_copyable_example_validates_and_rejects_low_quality_before_ranking():
     root = Path(__file__).resolve().parents[1]
     example = yaml.safe_load((root / "examples/scoring.yaml").read_text())

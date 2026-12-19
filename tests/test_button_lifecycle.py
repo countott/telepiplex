@@ -47,6 +47,17 @@ class ButtonLifecycleTest(unittest.IsolatedAsyncioTestCase):
             )
         return record, segment
 
+    async def test_edition_feedback_follows_the_active_segment(self):
+        from app.handlers.interaction_handler import _segment_callback_busy_text
+
+        identity, results = SimpleNamespace(role="identity"), SimpleNamespace(role="search")
+        self.assertEqual(_segment_callback_busy_text(identity, "search:edition:p:1:2"), "正在确认版本…")
+        self.assertEqual(_segment_callback_busy_text(results, "search:edition:p:change"), "正在打开版本列表…")
+        self.assertEqual(_segment_callback_busy_text(results, "search:edition:p:2:1"), "正在筛选片源…")
+        self.assertEqual(_segment_callback_busy_text(identity, "search:edition:p:2:p1"), "正在翻页…")
+        self.assertEqual(_segment_callback_busy_text(results, "search:edition:p:all"), "正在显示全部片源…")
+        self.assertEqual(_segment_callback_busy_text(results, "search:edition:p:2:back"), "正在返回结果…")
+
     async def test_search_exit_feedback_does_not_claim_to_process_a_release(self):
         import sys
         from pathlib import Path
