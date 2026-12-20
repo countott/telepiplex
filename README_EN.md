@@ -41,7 +41,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.18.0 supports old and new Features together. Search 2.19.0 requires Host API 1.12. Download 2.11.1 still supports Host API 1.11. Both packages bundle SDK 2.9.0.
+Host 3.18.1 supports old and new Features together. Search 2.19.0 requires Host API 1.12. Download 2.11.1 still supports Host API 1.11. Both packages bundle SDK 2.9.0.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -102,9 +102,11 @@ Install `download` first, then `search` to find releases and download them to 11
 
 You can fill in the main configuration before installing modules. You can also send `/config` to edit shared or module settings and confirm changes to the same file.
 
-Upgrade Host to 3.18.0 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
+Upgrade Host to 3.18.1 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
 
 Edit several fields within an ordinary settings group. The panel marks pending fields and previews the changes with sensitive values hidden. Select a field again to revise or undo it. Confirm once to validate and save the group. Cancel all changes or send `/q` to discard them. Correct validation errors in place. If someone changed the same field, reopen the group to review the latest values.
+
+While the panel shows “正在保存设置” (saving settings), wait for the result. If a module needs to reload, Telepiplex waits 10 seconds by default after startup before checking the new instance’s health. Once the panel says “设置已生效” (settings applied), you can skip `/reload`.
 
 For example, change the AI endpoint, API key and model together under `/rename_config`. Search also supports staging selected parameters across providers. Shared TMDB credentials, directories and roles, 115 authorization and migration repairs have separate controls.
 
@@ -194,6 +196,8 @@ In Telegram, choose **Reply** on the result message that offers subtitle follow-
 
 After installing and configuring `sync`, send `/scan`. Choosing one or all libraries immediately submits a scan request to Plex. Check progress in Plex. Manual scans do not create artwork, audio, or subtitle enhancement jobs.
 
+Each scan menu accepts one submission. Repeated clicks show progress or the previous result. If the outcome is unclear, check Plex first. Send `/scan` again to start another scan.
+
 Send `/sync` to see recent import jobs. Add a job number, for example `/sync 12`, to view its status or resume choosing artwork, audio, or subtitles.
 
 Telepiplex does not mount 115 storage for Plex. Make media accessible to Plex through your existing setup. Organization does not automatically trigger a Plex scan. See the [sync documentation](features/sync/README.md) for the MCP management interface.
@@ -257,6 +261,8 @@ Host and Feature releases are independent. Updating the image does not update in
 
 Use `/plugin` buttons for normal installation. To select an exact version or local artifact, use `/plugin install <name@version|artifact.tpx>` or `/plugin update <name@version|artifact.tpx>`. Both also accept an existing absolute `.tpx` path inside the container.
 
+Each module panel accepts only the first install or update choice. Send `/plugin` again for another action. If the result does not arrive, use `/plugin status <plugin_id>` to check the active version and state. For 60 seconds after a rollback, repeating the command for the same module in the same chat returns the previous result if the version is unchanged. This prevents an accidental switch back.
+
 The first two examples below illustrate historical version syntax only. Choose an available, compatible version from your catalog when using them:
 
 ```text
@@ -314,7 +320,7 @@ The v3 main YAML stores directory references, shared credentials and one automat
 
 | Component | Version |
 | --- | --- |
-| Host | `3.18.0` |
+| Host | `3.18.1` |
 | SDK | `2.9.0` |
 | `download` | `2.11.1` |
 | `search` | `2.19.0` |
@@ -324,9 +330,11 @@ The v3 main YAML stores directory references, shared credentials and one automat
 
 Search picks up to eight top-ranked releases per resolution, then groups them by source. If a link cannot be verified, the next eligible release takes its place. Select a release and confirm again to download. The download summary identifies where the specs came from. Reply to a subtitle result with `/caption` to see details or resume.
 
-The post-rename prompt for a series expires after 60 seconds. When no tasks are running, update Host, Download and Search in that order. Caption, Rename and Sync keep their current versions. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
+To upgrade from 3.18.0, update only the Host when no tasks are running. Version 3.18.1 improves progress and result messages for settings, module management and Plex scans, and prevents repeated clicks from submitting the same action twice. All five Features keep their current versions.
 
-Host 3.18.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
+The post-rename prompt for a series still expires after 60 seconds. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
+
+Host 3.18.1 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
 
 Use the cancel button for pending handoffs. Reply to the subtitle result with `/caption` to see details or review the remaining files. See the [local test results for iterations 16–20](archive/audits/2026-12-18-iterations-16-20.md) (in Chinese). Earlier SDK versions cannot read the new `episode_range` field.
 

@@ -63,6 +63,65 @@ class CentralLifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.journal.close()
         self.temp.cleanup()
 
+    async def test_lost_update_and_rollback_notifications_do_not_switch_versions_twice(self):
+        from unittest.mock import AsyncMock, patch
+        from telegram.error import TimedOut
+        from app.handlers.plugin_handler import MANAGER_KEY, plugin_command, plugin_update_callback
+        from app.runtime.interaction_coordinator import InteractionCoordinator
+        from tests.test_plugin_handler import PluginHandlerTest
+
+        self.path.write_text("config_version: 3\n")
+        await self.manager.install(self._artifact("echo", "1.0.0"))
+        upgrade = self._artifact("echo", "2.0.0", commit="b" * 40)
+        update, context, _ = PluginHandlerTest()._request([])
+        data = context.application.bot_data
+        data[MANAGER_KEY] = self.manager
+        database = self.root / "host.db"
+        coordinator = InteractionCoordinator(database)
+        data["telepiplex_interaction_coordinator"] = coordinator
+        query = SimpleNamespace(data="host-plugin-update:confirm:echo@2.0.0", answer=AsyncMock(),
+                                edit_message_text=AsyncMock(side_effect=[True, TimedOut()]),
+                                message=SimpleNamespace(message_id=44))
+        update.callback_query = query
+        send = update.effective_message.reply_text
+        with (patch("app.handlers.plugin_handler.init.check_user", return_value=True),
+              patch.object(self.manager, "_resolve_artifact", return_value=(upgrade, "")) as resolve,
+              patch("app.runtime.telegram_actions.time") as clock):
+            clock.time.return_value = 100
+            try:
+                await plugin_update_callback(update, context)
+                self.assertEqual(self.store.active("echo").version, "2.0.0")
+                self.assertIn("已更新至 2.0.0", send.await_args.args[0])
+                update.update_id += 1
+                await plugin_update_callback(update, context)
+                self.assertIn("已更新至 2.0.0", query.answer.await_args.kwargs["text"])
+                resolve.assert_awaited_once()
+                update.callback_query = None
+                context.args = ["rollback", "echo"]
+                update.effective_message.message_id = 45
+                send.side_effect = [True, TimedOut()]
+                await plugin_command(update, context)
+                self.assertEqual(self.store.active("echo").version, "1.0.0")
+            finally:
+                coordinator.close()
+            # A new command after a Host restart must not reverse a successful rollback.
+            coordinator = InteractionCoordinator(database)
+            data["telepiplex_interaction_coordinator"] = coordinator
+            try:
+                send.side_effect = None
+                update.effective_message.message_id = 46
+                await plugin_command(update, context)
+                self.assertEqual(self.store.active("echo").version, "1.0.0")
+                self.assertIn("未重复回滚", send.await_args.args[0])
+                clock.time.return_value = 161
+                await plugin_command(update, context)
+                self.assertEqual(self.store.active("echo").version, "1.0.0")
+                update.effective_message.message_id = 47
+                await plugin_command(update, context)
+                self.assertEqual(self.store.active("echo").version, "2.0.0")
+            finally:
+                coordinator.close()
+
     async def install_feature(self, name, version="1.0.0"):
         return await self.manager.install(self._artifact(name, version,
             provides=((f"{name}.test", True),), commands=(name,),
@@ -140,6 +199,66 @@ class CentralLifecycleTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.supervisor.instances), count + 2)
             commit.assert_called_once()
             transaction.assert_awaited_once()
+
+    async def test_caption_save_shows_progress_and_handles_queued_click_once(self):
+        from unittest.mock import patch
+        from app.handlers.settings_editor import open_module
+        from app.handlers.shared_config_handler import shared_config_callback
+        from tests.test_config_semantics_migration import contracts
+        from tests.test_shared_config_handler import SharedConfigHandlerTest
+
+        self.path.write_text('config_version: 3\nfeatures:\n  caption:\n    automatic: true\n')
+        packages = contracts()
+        for name in ('caption', 'rename'):
+            defaults, schema = packages[name]
+            await self.manager.install(self._artifact(name, commands=(name,), provides=((name+'.test', True),),
+                                                      config_schema=schema, config_default=defaults))
+        update, ctx, _ = SharedConfigHandlerTest().request()
+        ctx.application.bot_data['telepiplex_plugin_manager'] = self.manager
+        update.effective_message.message_id = 123
+        query = update.callback_query
+
+        async def click(label):
+            rows = query.edit_message_text.await_args.kwargs['reply_markup'].inline_keyboard
+            query.data = next(b.callback_data for row in rows for b in row if label in b.text)
+            await shared_config_callback(update, ctx)
+
+        checking, release = asyncio.Event(), asyncio.Event()
+        verify = self.manager._verify_stable
+
+        async def wait_for_check(process):
+            checking.set()
+            await release.wait()
+            await verify(process)
+
+        with (patch('app.handlers.shared_config_handler.init.check_user', return_value=True),
+              patch.object(self.manager, '_verify_stable', side_effect=wait_for_check),
+              patch.object(self.central, 'commit', wraps=self.central.commit) as commit):
+            await open_module(update, ctx, self.manager, 'caption')
+            await click('字幕开关')
+            await click('下载后自动补字幕')
+            await click('停用')
+            pending = asyncio.create_task(click('确认保存'))
+            try:
+                await asyncio.wait_for(checking.wait(), 2)
+                progress = query.edit_message_text.await_args
+                self.assertIn('正在保存', progress.args[0])
+                self.assertIsNone(progress.kwargs.get('reply_markup'))
+                await shared_config_callback(update, ctx)
+                query.answer.assert_awaited_with(text=progress.args[0])
+                commit.assert_not_called()
+            finally:
+                release.set()
+                await pending
+            query.edit_message_text.assert_awaited_with('设置已生效。')
+            query.edit_message_text.reset_mock()
+            await shared_config_callback(update, ctx)
+            query.answer.assert_awaited_with(text='设置已生效。')
+            query.edit_message_text.assert_not_awaited()
+            update.effective_message.reply_text.assert_not_awaited()
+            commit.assert_called_once()
+            self.assertFalse(self.central.read()['features']['caption']['automatic'])
+            self.assertFalse(self.supervisor.process('rename').config['caption_enabled'])
 
     async def test_group_failed_candidate_keeps_all_previous_fields_and_route(self):
         from app.runtime.config_settings import setting_rows

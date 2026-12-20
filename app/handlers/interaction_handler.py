@@ -21,6 +21,8 @@ except ModuleNotFoundError:  # pragma: no cover - package-imported test/runtime 
 from app.runtime.interaction_coordinator import TERMINAL_STATES, OperationRecord
 from app.runtime.poster_grid import build_identity_poster, build_poster_grid, cached_identity_poster
 from app.runtime.search_timeouts import expire_interaction, interrupt_search
+from app.runtime.telegram_actions import actions_for, message_key
+from app.runtime.telegram_feedback import answer_button
 from app.runtime.telegram_text import CALLBACK_ACK, PROCESS_RELEASE, TASK_STATUS, VERIFY_WORK, bounded_photo_caption
 from app.utils.log_sanitizer import sanitize_log_text
 
@@ -1106,6 +1108,29 @@ async def repair_rejected_callback(update, context):
         wake_message_cleanup(context.application)
 
 
+def scan_feedback(update, coordinator, receipt):
+    if receipt.operation_id and coordinator is not None:
+        record = coordinator.get(receipt.operation_id)
+        if (record is not None and record.plugin_id == "sync"
+                and (record.chat_id, record.user_id) == (update.effective_chat.id, update.effective_user.id)):
+            return record.status_text or receipt.text
+    return receipt.text
+
+
+async def render_manual_scan(application, record, menu_id):
+    """Attach the scan to its menu unless a background report already owns a message."""
+    coordinator = application.bot_data[COORDINATOR_KEY]
+    async with operation_render_lock(application, record.operation_id):
+        current = coordinator.get(record.operation_id)
+        if current.message_id is None:
+            coordinator.set_message_id_if_current(current.operation_id, "sync", current.revision, menu_id, "text")
+            current = coordinator.get(current.operation_id)
+        if current.message_id != menu_id:
+            return False
+        await _render_operation_locked(application, application.bot_data.get(ROUTER_KEY), current)
+        return True
+
+
 async def operation_gate(update, context):
     from app.runtime.next_actions import CALLBACK_PREFIX, NEXT_ACTIONS_KEY
 
@@ -1133,6 +1158,13 @@ async def operation_gate(update, context):
     coordinator = bot_data.get(COORDINATOR_KEY)
     if coordinator is None:
         return
+    # A completed manual scan can own the menu, or a different message if
+    # the terminal report arrived first. Check the original choice in both cases.
+    if str(getattr(query, "data", "")).startswith("sync:scan:") and init.check_user(user.id):
+        previous = actions_for(context.application).get(message_key(update, "scan"))
+        if previous:
+            await answer_button(query, scan_feedback(update, coordinator, previous))
+            raise ApplicationHandlerStop
     record = coordinator.active(int(chat.id), int(user.id))
     if record is not None and await expire_interaction(context.application, record):
         # Timed-out prompts must not consume the next command, or route a late
@@ -1196,6 +1228,10 @@ async def operation_gate(update, context):
                     claimed,
                 )
                 return
+            if (segment is not None and segment.callback_state == "busy"
+                    and callback_dispatch_data(update, coordinator) == raw_data):
+                await answer_button(query, segment.callback_busy_text or CALLBACK_ACK)
+                raise ApplicationHandlerStop
             await repair_rejected_callback(update, context)
             raise ApplicationHandlerStop
         running_interaction = bool(
@@ -1293,6 +1329,10 @@ async def operation_control_callback(update, context):
             await repair_rejected_callback(update, context)
             return
         await _dispatch_operation_control(update, context)
+        return
+    if (segment is not None and segment.callback_state == "busy" and segment.callback_token == data
+            and segment.message_id == message_id):
+        await answer_button(query, segment.callback_busy_text or CALLBACK_ACK)
         return
     claimed = None
     if (
@@ -2652,13 +2692,20 @@ async def _render_operation_locked(application, _router, record: OperationRecord
                 edit_current, operation_id=record.operation_id, message_id=record.message_id,
             )
         except Exception:
-            return None
-        if (poster_items or photo_url) and record.message_kind != "photo":
-            coordinator.set_message_id_if_current(
-                record.operation_id, record.plugin_id, record.revision,
-                record.message_id, "photo",
-            )
-        return record.message_id
+            # Only a sealed manual scan may fall back to a new result message.
+            # The durable menu receipt keeps the original buttons inert.
+            if record.plugin_id != "sync" or record.state not in TERMINAL_STATES:
+                return None
+            receipt = coordinator.telegram_actions.get((record.chat_id, record.user_id, f"scan:{record.message_id}"))
+            if not receipt or receipt.operation_id != record.operation_id:
+                return None
+        else:
+            if (poster_items or photo_url) and record.message_kind != "photo":
+                coordinator.set_message_id_if_current(
+                    record.operation_id, record.plugin_id, record.revision,
+                    record.message_id, "photo",
+                )
+            return record.message_id
     if poster_items or photo_url:
         parse_mode = (
             record.details.get("parse_mode")

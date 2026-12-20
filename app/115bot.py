@@ -33,6 +33,8 @@ import init
 from app.runtime.capability_router import CapabilityRouter
 from app.runtime.central_config import CentralConfigStore
 from app.runtime.config_defaults import LOG_LEVEL, PLUGIN_DEFAULTS
+from app.runtime.telegram_actions import actions_for, message_key
+from app.runtime.telegram_feedback import ProgressMessage
 from app.runtime.telegram_text import MODULE_NAMES
 from app.runtime.command_catalog import (
     build_bot_commands,
@@ -77,6 +79,7 @@ from app.handlers.interaction_handler import (
     render_operation,
 )
 from app.handlers.config_handler import register_feature_config_handlers
+from app.handlers.shared_config_handler import config_result_uncertain
 from app.runtime.search_timeouts import SEARCH_WATCHDOG_KEY, watch_search_timeouts
 from app.utils.logger import host_log_path
 try:
@@ -106,7 +109,7 @@ DEFAULT_PLUGIN_CATALOG_URL = PLUGIN_DEFAULTS["catalog"]
 
 
 def get_version(md_format=False):
-    version = "v3.18.0-host"
+    version = "v3.18.1-host"
     if md_format:
         return escape_markdown(version, version=2)
     return version
@@ -437,28 +440,44 @@ async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parse_mode="html",
         )
         return
+
+    async def send_status(text):
+        return await context.bot.send_message(chat_id=update.effective_chat.id, text=text)
+
+    progress = ProgressMessage(send_status)
+    actions = actions_for(context.application)
+    key = message_key(update, "reload")
+    pending = "正在重新加载配置，请稍候…"
+    prior = actions.claim(key, pending)
+    if prior:
+        await progress.finish(prior.text)
+        return
+    try:
+        await progress.start(pending)
+        text = await _reload_runtime_config(context.application.bot_data.get("telepiplex_plugin_manager"))
+    except asyncio.CancelledError:
+        actions.finish(key, "重载被中断，请先在 /config 核对。")
+        raise
+    except Exception as exc:
+        if init.logger:
+            init.logger.error(f"重载结果未确认 error_type={type(exc).__name__}")
+        text = "重载结果待核对，请在 /config 和 /plugin 查看当前设置和模块状态。"
+    actions.finish(key, text)
+    await progress.finish(text)
+
+
+async def _reload_runtime_config(manager):
     previous = copy.deepcopy(init.bot_config or {})
     try:
         init.load_yaml_config(raise_on_error=True)
     except Exception as exc:
         if init.logger:
             init.logger.error(f"Host 配置读取失败: {type(exc).__name__}")
-        await send_bot_message_safely(
-            context.bot,
-            chat_id=update.effective_chat.id,
-            text="无法读取 config.yaml，仍使用原设置。",
-        )
-        return
+        return "无法读取 config.yaml，仍使用原设置。"
 
-    bot_data = getattr(context.application, "bot_data", {})
-    manager = bot_data.get("telepiplex_plugin_manager")
     if manager is None:
-        await send_bot_message_safely(
-            context.bot,
-            chat_id=update.effective_chat.id,
-            text="暂时无法加载模块，请重启 Telepiplex。",
-        )
-        return
+        init.bot_config = previous
+        return "暂时无法加载模块，请重启 Telepiplex。"
 
     try:
         restart_fields = apply_hot_runtime_config(
@@ -468,14 +487,10 @@ async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         init.bot_config = previous
         if init.logger:
             init.logger.error(f"Host 配置值无效: {type(exc).__name__}")
-        await send_bot_message_safely(
-            context.bot,
-            chat_id=update.effective_chat.id,
-            text="config.yaml 中有无效设置，仍使用原配置。",
-        )
-        return
+        return "config.yaml 中有无效设置，仍使用原配置。"
+
     failed_modules = []
-    reload_failed = False
+    reload_error = ""
     central_reload = getattr(manager, "central_config_enabled", False) is True
     if central_reload:
         try:
@@ -486,7 +501,9 @@ async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
             apply_hot_runtime_config(manager, init.bot_config, previous)
             init.bot_config = previous
             restart_fields = []
-            reload_failed = True
+            reload_error = "配置未加载，仍使用原设置。请在 /config 核对。"
+            if config_result_uncertain(exc):
+                reload_error = "模块配置重载结果待核对，请在 /config 和 /plugin 查看当前设置和模块状态。"
     else:
         for plugin_id in _enabled_feature_ids(manager):
             try:
@@ -498,8 +515,8 @@ async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     init.logger.error(f"模块配置重载失败 [{plugin_id}]: {code}")
 
     log_config_snapshot("配置重载后:")
-    if reload_failed:
-        lines = ["配置未加载，仍使用原设置。请在 /config 核对。"]
+    if reload_error:
+        lines = [reload_error]
     elif failed_modules:
         lines = [f"{'、'.join(failed_modules)} 未能加载新设置，请在 /config 核对。"]
     else:
@@ -512,11 +529,7 @@ async def reload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         }
         fields = "、".join(labels.get(key, key) for key in restart_fields)
         lines.append(f"重启 Telepiplex 后生效：{fields}")
-    await send_bot_message_safely(
-        context.bot,
-        chat_id=update.effective_chat.id,
-        text="\n".join(lines),
-    )
+    return "\n".join(lines)
 
 
 def start_async_loop():

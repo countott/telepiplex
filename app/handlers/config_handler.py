@@ -8,15 +8,15 @@ from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CallbackQueryHandler, CommandHandler, ConversationHandler, MessageHandler, filters
 from telegram.warnings import PTBUserWarning
 
-import init
 from app.handlers.plugin_handler import (
-    ROUTER_KEY, deliver_feature_result, dynamic_command_gateway,
+    ROUTER_KEY, deliver_feature_result, dynamic_command_gateway, init,
     retire_feature_settings, settings_epoch, start_feature_settings,
 )
 from app.handlers.shared_config_handler import (
     CONFIG_SHARED, clear_host_draft, host_draft, shared_config_callback, shared_config_message,
 )
 from app.runtime.command_catalog import HOST_RESERVED_COMMANDS
+from app.runtime.telegram_feedback import answer_button
 from app.runtime.telegram_text import configure_module_label
 from app.runtime.config_settings import HOST_MODULES, SHORTCUTS
 
@@ -135,7 +135,7 @@ async def config_command(update, context):
 
 async def config_open_callback(update, context):
     query = update.callback_query
-    await query.answer()
+    await answer_button(query)
     if not init.check_user(update.effective_user.id):
         await query.edit_message_text("当前账号无权修改配置。")
         return ConversationHandler.END
@@ -197,7 +197,7 @@ async def _dispatch_config(plugin_id: str, update, context, *, authorize=False):
 
 async def select_config_plugin(update, context):
     query = update.callback_query
-    await query.answer()
+    await answer_button(query)
     if not init.check_user(update.effective_user.id):
         await query.edit_message_text("当前账号无权修改配置。")
         return ConversationHandler.END
@@ -211,7 +211,7 @@ async def select_config_plugin(update, context):
 
 async def direct_config_callback(update, context):
     query = update.callback_query
-    await query.answer()
+    await answer_button(query)
     if not init.check_user(update.effective_user.id):
         await query.edit_message_text("当前账号无权修改配置。")
         return ConversationHandler.END
@@ -225,7 +225,7 @@ async def direct_config_callback(update, context):
 async def quit_config_conversation(update, context):
     clear_config_session(update, context)
     if update.callback_query:
-        await update.callback_query.answer()
+        await answer_button(update.callback_query)
         await update.callback_query.edit_message_text("已退出配置。")
     else:
         await update.effective_message.reply_text("已退出配置。")
@@ -257,7 +257,7 @@ def register_feature_config_handlers(application):
             entry_points=[
                 CommandHandler("config", config_command),
                 CommandHandler(tuple(SHORTCUTS), switch_to_feature),
-                CallbackQueryHandler(shared_config_callback, pattern=r"^host-config-shared:(?:go:|e:|open$)"),
+                CallbackQueryHandler(shared_config_callback, pattern=r"^host-config-shared:(?:go:|e:|confirm:|open$)"),
                 CallbackQueryHandler(config_open_callback, pattern=r"^host-config-open$"),
                 CallbackQueryHandler(
                     direct_config_callback,

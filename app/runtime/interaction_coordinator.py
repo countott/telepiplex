@@ -20,6 +20,7 @@ from .operation_segments import (
     projection_hash,
     validate_segment_declaration,
 )
+from .telegram_actions import TelegramActions
 
 
 VALID_STATES = {
@@ -185,6 +186,7 @@ class InteractionCoordinator:
         self._connection.execute("PRAGMA journal_mode=WAL")
         self._connection.execute("PRAGMA foreign_keys=ON")
         self._create_schema()
+        self.telegram_actions = TelegramActions(self._connection, self._lock)
 
     def _create_schema(self):
         states = ", ".join(f"'{value}'" for value in sorted(VALID_STATES))

@@ -100,9 +100,11 @@ docker logs -f telepiplex
 
 可以先填写主配置，再安装模块。也可以发送 `/config` 选择公共配置或模块设置，确认后保存到同一份主配置。
 
-请先升级 Host 至 3.18.0，再更新对应插件。Download、Search、Rename 和 Caption 的普通设置由 Host 直接打开。`/search_config`、`/rename_config` 和 `/caption_config` 保留为快捷入口。115 授权由 Download 执行，Sync 保留原入口。
+请先升级 Host 至 3.18.1，再更新对应插件。Download、Search、Rename 和 Caption 的普通设置由 Host 直接打开。`/search_config`、`/rename_config` 和 `/caption_config` 保留为快捷入口。115 授权由 Download 执行，Sync 保留原入口。
 
 进入普通配置分组后，可以连续修改多个字段。面板会标出“待保存”，显示修改摘要并隐藏敏感值。点字段可修改或撤销本项。点“确认保存”统一校验并写入，点“取消全部修改”或发送 `/q` 放弃整组。校验失败可继续修正。若其他操作改了同一字段，请重新打开分组核对。
+
+“确认保存”只需点一次。面板显示“正在保存设置”时，请等待结果。若需要重载模块，Telepiplex 默认会在新实例启动后等待 10 秒，再检查运行状态。看到“设置已生效”后无需再执行 `/reload`。
 
 例如在 `/rename_config` 的“AI 整理”里，可以一起改地址、API Key 和模型。Search 的部分接口参数还可点“选择其他来源”跨来源暂存。共享 TMDB 凭据、目录与用途、115 授权和迁移修复各自独立操作。
 
@@ -192,6 +194,8 @@ Wikipedia、Wikidata、豆瓣和 AniList 不需要 API Key。search 没有 AI �
 
 安装并配置 `sync` 后，发送 `/scan`。选择一个或全部媒体库后，Telepiplex 会立即向 Plex 提交扫描请求。扫描进度请在 Plex 中查看。手动扫描不会创建海报、音轨或字幕增强任务。
 
+每条扫描菜单只能提交一次。重复点击会显示进度或上次结果。若显示“结果待核对”，请先在 Plex 查看是否已启动扫描。确认需要另一次扫描时，重新发送 `/scan`。
+
 发送 `/sync` 查看最近的入库任务。要查看某一项或继续选择海报、音轨和字幕，在命令后加任务编号，例如 `/sync 12`。
 
 Telepiplex 不提供 115 到 Plex 的文件挂载。请先确保 Plex 能通过你已有的方案访问媒体；整理完成不会自动触发 Plex 扫描。需要 MCP 管理接口时，参阅 [sync 文档](features/sync/README.md)。
@@ -255,6 +259,8 @@ Host 与 Feature 独立发布，镜像更新不会替你更新已安装模块。
 
 普通安装使用 `/plugin` 按钮。固定版本或离线包使用 `/plugin install <name@version|artifact.tpx>` 和 `/plugin update <name@version|artifact.tpx>`，也接受容器内已存在的绝对 `.tpx` 路径。
 
+模块面板上的安装和更新按钮只接受第一次选择。要继续操作，请重新发送 `/plugin`。如果没收到结果，可以用 `/plugin status <plugin_id>` 核对当前版本和运行状态。回滚后 60 秒内，在同一聊天中再次发送同一模块的回滚命令，版本未变时只会显示上次结果，避免误切回原版本。
+
 以下两个安装示例只展示历史版本语法；实际使用时以 catalog 中可用且兼容的版本为准：
 
 ```text
@@ -312,7 +318,7 @@ Host API 1.12 支持按 Search 包的配置上限转换旧的片源数量。Host
 
 | 组件 | 版本 |
 | --- | --- |
-| Host | `3.18.0` |
+| Host | `3.18.1` |
 | SDK | `2.9.0` |
 | `download` | `2.11.1` |
 | `search` | `2.19.0` |
@@ -322,11 +328,13 @@ Host API 1.12 支持按 Search 包的配置上限转换旧的片源数量。Host
 
 Search 按评分在每个分辨率中选出前 8 条片源，再按来源分组。无法核实下载链接时移除该条，按原排名补位，重新确认后才提交。下载完成后，消息会注明规格来自文件名还是目录名。用 `/caption` 回复字幕结果即可查看明细或继续处理。
 
-Host 保留剧集整理后 60 秒有效的静态选择卡。建议在没有运行中任务时依次更新 Host、Download 和 Search。Caption、Rename 和 Sync 沿用现有版本。Rename 会将保留的包内字幕和视频一起规范命名，只为缺字幕的视频发起外部检索。关闭自动补字幕仍会检查包内字幕。
+从 3.18.0 升级时，只需在没有运行中任务时更新 Host。3.18.1 改进了配置保存、模块管理和 Plex 扫描的进度与结果提示，防止重复点击触发同一操作。五个插件均沿用原版本。
 
-Host 3.18.0 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
+剧集整理后的选择卡仍保留 60 秒。Rename 会将保留的包内字幕和视频一起规范命名，只为缺字幕的视频发起外部检索。关闭自动补字幕仍会检查包内字幕。
 
-Search 2.19.0 要求 Host API 1.12。Download 2.11.1 仍支持 Host API 1.11。两个新包均提供 SDK 2.9.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
+Host 3.18.1 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
+
+Search 2.19.0 要求 Host API 1.12。Download 2.11.1 仍支持 Host API 1.11。两个包均提供 SDK 2.9.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
 
 `main` 是 Core/Host 与五个 Feature 的有效源码分支。Host 使用 `telepiplex-v<semver>` tag，发布前验证提交已包含在远端 `main`；正式流水线生成 `ghcr.io/<owner>/telepiplex:<semver>` 与 `latest` 镜像，创建标题为 `Telepiplex <semver>` 的 GitHub Release 并强制设为 **Latest**。普通 `main` push 不更新正式镜像或 Latest 入口。
 

@@ -12,6 +12,8 @@ from weakref import WeakValueDictionary
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest
 
+from app.runtime.telegram_feedback import answer_button
+
 
 NEXT_ACTIONS_KEY = "telepiplex_next_actions"
 CALLBACK_PREFIX = "host-next:"
@@ -144,6 +146,18 @@ class NextActions:
         return self.db.execute("UPDATE next_action_cards SET state='closed',delete_pending=1,choice=? "
                                "WHERE token=? AND state='open'", (choice, token)).rowcount == 1
 
+    def _choice_feedback(self, card):
+        if card["next_operation_id"]:
+            record = self.coordinator.get(card["next_operation_id"])
+            if (record is not None and (record.chat_id, record.user_id) == (card["chat_id"], card["user_id"])
+                    and record.status_text):
+                return record.status_text
+        return {
+            "continue": "已选择继续搜索，请查看最新消息。",
+            "scan": "已选择扫描 Plex，请查看最新消息。",
+            "exit": "已退出。",
+        }.get(card["choice"], "这条提示已失效。发送 /start 查看可用命令。")
+
     async def _delete(self, card):
         if not card["message_id"]:
             return
@@ -175,20 +189,21 @@ class NextActions:
             if (card is None or card["chat_id"] != update.effective_chat.id
                     or card["user_id"] != update.effective_user.id
                     or card["message_id"] != getattr(query.message, "message_id", None)):
-                await query.answer("请使用当前任务消息中的按钮。")
+                await answer_button(query, "请使用当前任务消息中的按钮。")
                 return
-            if card["state"] != "open" or action not in json.loads(card["actions"]):
-                await query.answer("这条提示已失效。发送 /start 查看可用命令。")
+            if action not in json.loads(card["actions"]):
+                await answer_button(query, "这条提示已失效。发送 /start 查看可用命令。")
+                return
+            if card["state"] != "open":
+                await answer_button(query, self._choice_feedback(card))
                 return
             expired = self.clock() >= card["expires"]
             # Consumption is durable before any Telegram or Feature I/O.
             if not self._close_card(token, "exit" if expired else action):
-                await query.answer("这条提示已失效。发送 /start 查看可用命令。")
+                await answer_button(query, self._choice_feedback(self.get(token)))
                 return
-            try:
-                await asyncio.wait_for(query.answer("已自动退出。" if expired else None), 2)
-            except Exception:
-                pass
+            progress = {"continue": "正在继续搜索…", "scan": "正在准备 Plex 扫描…", "exit": "已退出。"}
+            await answer_button(query, "已自动退出。" if expired else progress[action])
             await self._delete(card)
         if expired or action == "exit":
             return
@@ -212,6 +227,10 @@ class NextActions:
             await self._deliver_result(route, result, card)
         except Exception as exc:
             _LOGGER.warning("Telepiplex next-action launch failed: %s", type(exc).__name__)
+            latest = self.get(token)
+            if latest and latest["next_operation_id"]:
+                await self.application.bot.send_message(chat_id=card["chat_id"], text=self._choice_feedback(latest))
+                return
             await self.application.bot.send_message(chat_id=card["chat_id"],
                 text=f"还无法确认任务是否已启动。请先查看最新消息，确认未启动后再发送 /{command}。")
 
@@ -223,13 +242,13 @@ class NextActions:
         if operation is not None:
             if (operation.get("chat_id"), operation.get("user_id")) != (card["chat_id"], card["user_id"]):
                 raise ValueError("next_action_owner_conflict")
-            self.db.execute("UPDATE next_action_cards SET next_operation_id=? WHERE token=?",
-                            (str(operation.get("operation_id") or ""), card["token"]))
             operation = _with_rendered_keyboard(route, result, operation)
             if operation.get("segment"):
                 record, _segment = self.coordinator.accept_segment_report(route.plugin_id, operation)
             else:
                 record = self.coordinator.report(route.plugin_id, operation)
+            self.db.execute("UPDATE next_action_cards SET next_operation_id=? WHERE token=?",
+                            (record.operation_id, card["token"]))
             await render_operation(self.application, self.router, record)
             return
         for action in result.get("actions") or []:

@@ -128,6 +128,104 @@ async def test_sync_scan_buttons_render_and_dispatch_through_host(sync_host):
 
 
 @run_async
+@pytest.mark.parametrize("mode", ["normal", "edit_timeout", "one_timeout", "fast_completion", "rpc_timeout"])
+async def test_scan_replay_returns_status_without_resubmitting(sync_host, tmp_path, mode):
+    from telegram.error import TimedOut
+    from telegram.ext import ApplicationHandlerStop
+    from app.handlers import interaction_handler
+    from app.runtime.interaction_coordinator import InteractionCoordinator
+
+    host = sync_host
+    host.feature.bind_runtime(host.runtime)
+    coordinator = InteractionCoordinator(tmp_path / "host.db")
+    bot = SimpleNamespace(edit_message_text=AsyncMock(), send_message=AsyncMock(return_value=SimpleNamespace(message_id=501)))
+    app = SimpleNamespace(bot=bot, bot_data={
+        plugin_handler.ROUTER_KEY: host.router, plugin_handler.COORDINATOR_KEY: coordinator,
+    })
+    context = SimpleNamespace(application=app, bot=bot, user_data={})
+    msg = SimpleNamespace(message_id=220, text="选择媒体库", photo=[], reply_text=AsyncMock(), edit_text=AsyncMock())
+    if mode == "edit_timeout":
+        msg.edit_text.side_effect = TimedOut()
+        bot.edit_message_text.side_effect = TimedOut()
+    elif mode == "one_timeout":
+        bot.edit_message_text.side_effect = [TimedOut(), True, True]
+
+    async def report(view):
+        record = coordinator.report("sync", view)
+        await interaction_handler.render_operation(app, host.router, record)
+        return {"accepted": True, "revision": view["revision"]}
+
+    async def finish_tasks():
+        while host.runtime.tasks:
+            await host.runtime.tasks.popitem()[1]
+
+    async def press(data, update_id):
+        query = SimpleNamespace(data=data, answer=AsyncMock(), message=msg, edit_message_text=msg.edit_text)
+        update = SimpleNamespace(effective_chat=SimpleNamespace(id=10), effective_user=SimpleNamespace(id=1),
+                                 effective_message=msg, callback_query=query, update_id=update_id)
+        try:
+            await interaction_handler.operation_gate(update, context)
+            await plugin_handler.dynamic_callback_gateway(update, context)
+        except ApplicationHandlerStop:
+            pass
+        return query.answer.await_args.kwargs.get("text", "")
+
+    original_request = host.route.client.request
+    async def dispatch(*args, **kwargs):
+        result = await original_request(*args, **kwargs)
+        if mode == "fast_completion":
+            await finish_tasks()
+        if mode == "rpc_timeout":
+            raise TimeoutError()
+        return result
+
+    host.feature.host.report_operation = report
+    host.route.client.request = dispatch
+    try:
+        with (patch.object(plugin_handler.init, "check_user", return_value=True),
+              patch.object(interaction_handler.init, "check_user", return_value=True)):
+            await press("sync:scan:12", 1)
+            if mode == "normal":
+                assert "正在提交" in await press("sync:scan:12", 10)
+            await finish_tasks()
+            replay = await press("sync:scan:12", 2)
+            other = await press("sync:scan:all", 3)
+            await finish_tasks()
+        assert len(host.dispatched) == 1
+        assert host.service.scan_requests == [["12"]]
+        assert other == replay
+        if mode == "rpc_timeout":
+            assert "待核对" in replay
+        else:
+            assert "电影" in replay and "正在" not in replay
+        if mode == "fast_completion":
+            assert coordinator.find_message_operation(10, 1, 501).state == "completed"
+            assert "最新任务消息" in msg.edit_text.await_args.args[0]
+        elif mode == "edit_timeout":
+            bot.send_message.assert_awaited_once()
+            assert bot.send_message.await_args.kwargs["text"] == replay
+            assert coordinator.find_message_operation(10, 1, 501).state == "completed"
+        elif mode != "rpc_timeout":
+            assert coordinator.find_message_operation(10, 1, 220).state == "completed"
+        if mode == "normal":
+            with (patch.object(plugin_handler.init, "check_user", return_value=True),
+                  patch.object(interaction_handler.init, "check_user", return_value=True)):
+                msg.message_id = 221
+                await press("sync:scan:page:0", 4)
+                await press("sync:scan:cancel", 5)
+                assert "已退出" in await press("sync:scan:12", 6)
+                assert host.service.scan_requests == [["12"]]
+                msg.message_id = 222
+                await press("sync:scan:page:0", 7)
+                await press("sync:scan:13", 8)
+                await finish_tasks()
+                assert host.service.scan_requests == [["12"], ["13"]]
+                assert len(host.dispatched) == 5
+    finally:
+        coordinator.close()
+
+
+@run_async
 @pytest.mark.parametrize("section", ["plex", "tmdb", "fanart"])
 async def test_sync_config_buttons_render_and_dispatch_through_host(sync_host, section):
     host = sync_host

@@ -14,13 +14,17 @@ except ModuleNotFoundError:  # pragma: no cover - package-imported test/runtime 
     from app import init
 
 from app.runtime.plugin_manager import PluginOperationError
+from app.runtime.telegram_actions import actions_for, message_key
+from app.runtime.telegram_feedback import ProgressMessage, answer_button
 from app.runtime.interaction_coordinator import TERMINAL_STATES
 from app.runtime.search_timeouts import interrupt_search
 from app.runtime.command_catalog import sync_bot_commands
 from app.runtime.poster_grid import build_poster_grid
 from app.runtime.telegram_text import CALLBACK_ACK, MODULE_NAMES, bounded_photo_caption, configure_module_label
 from app.utils.log_sanitizer import sanitize_log_value
-from app.handlers.shared_config_handler import central_config_saved_feedback, clear_host_draft, host_draft
+from app.handlers.shared_config_handler import (
+    central_config_saved_feedback, clear_host_draft, config_result_uncertain, host_draft,
+)
 from app.handlers.interaction_handler import (
     CONFIG_OPERATION_TASKS_KEY,
     COORDINATOR_KEY,
@@ -32,8 +36,10 @@ from app.handlers.interaction_handler import (
     operation_render_lock,
     release_callback_dispatch,
     repair_rejected_callback,
+    render_manual_scan,
     render_operation,
     retry_message_edit,
+    scan_feedback,
 )
 
 
@@ -42,6 +48,7 @@ MANAGER_KEY = "telepiplex_plugin_manager"
 ROUTER_KEY = "telepiplex_plugin_router"
 SESSION_KEY = "telepiplex_plugin_sessions"
 SESSION_TTL_SECONDS = 30 * 60
+_ROLLBACK_GUARD_SECONDS = 60
 _USAGE = (
     "发送 /plugin 打开模块管理。手动命令用法如下。\n"
     "/plugin install <name@version|artifact.tpx>\n"
@@ -280,46 +287,40 @@ async def plugin_command(update, context):
     if manager is None:
         await message.reply_text("模块管理暂不可用，稍后重试 /plugin。")
         return
+    command = str(args[0]).lower() if args else ""
+    if command in _ACTIONS:
+        if len(args) != 2:
+            await message.reply_text(_USAGE)
+            return
+        await _module_action(update, context, manager, command, str(args[1]))
+        return
+    if not args:
+        await _show_feature_overview(message, manager)
+        return
     try:
-        if not args:
-            await _show_feature_overview(message, manager)
-            return
-        command = str(args[0]).lower()
-        if command in _ACTIONS:
-            if len(args) != 2:
-                await message.reply_text(_USAGE)
-                return
-            value = str(args[1])
-            await message.reply_text(f"正在{_ACTIONS[command]} {value}…")
-            result = await getattr(manager, command)(value)
-            _clear_plugin_sessions(context.application.bot_data, result.plugin_id)
-            _clear_config_user_data(context.user_data)
-            if command in {"disable", "remove"}:
-                await _interrupt_unowned_operations(context)
-            menu_suffix = await _sync_command_menu(context)
-            kwargs = {}
-            if command in {"install", "update", "enable", "rollback"}:
-                markup = _config_markup(manager, result.plugin_id)
-                if markup is not None:
-                    kwargs["reply_markup"] = markup
-            await message.reply_text(_module_result(command, result) + menu_suffix, **kwargs)
-            return
         if command == "status" and len(args) == 2:
-            await message.reply_text(_format_status(manager.status(str(args[1]))))
-            return
-        if command == "doctor" and len(args) == 1:
+            text = _format_status(manager.status(str(args[1])))
+        elif command == "doctor" and len(args) == 1:
             statuses = manager.doctor()
-            if not statuses:
-                await message.reply_text("还没有安装模块。发送 /plugin 查看可安装的模块。")
-            else:
-                await message.reply_text("\n\n".join(_format_status(item) for item in statuses))
-            return
-        await message.reply_text(_USAGE)
+            text = "\n\n".join(_format_status(item) for item in statuses) or "还没有安装模块。发送 /plugin 查看可安装的模块。"
+        else:
+            text = _USAGE
     except Exception as exc:
-        await message.reply_text(_module_error(exc))
+        text = _module_error(exc)
+    await ProgressMessage(message.reply_text).finish(text)
 
 
 async def _show_feature_overview(message, manager):
+    progress = ProgressMessage(message.reply_text)
+    await progress.start("正在获取模块列表…")
+    try:
+        text, kwargs = await _feature_overview(manager)
+    except Exception as exc:
+        text, kwargs = _module_error(exc), {}
+    await progress.finish(text, **kwargs)
+
+
+async def _feature_overview(manager):
     statuses = []
     rows = []
     updates = []
@@ -395,91 +396,138 @@ async def _show_feature_overview(message, manager):
     kwargs = {}
     if rows:
         kwargs["reply_markup"] = InlineKeyboardMarkup(rows)
-    await message.reply_text("\n".join(lines), **kwargs)
+    return "\n".join(lines), kwargs
+
+
+def _module_status(manager, plugin_id):
+    try:
+        return manager.status(plugin_id)
+    except Exception:
+        return {}
+
+
+def _module_timeout(manager, command, value, before):
+    plugin_id, _, requested = value.partition("@")
+    if not re.fullmatch(r"[a-z][a-z0-9-]{0,63}", plugin_id):
+        return "操作结果待核对，请先用 /plugin 查看模块状态。"
+    current = _module_status(manager, plugin_id)
+    version = current.get("version")
+    target = before.get("previous_version") if command == "rollback" else requested
+    if command in {"install", "update", "rollback"} and version and version == target:
+        return f"{plugin_id} 当前版本为 {version}。"
+    if command == "remove" and current.get("state") == "absent":
+        return f"{plugin_id} 当前未安装。"
+    if command in {"disable", "enable"} and current.get("enabled") is (command == "enable"):
+        return f"{plugin_id} 当前已{'启用' if current['enabled'] else '停用'}。"
+    return f"操作结果待核对，请先用 /plugin status {plugin_id} 查看模块状态。"
+
+
+async def _module_action(update, context, manager, command, value, *, decline=False):
+    query = update.callback_query
+    progress = ProgressMessage.for_update(update)
+    actions = actions_for(context.application)
+    key = message_key(update, "module")
+    # A notification's confirm/decline buttons and the choices on a /plugin
+    # panel all replace the same message. Only its first choice may run.
+    pending = "正在处理更新通知…" if decline else f"正在{_ACTIONS[command]}模块…"
+    previous = actions.claim(key, pending)
+    if previous:
+        if query:
+            await answer_button(query, previous.text)
+        else:
+            await progress.finish(previous.text)
+        return
+    if query:
+        await answer_button(query)
+    if decline:
+        text = f"已跳过本次更新（{value}）。"
+        actions.finish(key, text)
+        await progress.finish(text)
+        return
+
+    before = {}
+    rollback_key = None
+    if command == "rollback" and re.fullmatch(r"[a-z][a-z0-9-]{0,63}", value):
+        # Two different Telegram messages can request opposite rollbacks.
+        rollback_key = (*key[:2], f"rollback:{value}")
+        before = _module_status(manager, value)
+        prior = actions.get(rollback_key)
+        if prior and prior.version and before.get("version") and prior.version != before["version"]:
+            actions.forget(rollback_key)
+        prior = actions.claim(rollback_key, pending, abandoned_after=_ROLLBACK_GUARD_SECONDS)
+        if prior:
+            text = prior.text + " 本次未重复回滚，请先核对版本。"
+            actions.finish(key, text)
+            await progress.finish(text)
+            return
+
+    try:
+        await progress.start(f"正在{_ACTIONS[command]} {value}…")
+        result = await getattr(manager, command)(value)
+    except asyncio.CancelledError:
+        text = "操作被中断，请先用 /plugin 核对模块状态。"
+        actions.finish(key, text)
+        if rollback_key:
+            actions.finish(rollback_key, text, ttl=_ROLLBACK_GUARD_SECONDS)
+        raise
+    except Exception as exc:
+        uncertain = isinstance(exc, TimeoutError) or getattr(exc, "code", "") in {
+            "deadline_exceeded", "install_timeout", "activation_rollback_failed",
+        }
+        text = _module_timeout(manager, command, value, before) if uncertain else _module_error(exc)
+        if rollback_key:
+            if uncertain:
+                actions.finish(rollback_key, text, ttl=_ROLLBACK_GUARD_SECONDS)
+            else:
+                actions.forget(rollback_key)
+        actions.finish(key, text)
+        await progress.finish(text)
+        return
+
+    # Persist the outcome before menu synchronization or Telegram delivery.
+    text = _module_result(command, result)
+    actions.finish(key, text)
+    if rollback_key:
+        actions.finish(rollback_key, text, version=result.version, ttl=_ROLLBACK_GUARD_SECONDS)
+    elif command in {"install", "update", "remove"}:
+        actions.forget((*key[:2], f"rollback:{result.plugin_id}"))
+    _clear_plugin_sessions(context.application.bot_data, result.plugin_id)
+    _clear_config_user_data(context.user_data)
+    try:
+        if command in {"disable", "remove"}:
+            await _interrupt_unowned_operations(context)
+        text += await _sync_command_menu(context)
+    except Exception as exc:
+        _LOGGER.warning("模块切换后的界面刷新失败 error_type=%s", type(exc).__name__)
+        text += "\n界面暂未刷新，请用 /plugin 查看。"
+    markup = _config_markup(manager, result.plugin_id) if command in {"install", "update", "enable", "rollback"} else None
+    await progress.finish(text, **({"reply_markup": markup} if markup is not None else {}))
+
+
+async def _module_callback(update, context, command, pattern):
+    query = update.callback_query
+    manager = context.application.bot_data.get(MANAGER_KEY)
+    match = pattern.fullmatch(str(query.data or ""))
+    if not init.check_user(update.effective_user.id):
+        error = "当前账号无权管理模块。"
+    elif match is None:
+        error = f"{_ACTIONS[command]}按钮已失效。请重新打开 /plugin。"
+    elif manager is None:
+        error = "模块管理暂不可用，稍后重试 /plugin。"
+    else:
+        await _module_action(update, context, manager, command, match.group("reference"),
+                             decline=match.groupdict().get("action") == "decline")
+        return
+    await answer_button(query)
+    await query.edit_message_text(error)
 
 
 async def plugin_install_callback(update, context):
-    query = update.callback_query
-    await query.answer()
-    if not init.check_user(update.effective_user.id):
-        await query.edit_message_text("当前账号无权管理模块。")
-        return
-
-    match = _HOST_INSTALL_CALLBACK_RE.fullmatch(str(query.data or ""))
-    if match is None:
-        await query.edit_message_text("安装按钮已失效。请重新打开 /plugin。")
-        return
-    manager = context.application.bot_data.get(MANAGER_KEY)
-    if manager is None:
-        await query.edit_message_text("模块管理暂不可用，稍后重试 /plugin。")
-        return
-
-    reference = match.group("reference")
-    try:
-        await query.edit_message_text(f"正在安装 {reference}…")
-        result = await manager.install(reference)
-        _clear_plugin_sessions(context.application.bot_data, result.plugin_id)
-        _clear_config_user_data(context.user_data)
-        menu_suffix = await _sync_command_menu(context)
-        kwargs = {}
-        markup = _config_markup(manager, result.plugin_id)
-        if markup is not None:
-            kwargs["reply_markup"] = markup
-        await query.edit_message_text(
-            _module_result("install", result) + menu_suffix,
-            **kwargs,
-        )
-    except Exception as exc:
-        await query.edit_message_text(_module_error(exc))
+    await _module_callback(update, context, "install", _HOST_INSTALL_CALLBACK_RE)
 
 
 async def plugin_update_callback(update, context):
-    query = update.callback_query
-    try:
-        await query.answer()
-    except Exception as exc:
-        _log_feature_event(
-            "warning",
-            "feature.update_callback_answer_failed",
-            update,
-            None,
-            error_code=type(exc).__name__,
-        )
-    if not init.check_user(update.effective_user.id):
-        await query.edit_message_text("当前账号无权管理模块。")
-        return
-
-    match = _HOST_UPDATE_CALLBACK_RE.fullmatch(str(query.data or ""))
-    if match is None:
-        await query.edit_message_text("更新按钮已失效。请重新打开 /plugin。")
-        return
-
-    reference = match.group("reference")
-    if match.group("action") == "decline":
-        await query.edit_message_text(f"已跳过本次更新（{reference}）。")
-        return
-
-    manager = context.application.bot_data.get(MANAGER_KEY)
-    if manager is None:
-        await query.edit_message_text("模块管理暂不可用，稍后重试 /plugin。")
-        return
-
-    try:
-        await query.edit_message_text(f"正在更新 {reference}…")
-        result = await manager.update(reference)
-        _clear_plugin_sessions(context.application.bot_data, result.plugin_id)
-        _clear_config_user_data(context.user_data)
-        menu_suffix = await _sync_command_menu(context)
-        kwargs = {}
-        markup = _config_markup(manager, result.plugin_id)
-        if markup is not None:
-            kwargs["reply_markup"] = markup
-        await query.edit_message_text(
-            _module_result("update", result) + menu_suffix,
-            **kwargs,
-        )
-    except Exception as exc:
-        await query.edit_message_text(_module_error(exc))
+    await _module_callback(update, context, "update", _HOST_UPDATE_CALLBACK_RE)
 
 
 def _format_status(status: dict) -> str:
@@ -705,11 +753,22 @@ async def dynamic_callback_gateway(update, context):
             except Exception:
                 pass
             return
-        if data == encoded_data:
-            try:
-                await query.answer(text=CALLBACK_ACK)
-            except Exception:
-                pass
+        scan_key = None
+        if (data == encoded_data and namespace == "sync" and route.plugin_id == "sync"
+                and payload.startswith("scan:") and not payload.startswith("scan:page:")
+                and isinstance(getattr(getattr(query, "message", None), "message_id", None), int)):
+            scan_key = message_key(update, "scan")
+            actions = actions_for(context.application)
+            pending = "正在退出扫描…" if payload == "scan:cancel" else "正在提交 Plex 扫描…"
+            previous = actions.claim(scan_key, pending)
+            if previous:
+                await answer_button(query, scan_feedback(update, coordinator, previous))
+                return
+            await answer_button(query)
+            await ProgressMessage.for_update(update).start(pending)
+        elif data == encoded_data:
+            await answer_button(query, CALLBACK_ACK)
+        scan_result = None
         try:
             epoch = settings_epoch(context, update)
             async with asyncio.timeout(30):
@@ -725,12 +784,27 @@ async def dynamic_callback_gateway(update, context):
                     deadline=30,
                     idempotency_key=f"telegram:{getattr(update, 'update_id', '')}",
                 )
+            if scan_key:
+                operation = result.get("operation") or {}
+                status = "扫描请求已处理，请查看最新任务消息。"
+                if not operation:
+                    status = "已退出扫描。" if payload == "scan:cancel" else "未提交扫描，请用 /scan 重新选择。"
+                actions.finish(scan_key, status, operation_id=str(operation.get("operation_id") or ""))
+                scan_result = actions.get(scan_key)
             await deliver_feature_result(update, context, route, result, epoch)
             if exit_record is not None:
                 # An expired-plan response can carry only a session hint, or
                 # a legacy Feature may return an incompatible segment.
                 await interrupt_search(context.application, exit_record)
         except Exception as exc:
+            if scan_key:
+                if scan_result:
+                    text = scan_feedback(update, coordinator, scan_result)
+                else:
+                    text = "扫描请求结果待核对，请先查看 Plex 扫描进度。"
+                    actions.finish(scan_key, text)
+                await ProgressMessage.for_update(update).finish(text)
+                return
             if exit_record is not None and await interrupt_search(context.application, exit_record):
                 return
             await release_claim()
@@ -1046,6 +1120,15 @@ async def handle_feature_result(update, context, route, result: dict, *, source_
     if isinstance(result, dict) and "config_patch" in result:
         await _apply_feature_config_patch(update, context, route, result, source_epoch=source_epoch)
         return
+    query = getattr(update, "callback_query", None)
+    menu_id = getattr(getattr(query, "message", None), "message_id", None)
+    if (operation_record is not None and operation_segment is None and route.plugin_id == "sync"
+            and isinstance(menu_id, int)
+            and str(getattr(query, "data", "")).startswith("sync:scan:")
+            and (operation_record.chat_id, operation_record.user_id) == _session_key(update)):
+        if not await render_manual_scan(context.application, operation_record, menu_id):
+            await ProgressMessage.for_update(update).finish("扫描请求已处理，请查看最新任务消息。")
+        return
     native_feedback_only = operation_record is None and _native_callback_source(update, context)
     if (
         operation_record is not None
@@ -1262,11 +1345,13 @@ def merge_nested_patch(current: dict, patch: dict) -> dict:
 
 async def _apply_feature_config_patch(update, context, route, result: dict, *, source_epoch=None):
     patch = result.get("config_patch")
-    prefer_edit = bool(getattr(update, "callback_query", None))
+    progress = ProgressMessage.for_update(update)
+    if _native_callback_source(update, context) or _message_has_photo(update.effective_message):
+        progress = ProgressMessage(update.effective_message.reply_text)
 
     async def finish(state, text):
         _finish_feature_config_operation(context, route, result, state=state, status_text=text)
-        await _feature_feedback(update, text, prefer_edit=prefer_edit, context=context)
+        await progress.finish(text)
 
     if not isinstance(patch, dict) or not patch:
         await finish("failed", "配置内容无效。本次修改未保存，请重新打开 /config。")
@@ -1314,13 +1399,8 @@ async def _apply_feature_config_patch(update, context, route, result: dict, *, s
                 "cancel_event": cancel_event,
                 "plugin_id": route.plugin_id,
             }
-    await _feature_feedback(
-        update,
-        "正在保存配置…",
-        prefer_edit=prefer_edit,
-        context=context,
-    )
     try:
+        await progress.start("正在保存配置…")
         configure = manager.configure_patch if central_mode else manager.configure
         source = getattr(getattr(route, 'client', None), 'process', None)
         def should_cancel():
@@ -1339,8 +1419,10 @@ async def _apply_feature_config_patch(update, context, route, result: dict, *, s
     except PluginOperationError as exc:
         if exc.code == "config_cancelled":
             await finish("rolled_back", "已取消，仍使用原设置。")
-        elif cancel_event.is_set():
+        elif cancel_event.is_set() or exc.code == "config_rollback_failed":
             await finish("partially_rolled_back", "恢复结果未知，请在 /config 核对。")
+        elif config_result_uncertain(exc):
+            await finish("interrupted", "保存结果待核对，请先在 /config 查看当前设置。")
         else:
             await finish("failed", _module_error(exc))
         return
@@ -1581,6 +1663,10 @@ async def _render_actions(
                     "warning", "feature.message_edit_failed", update, route,
                     error=f"{type(exc).__name__}: {exc}",
                 )
+                if (route.plugin_id == "sync" and operation_record is None
+                        and str(getattr(update.callback_query, "data", "")).startswith("sync:scan:")
+                        and reply_markup is None):
+                    await ProgressMessage(update.effective_message.reply_text).finish(text)
                 return False, None, None
             edited_source = True
         elif action["kind"] == "send_message":

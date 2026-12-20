@@ -1831,6 +1831,18 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
                 71,
             )
 
+    async def test_feature_config_delivery_timeout_does_not_cancel_write_or_override_success(self):
+        from telegram.error import TimedOut
+        from app.handlers.plugin_handler import handle_feature_result
+
+        update, context, manager = self._request([])
+        update.callback_query = SimpleNamespace(edit_message_text=AsyncMock(side_effect=TimedOut()))
+        route = SimpleNamespace(plugin_id="search", manifest=SimpleNamespace(callbacks=("search",)))
+        await handle_feature_result(update, context, route, {"config_patch": {"ai": {"model": "new"}}})
+        self.assertEqual(len(manager.configurations), 1)
+        self.assertEqual(manager.configs["search"]["ai"]["model"], "new")
+        update.effective_message.reply_text.assert_awaited_once_with("配置已更新。")
+
     async def test_feature_config_patch_from_callback_updates_original_message(self):
         from app.handlers.plugin_handler import handle_feature_result
 
@@ -1961,6 +1973,87 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
         )
         update.effective_message.reply_text.assert_not_awaited()
 
+    async def test_module_command_delivery_errors_never_override_completed_changes(self):
+        from telegram.error import TimedOut
+        from app.handlers.plugin_handler import plugin_command
+
+        for command, result in (("disable", "已停用"), ("enable", "已启用"), ("remove", "已移除")):
+            with self.subTest(command=command):
+                update, context, manager = self._request([command, "echo"])
+                update.effective_message.message_id = 48
+                progress = SimpleNamespace(message_id=49, edit_text=AsyncMock(side_effect=TimedOut()))
+                send = update.effective_message.reply_text
+                send.side_effect = [progress, TimedOut(), True]
+                with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+                    await plugin_command(update, context)
+                    update.update_id += 1
+                    await plugin_command(update, context)
+                self.assertEqual(manager.calls, [(command, "echo")])
+                self.assertIn(result, send.await_args.args[0])
+                self.assertNotIn("未完成", str(send.await_args_list))
+
+    async def test_install_claim_precedes_telegram_feedback_and_blocks_other_panel_choices(self):
+        from telegram.error import TimedOut
+        from app.handlers.plugin_handler import plugin_install_callback
+
+        update, context, manager = self._request([])
+        query = SimpleNamespace(data="host-plugin-install:confirm:echo@1.0.0", answer=AsyncMock(),
+                                message=SimpleNamespace(message_id=44), edit_message_text=AsyncMock())
+        update.callback_query = query
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def install(value):
+            started.set()
+            await release.wait()
+            return await manager._operation("install", value)
+
+        manager.install = AsyncMock(side_effect=install)
+        query.answer.side_effect = [TimedOut(), True, True]
+        query.edit_message_text.side_effect = TimedOut()
+        with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+            first = asyncio.create_task(plugin_install_callback(update, context))
+            await asyncio.wait_for(started.wait(), 2)
+            try:
+                query.data = "host-plugin-install:confirm:other@1.0.0"
+                await plugin_install_callback(update, context)
+                self.assertIn("正在安装", query.answer.await_args.kwargs["text"])
+            finally:
+                release.set()
+                await first
+            await plugin_install_callback(update, context)
+        manager.install.assert_awaited_once_with("echo@1.0.0")
+        self.assertIn("已安装 echo", query.answer.await_args.kwargs["text"])
+        self.assertIn("已安装 echo", update.effective_message.reply_text.await_args.args[0])
+
+    async def test_manager_timeout_checks_actual_version_and_keeps_unknown_outcomes_explicit(self):
+        from app.handlers.plugin_handler import plugin_command
+
+        for version, expected in (("2.0.0", "当前版本为 2.0.0"), ("1.0.0", "待核对")):
+            with self.subTest(version=version):
+                update, context, manager = self._request(["update", "echo@2.0.0"])
+                manager.update = AsyncMock(side_effect=TimeoutError("sensitive"))
+                manager.status = Mock(return_value={"version": version})
+                with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+                    await plugin_command(update, context)
+                manager.status.assert_called_once_with("echo")
+                self.assertIn(expected, update.effective_message.reply_text.await_args.args[0])
+                self.assertNotIn("sensitive", str(update.effective_message.reply_text.await_args_list))
+
+    async def test_plugin_overview_reuses_progress_message(self):
+        from app.handlers.plugin_handler import plugin_command
+
+        update, context, manager = self._request([])
+        progress = SimpleNamespace(message_id=101, edit_text=AsyncMock())
+        update.effective_message.reply_text.return_value = progress
+        async def candidates():
+            update.effective_message.reply_text.assert_awaited_once_with("正在获取模块列表…")
+            return []
+        manager.available_plugins = AsyncMock(side_effect=candidates)
+        with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+            await plugin_command(update, context)
+        self.assertIn("模块管理", progress.edit_text.await_args.args[0])
+        update.effective_message.reply_text.assert_awaited_once()
+
     async def test_lifecycle_subcommands_dispatch_exact_arguments(self):
         from app.handlers.plugin_handler import plugin_command
 
@@ -1977,7 +2070,8 @@ class PluginHandlerTest(unittest.IsolatedAsyncioTestCase):
                 update, context, manager = self._request([command, raw])
                 with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
                     await plugin_command(update, context)
-                self.assertEqual(manager.calls, [(command, raw)])
+                before = [("status", raw)] if command == "rollback" else []
+                self.assertEqual(manager.calls, before + [(command, raw)])
                 messages = [call.args[0] for call in update.effective_message.reply_text.await_args_list]
                 self.assertIn(f" {raw}…", messages[0])
                 self.assertIn(expected, messages[-1])

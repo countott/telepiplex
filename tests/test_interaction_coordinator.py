@@ -34,6 +34,25 @@ class InteractionCoordinatorTest(unittest.TestCase):
         report.update(overrides)
         return report
 
+    def test_telegram_receipts_scope_clicks_and_preserve_ambiguous_claims_on_restart(self):
+        from app.runtime.interaction_coordinator import InteractionCoordinator
+
+        key = (10, 1, "scan:44")
+        receipts = self.coordinator.telegram_actions
+        self.assertIsNone(receipts.claim(key, "提交中"))
+        self.assertEqual(receipts.claim(key, "重复").text, "提交中")
+        for other in ((10, 1, "scan:45"), (10, 2, "scan:44"), (20, 1, "scan:44"), (10, 1, "module:44")):
+            self.assertIsNone(receipts.get(other))
+        second = InteractionCoordinator(self.database_path)
+        try:
+            self.assertIn("待核对", second.telegram_actions.claim(key, "重复").text)
+            second.telegram_actions.finish(key, "无权覆盖")
+            self.assertEqual(receipts.get(key).text, "提交中")
+            receipts.finish(key, "已处理", operation_id="job-1")
+            self.assertEqual(second.telegram_actions.claim(key, "重复").operation_id, "job-1")
+        finally:
+            second.close()
+
     def test_reopening_avoids_rewriting_delivered_milestones(self):
         from app.runtime.interaction_coordinator import InteractionCoordinator
         self.coordinator.report("search", self.report())

@@ -29,7 +29,7 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
     async def test_core_runtime_version_matches_current_host_release(self):
         bot_module = await asyncio.to_thread(load_bot_module)
 
-        self.assertEqual(bot_module.get_version(), "v3.18.0-host")
+        self.assertEqual(bot_module.get_version(), "v3.18.1-host")
 
     async def test_uncaught_telegram_error_keeps_incident_number_only_in_machine_log(self):
         from app.utils.logger import Logger
@@ -548,6 +548,27 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
                 "plugins.event_max_attempts",
             ],
         )
+
+    async def test_reload_progress_precedes_reload_and_edit_timeout_preserves_success(self):
+        bot_module = await asyncio.to_thread(load_bot_module)
+        message = SimpleNamespace(message_id=101, edit_text=AsyncMock(side_effect=TimeoutError()))
+        bot = SimpleNamespace(send_message=AsyncMock(return_value=message))
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=42), effective_chat=SimpleNamespace(id=42),
+                                 effective_message=SimpleNamespace(message_id=100))
+        async def reload_configs():
+            bot.send_message.assert_awaited_once_with(chat_id=42, text="正在重新加载配置，请稍候…")
+        manager = SimpleNamespace(central_config_enabled=True, reload_all_configs=AsyncMock(side_effect=reload_configs))
+        context = SimpleNamespace(bot=bot, application=SimpleNamespace(bot_data={"telepiplex_plugin_manager": manager}))
+        with (
+            patch.object(bot_module.init, "check_user", return_value=True),
+            patch.object(bot_module.init, "load_yaml_config"),
+            patch.object(bot_module, "apply_hot_runtime_config", return_value=[]),
+        ):
+            await bot_module.reload(update, context)
+            await bot_module.reload(update, context)
+        manager.reload_all_configs.assert_awaited_once()
+        message.edit_text.assert_awaited_once_with("配置已重新加载。")
+        bot.send_message.assert_awaited_with(chat_id=42, text="配置已重新加载。")
 
     async def test_failed_central_reload_restores_host_runtime_values(self):
         bot_module = await asyncio.to_thread(load_bot_module)

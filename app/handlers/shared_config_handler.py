@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
-import time
 import secrets
+import time
 
 from telepiplex_plugin_sdk.storage_paths import normalize_115_directory
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import ConversationHandler
+from app.runtime.telegram_feedback import ProgressMessage, answer_button
 
 try:
     import init
@@ -17,6 +18,9 @@ except ModuleNotFoundError:
 
 CONFIG_SHARED = 81
 SESSION_KEY = "host_shared_config"
+_LAST_SAVE = "host_config_last_save"
+_SAVE_FEEDBACK_SECONDS = 60
+_SAVING = "正在保存设置，请稍候…"
 _PREFIX = "host-config-shared:"
 _LABELS = {
     "live_action_movie": "真人电影",
@@ -36,7 +40,7 @@ def _keyboard(rows):
 async def _show(update, text, rows=(), *, fresh=False):
     kwargs = {"reply_markup": _keyboard(rows)} if rows else {}
     if update.callback_query is not None and not fresh:
-        await update.callback_query.edit_message_text(text, **kwargs)
+        await ProgressMessage.for_update(update).finish(text, **kwargs)
     else:
         await update.effective_message.reply_text(text, **kwargs)
 
@@ -85,18 +89,67 @@ def central_config_saved_feedback(outcome):
     return "设置已生效。" if details.get("affected_plugins") else "设置已保存。"
 
 
+def config_result_uncertain(exc):
+    return isinstance(exc, TimeoutError) or getattr(exc, "code", "") in {"config_rollback_failed", "deadline_exceeded"}
+
+
+def _save_key(update, action):
+    return _owner(update), getattr(update.effective_message, "message_id", None), action
+
+
+def _repeat_save_feedback(update, context, action):
+    key = _save_key(update, action)
+    draft = host_draft(update, context)
+    if draft and draft.get("stage") == "saving" and draft.get("save_key") == key:
+        return draft["save_progress"]
+    last = context.user_data.get(_LAST_SAVE)
+    if last and last["key"] == key and last["expires"] > time.monotonic():
+        return last["text"]
+    return None
+
+
+async def begin_config_save(update, session, action, progress=_SAVING):
+    # Consume the button before the first edit. A slow reload must not leave
+    # the confirmation keyboard on screen or let a second click submit again.
+    session.update(stage="saving", save_key=_save_key(update, action), save_progress=progress)
+    await ProgressMessage.for_update(update).start(progress)
+
+
+def remember_config_result(update, context, session, text):
+    if host_draft(update, context) is session:
+        # Telegram can deliver a queued double click after the draft is gone.
+        # Keep only the last button and its public result, never the draft.
+        context.user_data[_LAST_SAVE] = {
+            "key": session["save_key"], "text": text,
+            "expires": time.monotonic() + _SAVE_FEEDBACK_SECONDS,
+        }
+
+
+async def finish_config_save(update, context, session, text):
+    remember_config_result(update, context, session, text)
+    if host_draft(update, context) is session:
+        clear_host_draft(update, context)
+    await ProgressMessage.for_update(update).finish(text)
+    return ConversationHandler.END
+
+
 async def shared_config_callback(update, context, *, _action=None):
     query = update.callback_query
+    action = _action or str(query.data or "").removeprefix(_PREFIX)
+    allowed = init.check_user(update.effective_user.id)
     if _action is None:
-        await query.answer()
-    if not init.check_user(update.effective_user.id):
+        feedback = _repeat_save_feedback(update, context, action) if allowed else None
+        await answer_button(query, feedback)
+        if feedback or (allowed and _repeat_save_feedback(update, context, action)):
+            # A concurrent click can consume the button during Telegram's acknowledgement.
+            return None  # Leave the current conversation and message untouched.
+    if not allowed:
         await _show(update, "当前账号无权修改配置。")
         return ConversationHandler.END
     manager = context.application.bot_data.get("telepiplex_plugin_manager")
     if manager is None or getattr(manager, "central_config_enabled", False) is not True:
         await _show(update, "暂时无法读取设置。请检查 config.yaml 后再打开 /config。")
         return ConversationHandler.END
-    action = _action or str(query.data or "").removeprefix(_PREFIX)
     from app.handlers.settings_editor import open_basics, open_section, editor_action, navigation
     from app.runtime.config_settings import LABELS, RECOVERY
     if action.startswith('e:'):
@@ -109,6 +162,11 @@ async def shared_config_callback(update, context, *, _action=None):
         return await open_section(update, context, manager, action[3:])
     if action == "open":
         return await open_basics(update, context)
+    if action.startswith("confirm:") and (
+        not session or session.get("stage") != "confirm" or action != "confirm:" + str(session.get("confirm_id"))
+    ):
+        await _show(update, "旧配置按钮已失效，请使用当前面板。", fresh=True)
+        return None
     if session is None:
         await _show(update, "配置会话已失效，请重新打开 /config。")
         return ConversationHandler.END
@@ -119,25 +177,25 @@ async def shared_config_callback(update, context, *, _action=None):
         clear_host_draft(update, context)
         await _show(update, "已退出公共配置。")
         return ConversationHandler.END
-    if action.startswith("confirm:") and action == "confirm:"+str(session.get("confirm_id")) and session.get("stage") == "confirm":
-        # Consume before awaiting so repeated callbacks cannot submit twice.
-        session["stage"] = "saving"
+    if action.startswith("confirm:"):
+        await begin_config_save(update, session, action)
         try:
             outcome = await manager.configure_shared(
                 deepcopy(session["patch"]), expected=deepcopy(session["expected"]),
             )
         except Exception as exc:
+            if config_result_uncertain(exc):
+                return await finish_config_save(update, context, session, "保存结果待核对，请先在 /config 查看当前设置。")
             if getattr(exc, "code", "") == "config_conflict":
-                clear_host_draft(update, context)
-                await _show(update, "公共配置已变化，未保存。请重新打开 /config。")
-                return ConversationHandler.END
-            session["stage"] = "confirm"
+                return await finish_config_save(update, context, session, "公共配置已变化，未保存。请重新打开 /config。")
+            session.update(stage="confirm", confirm_id=secrets.token_hex(6))
             controls = navigation(session) if session.get('module') else [("退出", "cancel")]
-            await _show(update, "未能保存，草稿已保留。", [[("重试保存", action)], controls])
+            text = "未能保存，草稿已保留。"
+            remember_config_result(update, context, session, text)
+            markup = _keyboard([[("重试保存", "confirm:" + session["confirm_id"])], controls])
+            await ProgressMessage.for_update(update).finish(text, reply_markup=markup)
             return CONFIG_SHARED
-        clear_host_draft(update, context)
-        await _show(update, central_config_saved_feedback(outcome))
-        return ConversationHandler.END
+        return await finish_config_save(update, context, session, central_config_saved_feedback(outcome))
     if session.get("stage") not in {"choose", "routes"}:
         controls = navigation(session) if session.get('module') else [("退出", "cancel")]
         await _show(update, "请完成当前输入，或退出后重新开始。", [controls])

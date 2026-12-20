@@ -6,7 +6,10 @@ import secrets
 import time
 from jsonschema import Draft202012Validator
 from telegram.ext import ConversationHandler
-from app.handlers.shared_config_handler import CONFIG_SHARED, _owner, _session, _show, central_config_saved_feedback, host_draft, set_host_draft, clear_host_draft
+from app.handlers.shared_config_handler import (
+    CONFIG_SHARED, _owner, _session, _show, begin_config_save, central_config_saved_feedback,
+    clear_host_draft, config_result_uncertain, finish_config_save, host_draft, remember_config_result, set_host_draft,
+)
 from app.runtime.config_settings import (
     ADDRESS_FIELDS, HOST_MODULES, LABELS, NAVIGATION, RECOVERY, SEARCH_PARAMETERS, display_address, setting_rows,
 )
@@ -296,7 +299,7 @@ async def _stage_repair(update, session, value, reset=False):
     return CONFIG_SHARED
 
 
-async def open_section(update,context,manager,target, *, fresh=False, module=None, provider_edits=None):
+async def open_section(update,context,manager,target, *, fresh=False, module=None, provider_edits=None, notice=''):
     s = _new(update,context,target)
     if module:
         s['module'] = module
@@ -345,6 +348,8 @@ async def open_section(update,context,manager,target, *, fresh=False, module=Non
         return ConversationHandler.END
     if 'rows' in s and target not in RECOVERY:
         return await _settings_panel(update, s, fresh=fresh)
+    if notice:
+        text = notice + '\n' + text
     await _show(update,text,buttons+[navigation(s)],fresh=fresh)
     return CONFIG_SHARED
 
@@ -430,13 +435,16 @@ async def editor_action(update,context,manager,action):
                     [[_button(s,'重新预检并迁移','retry')],[('修复原配置','go:recovery')]])
         return CONFIG_SHARED
     if s['stage']=='rows' and op=='retry' and s['target']=='migration':
-        s['stage']='saving'
+        await begin_config_save(update, s, action, '正在预检并迁移配置，请稍候…')
         try:
-            await manager.retry_semantic_migration()
-        except Exception:
-            await _show(update,'迁移未完成。请检查主配置和已安装包，再重新预检。')
-            return ConversationHandler.END
-        return await open_section(update,context,manager,'migration')
+            result = await manager.retry_semantic_migration()
+        except Exception as exc:
+            if config_result_uncertain(exc):
+                return await finish_config_save(update, context, s, '迁移结果待核对，请先在 /config 查看迁移诊断。')
+            return await finish_config_save(update, context, s, '迁移未完成。请检查主配置和已安装包，再重新预检。')
+        text = '预检发现冲突，请先修复。' if (result or {}).get('blockers') else '配置迁移检查已完成。'
+        remember_config_result(update, context, s, text)
+        return await open_section(update,context,manager,'migration',notice=text)
     if (s['stage']=='rows' or (s['stage']=='editor_confirm' and staged)) and op.startswith('row') and op[3:].isdigit():
         i=int(op[3:])
         if i<len(s.get('rows',[])):
@@ -510,7 +518,7 @@ async def editor_action(update,context,manager,action):
     if s['stage']=='editor_confirm' and op=='stage_provider' and _can_switch_provider(s):
         return await open_module(update, context, manager, module, provider_edits=staged)
     if s['stage']=='editor_confirm' and op=='save':
-        s['stage']='saving'
+        await begin_config_save(update, s, action)
         try:
             if staged:
                 outcome = await manager.save_settings(staged.values(), search_parameters=s.get('cross_provider', False))
@@ -522,6 +530,8 @@ async def editor_action(update,context,manager,action):
                 raise ValueError('Empty configuration draft')
             text=central_config_saved_feedback(outcome)
         except Exception as exc:
+            if config_result_uncertain(exc):
+                return await finish_config_save(update, context, s, '保存结果待核对，请先在 /config 查看当前设置。')
             if getattr(exc, 'code', '') == 'config_conflict':
                 text = '设置在编辑期间已变化，未保存。请重新打开 /config。'
             else:
@@ -531,19 +541,18 @@ async def editor_action(update,context,manager,action):
                 text = f'{target}有误，请修改后再保存。' if target else '未能保存，请检查设置。'
             if (staged and getattr(exc, 'code', '') == 'invalid_config'
                     and host_draft(update, context) is s):
+                remember_config_result(update, context, s, text)
                 if s['target'] == 'module':
                     return await open_module(update, context, manager, module, provider_edits=staged, notice=text)
                 return await _settings_panel(update, s, text)
             if (s['target'] in RECOVERY and getattr(exc,'code','')!='config_conflict'
                     and host_draft(update, context) is s):
+                remember_config_result(update, context, s, text)
                 s.update(stage='rows', nonce=secrets.token_hex(5))
                 await _show(update, text+'\n草稿已保留。',
                             _setting_buttons(s)+[[_button(s,'取消','cancel')]])
                 return CONFIG_SHARED
-        if host_draft(update, context) is s:
-            clear_host_draft(update, context)
-        await _show(update,text)
-        return ConversationHandler.END
+        return await finish_config_save(update, context, s, text)
     await _show(update,'此步骤已失效，请使用当前配置面板。')
     return CONFIG_SHARED
 

@@ -3516,6 +3516,11 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
         )
         gate_task = asyncio.create_task(operation_gate(accepted, context))
         await asyncio.wait_for(busy_started.wait(), timeout=1)
+        duplicate = self.callback_update(encoded, message_id=92)
+        with self.assertRaises(ApplicationHandlerStop):
+            await operation_gate(duplicate, context)
+        duplicate.callback_query.answer.assert_awaited_once_with(text="正在核对作品信息…")
+        client.request.assert_not_awaited()
         self.coordinator.accept_segment_report(
             "search",
             self.report(

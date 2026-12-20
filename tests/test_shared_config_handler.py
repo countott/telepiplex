@@ -162,6 +162,119 @@ class SharedConfigHandlerTest(unittest.IsolatedAsyncioTestCase):
                 for secret in ("private-token", "replacement-secret", "result-secret"):
                     self.assertNotIn(secret, message)
 
+    async def _tmdb_confirmation(self):
+        from app.handlers.shared_config_handler import shared_config_callback, shared_config_message
+
+        update, context, manager = self.request()
+        query = update.callback_query
+        update.effective_message.message_id = 123
+        await shared_config_callback(update, context)
+        query.data = "host-config-shared:tmdb"
+        await shared_config_callback(update, context)
+        update.effective_message.text = "replacement-secret"
+        await shared_config_message(update, context)
+        query.data = query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+        return update, context, manager
+
+    async def test_telegram_timeouts_do_not_cancel_or_repeat_a_confirmed_save(self):
+        from telegram.error import TimedOut
+        from app.handlers.shared_config_handler import shared_config_callback
+
+        with patch("app.handlers.shared_config_handler.init.check_user", return_value=True):
+            update, context, manager = await self._tmdb_confirmation()
+            query = update.callback_query
+            query.answer.side_effect = TimedOut()
+            query.edit_message_text.side_effect = TimedOut()
+            await shared_config_callback(update, context)
+            update.effective_message.reply_text.assert_awaited_once_with("设置已保存。")
+            self.assertNotIn("replacement-secret", str(context.user_data))
+            self.assertNotIn("private-token", str(context.user_data))
+
+            query.answer.side_effect = None
+            await shared_config_callback(update, context)
+            query.answer.assert_awaited_with(text="设置已保存。")
+            update.effective_message.reply_text.assert_awaited_once()
+            manager.configure_shared.assert_awaited_once()
+
+    async def test_migration_progress_and_replay_preserve_the_new_panel(self):
+        from app.handlers.shared_config_handler import shared_config_callback, host_draft
+        from app.handlers.settings_editor import open_section
+
+        update, context, manager = self.request()
+        query = update.callback_query
+        manager.migration_status = lambda: {"blockers": ["features.sync"]}
+        await open_section(update, context, manager, "migration")
+        query.data = query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard[0][1].callback_data
+
+        async def migrate():
+            query.edit_message_text.assert_awaited_with("正在预检并迁移配置，请稍候…")
+            await shared_config_callback(update, context)
+            query.answer.assert_awaited_with(text="正在预检并迁移配置，请稍候…")
+            return manager.migration_status()
+
+        manager.retry_semantic_migration = AsyncMock(side_effect=migrate)
+        with patch("app.handlers.shared_config_handler.init.check_user", return_value=True):
+            await shared_config_callback(update, context)
+            self.assertIn("预检发现冲突", query.edit_message_text.await_args.args[0])
+            latest = host_draft(update, context)
+            query.edit_message_text.reset_mock()
+            await shared_config_callback(update, context)
+            query.answer.assert_awaited_with(text="预检发现冲突，请先修复。")
+            query.edit_message_text.assert_not_awaited()
+            self.assertIs(host_draft(update, context), latest)
+        manager.retry_semantic_migration.assert_awaited_once()
+
+    async def test_save_result_only_matches_the_recent_button_in_its_original_chat(self):
+        from app.handlers.shared_config_handler import shared_config_callback
+
+        with (patch("app.handlers.shared_config_handler.init.check_user", return_value=True),
+              patch("app.handlers.shared_config_handler.time") as clock):
+            clock.monotonic.return_value = 100
+            update, context, manager = await self._tmdb_confirmation()
+            query = update.callback_query
+            await shared_config_callback(update, context)
+            query.edit_message_text.reset_mock()
+            for chat, message, now in ((11, 123, 101), (10, 124, 102), (10, 123, 161)):
+                update.effective_chat.id, update.effective_message.message_id = chat, message
+                clock.monotonic.return_value = now
+                await shared_config_callback(update, context)
+                self.assertIn("失效", update.effective_message.reply_text.await_args.args[0])
+                update.effective_message.reply_text.reset_mock()
+            query.edit_message_text.assert_not_awaited()
+            manager.configure_shared.assert_awaited_once()
+
+    async def test_uncertain_config_commit_never_offers_blind_retry(self):
+        from app.handlers.shared_config_handler import shared_config_callback, host_draft
+
+        with patch("app.handlers.shared_config_handler.init.check_user", return_value=True):
+            update, context, manager = await self._tmdb_confirmation()
+            manager.configure_shared.side_effect = TimeoutError()
+            await shared_config_callback(update, context)
+            self.assertIsNone(host_draft(update, context))
+            self.assertIn("待核对", update.callback_query.edit_message_text.await_args.args[0])
+            self.assertNotIn("reply_markup", update.callback_query.edit_message_text.await_args.kwargs)
+            await shared_config_callback(update, context)
+            self.assertIn("待核对", update.callback_query.answer.await_args.kwargs["text"])
+            manager.configure_shared.assert_awaited_once()
+
+    async def test_failed_save_requires_the_new_retry_button(self):
+        from app.handlers.shared_config_handler import shared_config_callback
+
+        with patch("app.handlers.shared_config_handler.init.check_user", return_value=True):
+            update, context, manager = await self._tmdb_confirmation()
+            query = update.callback_query
+            manager.configure_shared.side_effect = [RuntimeError("reload failed"), SimpleNamespace(details={})]
+            await shared_config_callback(update, context)
+            retry = query.edit_message_text.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+            self.assertEqual(retry.text, "重试保存")
+            self.assertNotEqual(retry.callback_data, query.data)
+            await shared_config_callback(update, context)
+            manager.configure_shared.assert_awaited_once()
+            query.data = retry.callback_data
+            await shared_config_callback(update, context)
+            self.assertEqual(manager.configure_shared.await_count, 2)
+            query.edit_message_text.assert_awaited_with("设置已保存。")
+
     async def test_route_edit_preserves_other_kinds_and_cancel_never_writes(self):
         from app.handlers.shared_config_handler import shared_config_callback, shared_config_message
 

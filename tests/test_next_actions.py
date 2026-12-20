@@ -104,8 +104,10 @@ class NextActionsTest(unittest.IsolatedAsyncioTestCase):
         card = await self.offer()
         self.worker._deliver_result = AsyncMock()
         self.client.request.reset_mock()
-        await asyncio.gather(self.worker.callback(self.update(card, "continue")),
-                             self.worker.callback(self.update(card, "scan")), self.worker.run_once())
+        first, replay = self.update(card, "continue"), self.update(card, "scan")
+        await asyncio.gather(self.worker.callback(first), self.worker.callback(replay), self.worker.run_once())
+        first.callback_query.answer.assert_awaited_once_with(text="正在继续搜索…")
+        replay.callback_query.answer.assert_awaited_once_with(text="已选择继续搜索，请查看最新消息。")
         assert self.client.request.await_count == 1
         assert self.bot.delete_message.await_count == 1
 
@@ -236,6 +238,10 @@ class NextActionsTest(unittest.IsolatedAsyncioTestCase):
         assert new.stage == "series_scope"
         assert new.details["parent_operation_id"] == "old"
         assert self.coordinator.get_active_segment(new.operation_id).message_id == 201
+        replay = self.update(card, "continue")
+        await self.worker.callback(replay)
+        replay.callback_query.answer.assert_awaited_once_with(text=new.status_text[:200])
+        assert self.coordinator.active(10, 1).operation_id == new.operation_id
         self.bot.delete_message.assert_awaited_once_with(chat_id=10, message_id=200)
         sent = self.bot.send_message.await_args.kwargs
         assert "Series" in sent["text"]
