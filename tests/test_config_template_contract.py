@@ -228,3 +228,31 @@ def test_descriptor_leaf_follows_local_pointer_and_preserves_title():
     schema["$defs"]["token"] = {"$ref": "#/$defs/token"}
     with pytest.raises(CentralConfigError):
         leaf_schema(schema, ("sources", 0, "catalog"))
+
+
+def test_search_projects_legacy_limits_only_for_packages_capped_at_eight():
+    from app.runtime.config_projection import ProjectionContract, project_feature_config
+    from app.runtime.config_settings import setting_rows
+
+    document = yaml.safe_load((ROOT / 'config/config.yaml.example').read_text(encoding='utf-8'))
+    schema = json.loads((ROOT / 'features/search/config.schema.json').read_text(encoding='utf-8'))
+    defaults = yaml.safe_load((ROOT / 'features/search/config.default.yaml').read_text(encoding='utf-8'))
+    prowlarr = document['features']['search']['prowlarr']
+    assert prowlarr['result_limit'] == 8
+    for original in (1, 7, 8, 9, 10, 11, 12):
+        prowlarr['result_limit'] = original
+        projected = project_feature_config('search', defaults, document=document, contract=ProjectionContract(schema))
+        assert projected['search']['prowlarr']['result_limit'] == min(original, 8)
+        Draft202012Validator(schema).validate(projected)
+        assert prowlarr['result_limit'] == original
+        rows = setting_rows(None, 'search_prowlarr', document=document, contract=(defaults, schema))
+        row = next(row for row in rows if row.field == 'search.prowlarr.result_limit')
+        assert row.display == (f'{original}，实际 8' if original > 8 else str(original))
+
+    prowlarr['result_limit'] = 13
+    projected = project_feature_config('search', defaults, document=document, contract=ProjectionContract(schema))
+    assert not Draft202012Validator(schema).is_valid(projected)
+    schema['properties']['search']['properties']['prowlarr']['properties']['result_limit']['maximum'] = 12
+    prowlarr['result_limit'] = 12
+    projected = project_feature_config('search', defaults, document=document, contract=ProjectionContract(schema))
+    assert projected['search']['prowlarr']['result_limit'] == 12

@@ -1,5 +1,7 @@
 import asyncio
+import base64
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 import unittest
 import threading
 from unittest.mock import Mock, patch
@@ -7,6 +9,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from telepiplex_plugin_sdk import FeatureError
+from telepiplex_search import raw_results
 from telepiplex_search.adapters import prowlarr
 from telepiplex_search.context import runtime_context
 from telepiplex_search.service import SearchFeature
@@ -152,6 +155,39 @@ class RawSearchTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(options["idempotency_key"].startswith(self.plan_id + ":release:"))
         self.assertEqual(self.feature.operations[self.operation_id]["state"], "handed_off")
 
+    async def test_relative_and_absolute_dates_keep_their_place_across_pages_and_sorts(self):
+        start = datetime(2026, 12, 20, 12, tzinfo=timezone.utc)
+        self.responses = [release(i, ageMinutes=i) for i in (1, 2, 3, 4, 6)]
+        self.responses.append(release(
+            5, ageMinutes=None, publishDate=(start - timedelta(minutes=5)).isoformat(),
+        ))
+        with patch.object(raw_results, "datetime", wraps=datetime) as clock, \
+                patch.object(raw_results, "sorted_releases", wraps=raw_results.sorted_releases) as sort:
+            clock.now.return_value = start
+            first = await self.start()
+            self.assertIn("Release.05", first["status_text"])
+            clock.now.return_value = start + timedelta(minutes=2)
+            next_page = await self.click(f"search:raw_page:{self.plan_id}:1")
+            self.assertIn("Release.06", next_page["operation"]["status_text"])
+            self.assertNotIn("Release.05", next_page["operation"]["status_text"])
+            self.assertEqual(sort.call_count, 1)
+            await self.click(f"search:raw_sort:{self.plan_id}:title")
+            again = await self.click(f"search:raw_sort:{self.plan_id}:age")
+            self.assertEqual(first["status_text"], again["operation"]["status_text"])
+            self.assertEqual(sort.call_count, 3)
+        self.assertEqual(len(self.requests), 1)
+
+    async def test_missing_size_sorts_last_and_small_files_keep_their_size(self):
+        self.responses = [release(1, size=None, categories=7), release(2, size=1024**2)]
+        await self.start()
+        for _ in range(2):
+            result = await self.click(f"search:raw_sort:{self.plan_id}:size")
+            text = result["operation"]["status_text"]
+            self.assertLess(text.index("1MB"), text.index("大小未知"))
+            self.assertNotIn("0.00 GB", text)
+        result = await self.click(f"search:raw_sort:{self.plan_id}:category")
+        self.assertIn("Release.01", result["operation"]["status_text"])
+
     async def test_peers_sort_prioritizes_seeders_then_leechers(self):
         self.responses = [release(1, seeders=3, leechers=5), release(2, seeders=2, leechers=500), release(3, seeders=3, leechers=1)]
         await self.start()
@@ -193,10 +229,72 @@ class RawSearchTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(":raw_sort:" in b["callback_data"] for b in self.buttons(report)))
         self.assertEqual(self.host.calls, [])
 
+    async def test_detail_page_uses_the_confirmed_magnet_guid_and_keeps_private_url_local(self):
+        raw = bytes(range(20))
+        self.responses = [release(
+            1, magnetUrl="", guid="magnet:?xt=urn:btih:" + raw.hex(),
+            downloadUrl="https://site.example/download/1",
+            infoUrl="https://site.example/item/1?passkey=private-value",
+        )]
+        report = await self.start()
+        await self.click(self.buttons(report)[0]["callback_data"])
+        preview = await self.click(f"search:raw_path:{self.plan_id}:0")
+        self.assertNotIn("private-value", str(preview))
+        self.assertEqual(len(self.requests), 1)
+        expected = "magnet:?xt=urn:btih:" + base64.b32encode(raw).decode() + "&dn=Selected"
+        other = "magnet:?xt=urn:btih:" + "a" * 40
+        html = f'<a href="{other}">Other</a><a href="{expected.replace("&", "&amp;")}">Selected</a>'
+        with patch.object(prowlarr.requests, "get", side_effect=[
+            requests.ConnectionError("private-value"),
+            Mock(status_code=200, content=html.encode(), headers={}, text=html),
+        ]) as get:
+            started = await self.confirm_download()
+            self.assertEqual(started["operation"]["stage"], "resolving_release")
+            self.assertNotIn("正在提交", str(started["actions"]))
+            await self.runtime.run("search-submit-")
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(len(self.host.calls), 1)
+        self.assertEqual(self.host.calls[0][2]["link"], expected)
+        self.assertNotIn("private-value", str(self.host.reports) + str(self.host.calls))
+
+    async def test_last_ambiguous_release_explains_skip_and_leaves_only_raw_exit(self):
+        self.responses = [release(1, magnetUrl="", downloadUrl="https://site.example/download/1")]
+        report = await self.start()
+        await self.click(self.buttons(report)[0]["callback_data"])
+        await self.click(f"search:raw_path:{self.plan_id}:0")
+        text = "\n".join(release(n)["magnetUrl"] for n in (1, 2))
+        with patch.object(prowlarr.requests, "get", return_value=Mock(
+            status_code=200, headers={}, text=text, content=text.encode(),
+        )):
+            await self.confirm_download()
+            await self.runtime.run("search-submit-")
+        empty = self.host.reports[-1]
+        self.assertIn("多条磁力链接", empty["status_text"])
+        self.assertIn("/pr", empty["status_text"])
+        self.assertEqual([b["text"] for b in self.buttons(empty)], ["退出"])
+        self.assertEqual(self.host.calls, [])
+
     async def test_no_results_closes_operation(self):
         self.responses = []
         report = await self.start()
         self.assertEqual(report["state"], "completed")
+        self.assertNotIn(self.plan_id, self.feature.plans)
+        self.assertEqual(self.host.calls, [])
+
+    async def test_last_broken_link_leaves_only_exit_and_invalidates_navigation(self):
+        self.responses = [release(1)]
+        report = await self.start()
+        self.feature.release_resolver = lambda item: ""
+        await self.click(self.buttons(report)[0]["callback_data"])
+        await self.click(f"search:raw_path:{self.plan_id}:0")
+        await self.confirm_download()
+        await self.runtime.run("search-submit-")
+        empty = self.host.reports[-1]
+        self.assertIn("/pr", empty["status_text"])
+        self.assertEqual([b["text"] for b in self.buttons(empty)], ["退出"])
+        with self.assertRaises(FeatureError):
+            await self.click(f"search:raw_sort:{self.plan_id}:age")
+        await self.click(self.buttons(empty)[0]["callback_data"])
         self.assertNotIn(self.plan_id, self.feature.plans)
         self.assertEqual(self.host.calls, [])
 

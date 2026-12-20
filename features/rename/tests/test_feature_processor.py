@@ -5910,7 +5910,7 @@ class FeatureSourceContractTest(unittest.TestCase):
         self.assertEqual(manifest["version"], "2.12.2")
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertIn('version = "2.12.2"', project)
-        self.assertIn('telepiplex-plugin-sdk==2.8.0', project)
+        self.assertIn('telepiplex-plugin-sdk==2.9.0', project)
 
     def test_inventory_command_is_visible_and_config_command_is_hidden(self):
         manifest = yaml.safe_load(

@@ -16,6 +16,7 @@ from datetime import date
 from types import MappingProxyType
 
 from telepiplex_plugin_sdk import FeatureError
+from telepiplex_plugin_sdk.release_links import submission_info_hash
 from telepiplex_plugin_sdk.operation_cache import OperationCache
 from telepiplex_plugin_sdk.media_metadata import resolve_category_route
 
@@ -93,7 +94,7 @@ from .direct_plan import (
     build_direct_entity_plan,
 )
 from .input_contract import classify_search_input, contains_url
-from .identity_presentation import build_identity_presentation, country_labels, retain_candidate_presentation
+from .identity_presentation import build_identity_presentation, country_labels, retain_candidate_presentation, scope_label
 from .log_sanitizer import sanitize_log_value
 from .metadata_resolutions import MetadataResolutionStore
 from .subtitle_context import build_subtitle_context
@@ -116,9 +117,10 @@ from .edition_evidence import merge_edition_options
 from .edition_selection import edition_choices, edition_menu, scope_with_edition
 from .release_editions import matches_edition
 from .release_gate import gate_releases
-from .release_identity import confirmed_releases, stable_release_id, IncrementalReleases
+from .release_identity import confirmed_releases, expected_info_hash, stable_release_id, IncrementalReleases
 from .release_report import (
-    ReleasePage, circled_number, display_versions, release_confirmation, release_page_key,
+    MAX_RELEASES_PER_RESOLUTION, ReleasePage, circled_number, display_versions,
+    release_confirmation, release_page_key,
 )
 from .release_score import rank_releases
 from .raw_search import RawSearch
@@ -2056,7 +2058,7 @@ class SearchFeature:
         if changing:
             stored.pop("release_page", None)
             stored["release_by_id"] = {}
-            self._display_ranked_releases(stored, stored["_edition_ranked"])
+            self._display_ranked_releases(stored, stored["_ranked_releases"])
             return self._show_release_page(plan_id, stored)
         if stored.get("edition_before_scope"):
             return self._series_scope_action(plan_id, stored)
@@ -2128,7 +2130,7 @@ class SearchFeature:
                 return
             action = (result.get("actions") or [{}])[0]
             recovery_details = deepcopy(action.get("data") or {})
-            if plan_id in self.plans and (stored.get("results") or stored.get("_edition_ranked")):
+            if plan_id in self.plans and (stored.get("results") or stored.get("_ranked_releases")):
                 await self._report_operation(
                     operation_id,
                     state="awaiting_input",
@@ -2233,7 +2235,23 @@ class SearchFeature:
             self._release_plan(plan_id)
 
     @staticmethod
-    def _release_view(plan_id, stored, *, requested="", fallback="", running=False):
+    def _release_title(stored, fallback=""):
+        contract = stored.get("private_confirmed_contract") or {}
+        identity = contract.get("identity") or {}
+        title = _text(identity.get("chinese_title") or identity.get("official_english_title")
+                      or identity.get("english_title") or identity.get("canonical_latin_title"))
+        if title and (year := _text(identity.get("year"))):
+            title = f"{title} ({year})"
+        return title or (stored.get("plan") or {}).get("raw_query") or fallback or "搜索结果"
+
+    @staticmethod
+    def _release_scope(stored):
+        contract = stored.get("private_confirmed_contract") or {}
+        if (contract.get("retrieval") or {}).get("media_type") == "series":
+            return scope_label(contract, "series")
+        return ""
+
+    def _release_view(self, plan_id, stored, *, requested="", fallback="", running=False):
         page = ReleasePage.from_versions(
             stored.get("results") or (), requested or stored.get("release_page", ""),
         )
@@ -2243,13 +2261,7 @@ class SearchFeature:
             stored["release_page"] = page.key
         elif requested:
             page = ReleasePage.from_versions(stored.get("results") or (), stored.get("release_page", ""))
-        contract = stored.get("private_confirmed_contract") or {}
-        identity = contract.get("identity") or {}
-        title = _text(identity.get("chinese_title") or identity.get("official_english_title")
-                      or identity.get("english_title") or identity.get("canonical_latin_title"))
-        if title and (year := _text(identity.get("year"))):
-            title = f"{title} ({year})"
-        title = title or (stored.get("plan") or {}).get("raw_query") or fallback or "搜索结果"
+        title = self._release_title(stored, fallback)
         summary = dict(stored.get("indexer_summary") or {})
         stopped = not running and summary.get("final") is False
         if stopped:
@@ -2257,7 +2269,9 @@ class SearchFeature:
         view = page.render(
             plan_id, title, summary,
             edition=(stored.get("selected_edition") or {}).get("label", ""),
-            can_switch=not running and bool(stored.get("_edition_ranked")),
+            can_switch=not running and bool(stored.get("edition_options") and stored.get("_ranked_releases")),
+            gate=stored.get("gate_report"),
+            scope=self._release_scope(stored),
         )
         if running:
             view["data"]["allow_running_callbacks"] = True
@@ -2320,16 +2334,34 @@ class SearchFeature:
             control="cancel",
             details={},
         )
-        task_id = f"search-submit-{operation_id}"
-        task = self.runtime.spawn(
-            self._submission_task(plan_id, stored, release_id, operation_id),
-            task_id=task_id,
-        )
+        # The previous, failed release may still be finishing its Host report.
+        task_id = f"search-submit-{operation_id}-{release_id}"
+        worker = self._submission_task(plan_id, stored, release_id, operation_id)
+        try:
+            task = self.runtime.spawn(worker, task_id=task_id)
+        except Exception as exc:
+            worker.close()
+            stored.pop("selected_release_id", None)
+            stored["pending_release_id"] = release_id
+            preview = release_confirmation(
+                plan_id, release_id, release_by_id[release_id], stored.get("selected_path") or "",
+                notice="未提交下载，请重试或返回结果。",
+            )
+            restored = self._advance_operation(
+                operation_id, state="awaiting_input", stage="release_confirmation",
+                status_text=preview["text"], control="exit", details=preview["data"],
+            )
+            log_search_event(
+                runtime_context.logger, "search.background_task_failed",
+                search_session_id=plan_id, level="warning", operation_id=operation_id,
+                stage="resolving_release", error_type=type(exc).__name__,
+            )
+            return {"actions": [], "operation": restored}
         self.operations[operation_id].update({"task": task, "task_id": task_id})
         return {
             "actions": [{
                 "kind": "edit_message",
-                "text": "正在提交 115 下载…",
+                "text": operation_view["status_text"],
             }],
             "operation": operation_view,
         }
@@ -2355,13 +2387,13 @@ class SearchFeature:
             ):
                 task.cancel()
 
-    async def _submission_task(self, plan_id, stored, raw_index, operation_id):
+    async def _submission_task(self, plan_id, stored, release_id, operation_id):
         if self.operations[operation_id].get("state") in {"cancelled", "interrupted"}:
             return
         stored["submission_task_started"] = True
         try:
             result = await self._submit_release(
-                plan_id, stored, raw_index, operation_id
+                plan_id, stored, release_id, operation_id
             )
             if result.get("release_resolution_recovered"):
                 action = (result.get("actions") or [{}])[0]
@@ -2386,6 +2418,11 @@ class SearchFeature:
                     control="",
                 )
         except asyncio.CancelledError:
+            # A replacement can be selected while Host is still acknowledging
+            # the refreshed list. Cancelling the old worker must not end it.
+            if (stored.get("selected_release_id") != release_id
+                    or self.operations[operation_id]["state"] in {"cancelled", "interrupted"}):
+                return
             self._log_completed_once(
                 plan_id,
                 stored,
@@ -4292,11 +4329,11 @@ class SearchFeature:
         try:
             configured_limit = int(
                 (((self.config.get("search") or {}).get("prowlarr") or {})
-                 .get("result_limit") or 12)
+                 .get("result_limit") or MAX_RELEASES_PER_RESOLUTION)
             )
         except (TypeError, ValueError):
-            configured_limit = 12
-        return min(12, max(1, configured_limit))
+            configured_limit = MAX_RELEASES_PER_RESOLUTION
+        return min(MAX_RELEASES_PER_RESOLUTION, max(1, configured_limit))
 
     def _global_prowlarr_timeout(self) -> float:
         value = (
@@ -4359,14 +4396,13 @@ class SearchFeature:
         window = stored.get("_release_window")
         if window is not None and self.release_rank is rank_releases and window.contract is contract:
             gate, results = window.update(raw_items, len(raw_items))
-            conflicts = window.conflicts
+            scored = None if window.shared_url else window.scores
         else:
-            deduplicated, conflicts = confirmed_releases(raw_items, contract)
+            deduplicated, _ = confirmed_releases(raw_items, contract)
             gate = gate_releases(deduplicated, contract)
             results = self.release_rank(list(gate.eligible), len(gate.eligible))
-        for identity in conflicts:
-            stored.setdefault("release_by_id", {}).pop(identity, None)
-        results = self._display_ranked_releases(stored, results)
+            scored = None
+        results = self._display_ranked_releases(stored, results, scored=scored)
         if runtime_context.logger:
             log_search_event(
                 runtime_context.logger,
@@ -4387,23 +4423,25 @@ class SearchFeature:
         stored["gate_report"] = gate
         return gate, results
 
-    def _display_ranked_releases(self, stored, ranked):
-        # Keep the complete gated ranking in this live plan only. Filtering
-        # after the resolution caps would hide less common editions.
-        if stored.get("edition_options"):
-            stored["_edition_ranked"] = ranked
-        release_by_id = stored.setdefault("release_by_id", {})
+    def _display_ranked_releases(self, stored, ranked, *, scored=None):
+        # Keep the full scoring order for edition changes and failed-link replacements.
+        stored["_ranked_releases"] = ranked
+        # A rank change alone must not invalidate a button already delivered.
+        # Refresh its facts and drop it if later evidence disqualifies it.
+        previous = stored.get("release_by_id") or {}
         if option := stored.get("selected_edition"):
             ranked = [item for item in ranked if matches_edition(item, option)]
-            if release_by_id:
-                # A later site may supply contradictory labels for a previously
-                # selectable magnet. Retain valid old buttons across rank changes.
-                release_by_id = stored["release_by_id"] = {
-                    key: item for item in ranked if (key := stable_release_id(item)) in release_by_id
-                }
+            scored = None
+        retained = {}
+        if previous:
+            if scored is not None:
+                retained = {key: scored[key] for key in previous if key in scored}
+            else:
+                retained = {key: item for item in ranked if (key := stable_release_id(item)) in previous}
         results = display_versions(ranked, self._release_limit())
         for item in results:
-            release_by_id[stable_release_id(item)] = item
+            retained[stable_release_id(item)] = item
+        stored["release_by_id"] = retained
         stored["results"] = results
         return results
 
@@ -4422,7 +4460,7 @@ class SearchFeature:
             self._update_release_results(stored, raw_items, contract)
         stored["indexer_summary"] = indexer_summary
         view = self._release_view(plan_id, stored, fallback=query)
-        if not stored.get("results") and not stored.get("_edition_ranked"):
+        if not stored.get("results") and not stored.get("_ranked_releases"):
             self._release_plan(plan_id)
             return self._closed(view["text"])
         return {"actions": [{"kind": "edit_message", **view}]}
@@ -4860,18 +4898,21 @@ class SearchFeature:
         release_id: str,
         error_kind: str,
     ) -> dict:
+        notice = {
+            "ambiguous_magnet": "无法从多条磁力链接中确认所选片源，已跳过。",
+            "magnet_mismatch": "链接与所选片源不符，已移除此片源。",
+            "timeout": "获取下载链接超时，已移除此片源。",
+        }.get(error_kind, "链接不可用，已移除此片源。")
         if stored.get("kind") == "raw":
-            return self.raw_search.remove_release(plan_id, stored, release_id)
-        release_by_id = stored.setdefault("release_by_id", {})
-        release_by_id.pop(release_id, None)
+            return self.raw_search.remove_release(plan_id, stored, release_id, notice)
+        # A failed link removes only this release. Refill from the complete
+        # ranking, even for works without an edition menu.
         remaining = [
-            item for item in stored.get("_edition_ranked") or stored.get("results") or []
+            item for item in stored["_ranked_releases"]
             if stable_release_id(item) != release_id
         ]
-        if stored.get("edition_options"):
-            remaining = self._display_ranked_releases(stored, remaining)
-        else:
-            stored["results"] = remaining
+        stored["release_by_id"] = {}
+        self._display_ranked_releases(stored, remaining)
         stored["selection_frozen"] = False
         stored.pop("selected_release_id", None)
         if runtime_context.logger:
@@ -4884,8 +4925,10 @@ class SearchFeature:
                 f"remaining={len(remaining)}"
             )
         view = self._release_view(plan_id, stored)
-        if remaining or stored.get("_edition_ranked"):
-            view["text"] = "链接不可用，已移除此片源。\n" + view["text"]
+        if remaining:
+            view["text"] = notice + "\n" + view["text"]
+        elif error_kind == "ambiguous_magnet":
+            view["text"] = notice + "\n没有其他片源。退出后重搜。"
         else:
             view["text"] = "没有可用下载链接。退出后重搜。"
         return {
@@ -4904,29 +4947,31 @@ class SearchFeature:
             item = (stored.get("release_by_id") or {})[release_id]
         except KeyError:
             raise FeatureError("invalid_release", "selected release is invalid") from None
+        operation = self.operations[operation_id]
+        expected = expected_info_hash(item)
+        error_kind = "magnet_missing"
         try:
-            link = await asyncio.to_thread(self.release_resolver, item)
+            async with asyncio.timeout(self._global_prowlarr_timeout()):
+                link = await asyncio.to_thread(self.release_resolver, item)
         except Exception as exc:
-            return self._remove_unresolvable_release(
-                plan_id,
-                stored,
-                release_id,
-                type(exc).__name__,
-            )
-        if not str(link).startswith("magnet:?"):
-            return self._remove_unresolvable_release(
-                plan_id,
-                stored,
-                release_id,
-                "magnet_missing",
-            )
+            link = ""
+            if isinstance(exc, TimeoutError):
+                error_kind = "timeout"
+            elif isinstance(exc, ProwlarrRequestError):
+                error_kind = exc.kind
+            else:
+                error_kind = type(exc).__name__
+        if operation.get("state") in {"cancelling", "cancelled", "interrupted"}:
+            raise asyncio.CancelledError
+        resolved = submission_info_hash(link)
+        if not resolved or (expected and resolved != expected):
+            if resolved:
+                error_kind = "magnet_mismatch"
+            return self._remove_unresolvable_release(plan_id, stored, release_id, error_kind)
         contract = (
             None if stored.get("kind") == "raw"
             else deepcopy(stored["confirmed_contract"])
         )
-        operation = self.operations[operation_id]
-        if operation.get("state") in {"cancelling", "cancelled", "interrupted"}:
-            raise asyncio.CancelledError
         if not operation.get("search_segment_sealed"):
             await self._report_operation(
                 operation_id,

@@ -14,6 +14,11 @@ def _release_link(item):
             or item.get("download_url") or item.get("downloadUrl") or "")
 
 
+def expected_info_hash(item: dict) -> str:
+    """A numeric or URL guid is opaque. Only a magnet guid identifies the torrent."""
+    return magnet_info_hash(_release_link(item)) or magnet_info_hash(item.get("guid"))
+
+
 def alternate_titles(item, *, link=None):
     """Same-release labels only. Never use another magnet's display name."""
     names = [item.get("sort_title") or item.get("sortTitle"), item.get("fileName") or item.get("filename")]

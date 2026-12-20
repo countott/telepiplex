@@ -1325,7 +1325,7 @@ class PluginManagerTest(unittest.IsolatedAsyncioTestCase):
         updates = await self.manager.available_updates()
 
         self.assertEqual(len(updates), 1)
-        self.assertEqual(resolver.calls, [({"echo": "1.0.0"}, "1.11")])
+        self.assertEqual(resolver.calls, [({"echo": "1.0.0"}, "1.12")])
 
     async def test_overview_shares_one_validated_catalog_and_keeps_install_cache_offline(self):
         import io
@@ -1425,7 +1425,7 @@ class PluginManagerTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(resolver.refreshed, 1)
         self.assertEqual(resolver.calls, [(
             {"echo"},
-            "1.11",
+            "1.12",
             {"demo.echo"},
         )])
 

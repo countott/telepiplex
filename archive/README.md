@@ -25,6 +25,10 @@
 | 跨模块交付 | [审计、迭代和验证记录](audits/) · [迭代 11–15](audits/2026-12-17-iterations-11-15.md) |
 | 迭代 16–20 | [补字幕、跳过作品与续处理](audits/2026-12-18-iterations-16-20.md) · [扫描与结果汇总技术复测](audits/2026-12-18-inventory-performance.md) · 本轮直接写入，基于 [`ca4bbb0`](https://github.com/countott/telepiplex/commit/ca4bbb093cf44011862289e0d8ff44950064ce0a) 的工作区 |
 | 迭代 16–20 后续 | [补字幕的续处理、来源重试与集中确认](audits/2026-12-18-caption-batch-followup.md) · 直接写入本目录，来源为 [`ca4bbb0`](https://github.com/countott/telepiplex/commit/ca4bbb093cf44011862289e0d8ff44950064ce0a) 上完成技术复测后的本地工作区 |
+| 迭代 21–25 | [片源筛选、翻页和失效链接补位](audits/2026-12-20-iterations-21-25.md) · 直接写入本目录，基于 [`749302a`](https://github.com/countott/telepiplex/commit/749302a5fef3ce422662e5e29f71e332b88bbd02) 的工作区 |
+| 迭代 26–30 | [原文结果、下载链接核对与改选](audits/2026-12-20-iterations-26-30.md) · 直接写入本目录，接续同一工作区的迭代 21–25 |
+| 迭代 26–30 后续 | [多条磁力链接的处理决定和补位复测](audits/2026-12-20-magnet-selection.md) · 直接写入本目录，接续迭代 26–30 的本地工作区 |
+| 搜索交互定稿 | [按评分取前 8 条并分组](audits/2026-12-20-ranked-releases.md) · 直接写入本目录，取代第 23、24 轮及补位示例中的翻页和手动筛选方案 |
 | 旧分支 | [Core 分支退役记录](branches/2026-07-26-feature-telepiplex-core.md) |
 | 更早移除的文件 | [历次清理前的脚本、工作流与文档](retired/README.md) |
 

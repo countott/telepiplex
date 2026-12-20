@@ -53,10 +53,92 @@ class ButtonLifecycleTest(unittest.IsolatedAsyncioTestCase):
         identity, results = SimpleNamespace(role="identity"), SimpleNamespace(role="search")
         self.assertEqual(_segment_callback_busy_text(identity, "search:edition:p:1:2"), "正在确认版本…")
         self.assertEqual(_segment_callback_busy_text(results, "search:edition:p:change"), "正在打开版本列表…")
-        self.assertEqual(_segment_callback_busy_text(results, "search:edition:p:2:1"), "正在筛选片源…")
+        self.assertEqual(_segment_callback_busy_text(results, "search:edition:p:2:1"), "正在切换版本…")
         self.assertEqual(_segment_callback_busy_text(identity, "search:edition:p:2:p1"), "正在翻页…")
         self.assertEqual(_segment_callback_busy_text(results, "search:edition:p:all"), "正在显示全部片源…")
         self.assertEqual(_segment_callback_busy_text(results, "search:edition:p:2:back"), "正在返回结果…")
+
+    async def test_release_navigation_keeps_callbacks_within_telegram_limit(self):
+        from app.handlers.interaction_handler import (
+            _decode_segment_callback, _encode_segment_callback, _segment_callback_busy_text,
+        )
+
+        segment = SimpleNamespace(role="search", generation=0xffff, callback_generation=0xfffff)
+        plan_id = "0123456789"
+        for token, expected in (
+            (f"search:release_page:{plan_id}:2160p", "正在切换片源…"),
+            (f"search:raw_page:{plan_id}:2", "正在翻页…"),
+            (f"search:raw_sort:{plan_id}:category", "正在排序…"),
+            (f"search:raw_path:{plan_id}:0", "正在打开下载确认页…"),
+            (f"search:raw_back:{plan_id}", "正在返回搜索结果…"),
+        ):
+            with self.subTest(token=token):
+                self.assertEqual(_segment_callback_busy_text(segment, token), expected)
+                encoded = _encode_segment_callback(token, segment)
+                self.assertLessEqual(len(encoded.encode()), 64)
+                self.assertEqual(_decode_segment_callback(encoded)[0], token)
+
+    async def test_host_routes_resolution_tabs_and_preview_on_the_same_search_message(self):
+        import sys
+        from pathlib import Path
+        from app.handlers.interaction_handler import drain_callback_feedback, operation_gate, operation_markup
+        from app.handlers.plugin_handler import dynamic_callback_gateway
+        from telegram.ext import ApplicationHandlerStop
+
+        root = Path(__file__).resolve().parents[1]
+        with patch.object(sys, "path", [str(root / "features/search/src"), *sys.path]):
+            from telepiplex_search.service import SearchFeature
+
+        feature = SearchFeature(config={}, host=None)
+        owner = {"chat_id": 10, "user_id": 1}
+        initial = feature._new_operation(
+            owner, state="awaiting_input", stage="release_selection",
+            status_text="片源", control="exit", kind="search",
+        )
+        op_id = initial["operation_id"]
+        feature.operations[op_id]["plan_id"] = "p1"
+        stored = feature.plans["p1"] = {"owner": (10, 1), "operation_id": op_id, "selected_path": "/电影"}
+        ranked = [
+            {"title": f"Film.2026.{spec}", "size": n * 1024**3,
+             "magnet_url": f"magnet:?xt=urn:btih:{n:040x}"}
+            for n, spec in enumerate(("2160p.SDR", "1080p.DV.A", "1080p.DV.B"), 1)
+        ]
+        feature._display_ranked_releases(stored, ranked)
+        report = feature._show_release_page("p1", stored)["operation"]
+        _, segment = self.native(**report)
+
+        async def dispatch(method, request, **kwargs):
+            self.assertEqual(method, "callback.dispatch")
+            return await feature.callback(request)
+
+        self.route.client.request.side_effect = dispatch
+
+        async def click(text):
+            record = self.coordinator.get(op_id)
+            current = self.coordinator.get_active_segment(op_id)
+            self.assertEqual((current.segment_id, current.message_id), (segment.segment_id, 92))
+            markup = operation_markup(record, self.router, segment=current)
+            data = next(b.callback_data for row in markup.inline_keyboard for b in row if b.text == text)
+            update = self.fixture.callback_update(data, message_id=92)
+            await operation_gate(update, self.context)
+            with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+                await dynamic_callback_gateway(update, self.context)
+            await drain_callback_feedback(self.context.application, timeout=1)
+            return data
+
+        old = await click("1080p")
+        with self.assertRaises(ApplicationHandlerStop):
+            await operation_gate(self.fixture.callback_update(old, message_id=92), self.context)
+        await click("②")
+        self.assertIn(ranked[2]["title"], self.coordinator.get(op_id).status_text)
+        await click("返回结果")
+        record = self.coordinator.get(op_id)
+        markup = operation_markup(record, self.router, segment=self.coordinator.get_active_segment(op_id))
+        self.assertEqual([button.text for row in markup.inline_keyboard for button in row],
+                         ["2160p", "✓ 1080p", "①", "②", "退出"])
+        await click("退出")
+        self.assertIsNone(self.coordinator.active(10, 1))
+        self.assertFalse(feature.plans)
 
     async def test_search_exit_feedback_does_not_claim_to_process_a_release(self):
         import sys

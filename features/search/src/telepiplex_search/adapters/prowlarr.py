@@ -8,12 +8,16 @@ from collections import Counter
 import hashlib
 from html import unescape
 import re
+from time import monotonic
 from urllib.parse import quote, urljoin, urlparse
 
 import requests
 
+from telepiplex_plugin_sdk.magnet import magnet_info_hash
+from telepiplex_plugin_sdk.release_links import submission_info_hash
+
 from ..context import runtime_context
-from ..release_identity import alternate_titles
+from ..release_identity import alternate_titles, expected_info_hash
 
 
 DEFAULT_PROWLARR_SEARCH_TIMEOUT = 200
@@ -51,9 +55,8 @@ class ProwlarrRequestError(Exception):
         }
 
 
-MAGNET_PATTERN = re.compile(r"^magnet:\?xt=urn:btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})(?:&.*)?$")
 MAGNET_IN_TEXT_PATTERN = re.compile(
-    r"magnet:\?xt=urn:btih:([a-fA-F0-9]{40}|[a-zA-Z2-7]{32})(?:[^\s\"'<>]*)?",
+    r"magnet:\?(?:(?!magnet:\?)[^\s\"'<>])+",
     re.IGNORECASE,
 )
 
@@ -133,10 +136,6 @@ def _warn(message: str):
         warning(message)
 
 
-def _is_magnet_url(url: str) -> bool:
-    return isinstance(url, str) and MAGNET_PATTERN.match(url.strip()) is not None
-
-
 def _normalize_info_hash(info_hash: str) -> str:
     info_hash = str(info_hash or "").strip()
     if re.fullmatch(r"[a-fA-F0-9]{40}", info_hash) or re.fullmatch(r"[a-zA-Z2-7]{32}", info_hash):
@@ -152,8 +151,8 @@ def _build_magnet_url(info_hash: str, display_name: str = "") -> str:
 
 
 def _magnet_from_item_fields(item: dict) -> str:
-    magnet_url = item.get("magnetUrl") or item.get("magnet_url") or item.get("magnet") or ""
-    if _is_magnet_url(magnet_url):
+    magnet_url = str(item.get("magnetUrl") or item.get("magnet_url") or item.get("magnet") or "").strip()
+    if submission_info_hash(magnet_url):
         return magnet_url
 
     info_hash = _normalize_info_hash(item.get("infoHash") or item.get("info_hash") or "")
@@ -411,132 +410,93 @@ def get_prowlarr_indexer_summary(results: list[dict] | None = None) -> dict:
     return summary
 
 
-def _read_bencoded_bytes(data: bytes, pos: int) -> tuple[bytes, int]:
+def _read_bencoded_bytes(data: bytes, pos: int) -> tuple[memoryview, int]:
     colon = data.find(b":", pos)
     if colon == -1:
         raise ValueError("invalid bencode string")
-
     length_text = data[pos:colon]
-    if not length_text.isdigit():
+    if not length_text.isdigit() or (len(length_text) > 1 and length_text.startswith(b"0")):
         raise ValueError("invalid bencode string length")
-
-    length = int(length_text)
     start = colon + 1
-    end = start + length
+    end = start + int(length_text)
     if end > len(data):
         raise ValueError("truncated bencode string")
+    # The pieces field alone can span megabytes. Keep a view of the wire bytes.
+    return memoryview(data)[start:end], end
 
-    return data[start:end], end
 
-
-def _skip_bencoded_value(data: bytes, pos: int) -> int:
-    if pos >= len(data):
-        raise ValueError("truncated bencode value")
-
+def _skip_bencoded_value(data: bytes, pos: int, *, names=None) -> int:
     token = data[pos:pos + 1]
     if token == b"i":
         end = data.find(b"e", pos)
-        if end == -1:
-            raise ValueError("unterminated bencode integer")
+        if end == -1 or not re.fullmatch(rb"0|-?[1-9][0-9]*", data[pos + 1:end]):
+            raise ValueError("invalid bencode integer")
         return end + 1
-
-    if token == b"l":
+    if token in (b"l", b"d"):
         pos += 1
         while pos < len(data) and data[pos:pos + 1] != b"e":
+            if token == b"d":
+                key, pos = _read_bencoded_bytes(data, pos)
+                # Only collect direct children of info, never nested file names.
+                if names is not None and key in (b"name", b"name.utf-8") and data[pos:pos + 1].isdigit():
+                    names[bytes(key)], pos = _read_bencoded_bytes(data, pos)
+                    continue
             pos = _skip_bencoded_value(data, pos)
         if pos >= len(data):
-            raise ValueError("unterminated bencode list")
+            raise ValueError("unterminated bencode container")
         return pos + 1
-
-    if token == b"d":
-        pos += 1
-        while pos < len(data) and data[pos:pos + 1] != b"e":
-            _, pos = _read_bencoded_bytes(data, pos)
-            pos = _skip_bencoded_value(data, pos)
-        if pos >= len(data):
-            raise ValueError("unterminated bencode dict")
-        return pos + 1
-
     if token.isdigit():
         _, pos = _read_bencoded_bytes(data, pos)
         return pos
-
     raise ValueError("unknown bencode value")
-
-
-def _decode_bencoded_value(data: bytes, pos: int = 0):
-    if pos >= len(data):
-        raise ValueError("truncated bencode value")
-
-    token = data[pos:pos + 1]
-    if token == b"i":
-        end = data.find(b"e", pos)
-        if end == -1:
-            raise ValueError("unterminated bencode integer")
-        return int(data[pos + 1:end]), end + 1
-
-    if token == b"l":
-        values = []
-        pos += 1
-        while pos < len(data) and data[pos:pos + 1] != b"e":
-            value, pos = _decode_bencoded_value(data, pos)
-            values.append(value)
-        if pos >= len(data):
-            raise ValueError("unterminated bencode list")
-        return values, pos + 1
-
-    if token == b"d":
-        values = {}
-        pos += 1
-        while pos < len(data) and data[pos:pos + 1] != b"e":
-            key, pos = _read_bencoded_bytes(data, pos)
-            value, pos = _decode_bencoded_value(data, pos)
-            values[key] = value
-        if pos >= len(data):
-            raise ValueError("unterminated bencode dict")
-        return values, pos + 1
-
-    if token.isdigit():
-        return _read_bencoded_bytes(data, pos)
-
-    raise ValueError("unknown bencode value")
-
-
-def _find_torrent_info_slice(torrent_data: bytes) -> bytes:
-    if not torrent_data or torrent_data[:1] != b"d":
-        raise ValueError("torrent metadata must be a bencoded dict")
-
-    pos = 1
-    while pos < len(torrent_data) and torrent_data[pos:pos + 1] != b"e":
-        key, pos = _read_bencoded_bytes(torrent_data, pos)
-        value_start = pos
-        value_end = _skip_bencoded_value(torrent_data, pos)
-        if key == b"info":
-            return torrent_data[value_start:value_end]
-        pos = value_end
-
-    raise ValueError("torrent metadata missing info dict")
 
 
 def magnet_from_torrent_bytes(torrent_data: bytes, display_name: str = "") -> str:
-    info_data = _find_torrent_info_slice(torrent_data)
-    info, _ = _decode_bencoded_value(info_data)
-    torrent_name = ""
-    if isinstance(info, dict):
-        raw_name = info.get(b"name.utf-8") or info.get(b"name")
-        if isinstance(raw_name, bytes):
-            torrent_name = raw_name.decode("utf-8", errors="replace")
+    """Read the original info dictionary once, without decoding the file tree."""
+    if torrent_data[:1] != b"d":
+        raise ValueError("torrent metadata must be a bencoded dict")
+    info_data = None
+    names = {}
+    pos = 1
+    while pos < len(torrent_data) and torrent_data[pos:pos + 1] != b"e":
+        key, pos = _read_bencoded_bytes(torrent_data, pos)
+        if key != b"info":
+            pos = _skip_bencoded_value(torrent_data, pos)
+            continue
+        if info_data is not None or torrent_data[pos:pos + 1] != b"d":
+            raise ValueError("torrent must contain one info dict")
+        start = pos
+        pos = _skip_bencoded_value(torrent_data, start, names=names)
+        info_data = memoryview(torrent_data)[start:pos]
+    if info_data is None or torrent_data[pos:] != b"e":
+        raise ValueError("missing info dict or invalid torrent boundary")
 
+    raw_name = names.get(b"name.utf-8") or names.get(b"name")
+    torrent_name = bytes(raw_name).decode("utf-8", errors="replace") if raw_name else ""
     info_hash = hashlib.sha1(info_data).hexdigest().upper()
     return _build_magnet_url(info_hash, torrent_name or display_name)
 
 
-def _extract_magnet_from_text(text: str) -> str:
+def _extract_magnet_from_text(text: str, *, expected: str = "") -> str:
+    # Distinguish resources by BTIH, including links with reordered or encoded
+    # parameters. Only submit an original link that Download can accept.
+    first_digest = ""
+    candidate = ""
     for match in MAGNET_IN_TEXT_PATTERN.finditer(unescape(text or "")):
         magnet = match.group(0).rstrip(").,;")
-        if _is_magnet_url(magnet):
-            return magnet
-    return ""
+        digest = magnet_info_hash(magnet)
+        if not digest or (expected and digest != expected):
+            continue
+        if first_digest and first_digest != digest:
+            raise ProwlarrRequestError(
+                "无法从多条磁力链接中确认所选片源。", kind="ambiguous_magnet",
+            )
+        first_digest = digest
+        if not candidate and submission_info_hash(magnet):
+            if expected:
+                return magnet
+            candidate = magnet
+    return candidate
 
 
 def _response_text(response) -> str:
@@ -550,22 +510,15 @@ def _response_text(response) -> str:
     return str(content or "")
 
 
-def _fetch_magnet_from_info_page(item: dict, timeout) -> str:
-    info_url = item.get("info_url") or item.get("guidUrl") or item.get("guid_url") or item.get("infoUrl") or ""
-    if not info_url:
-        return ""
-
-    response = requests.get(info_url, timeout=timeout)
-    response.raise_for_status()
-    return _extract_magnet_from_text(_response_text(response))
-
-
-def _fetch_magnet_from_torrent_download(link: str, item: dict, timeout) -> str:
+def _fetch_magnet(link: str, item: dict, deadline: float) -> str:
     current_link = str(link or "").strip()
     for redirect_count in range(MAX_TORRENT_DOWNLOAD_REDIRECTS + 1):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            raise TimeoutError("torrent resolution timed out")
         response = requests.get(
             current_link,
-            timeout=timeout,
+            timeout=remaining,
             allow_redirects=False,
         )
         try:
@@ -580,7 +533,7 @@ def _fetch_magnet_from_torrent_download(link: str, item: dict, timeout) -> str:
             or ""
         ).strip()
         if 300 <= status_code < 400:
-            if _is_magnet_url(location):
+            if submission_info_hash(location):
                 return location
             if (
                 not location
@@ -600,13 +553,15 @@ def _fetch_magnet_from_torrent_download(link: str, item: dict, timeout) -> str:
             continue
 
         response.raise_for_status()
-        magnet_url = _extract_magnet_from_text(_response_text(response))
+        content = getattr(response, "content", b"")
+        # A .torrent can contain unrelated magnets in comments or file names.
+        # Never interpret a bencoded response (even a damaged one) as a page.
+        if isinstance(content, bytes) and content[:1] == b"d" and content[1:2].isdigit():
+            return magnet_from_torrent_bytes(content, item.get("title") or "")
+        magnet_url = _extract_magnet_from_text(_response_text(response), expected=expected_info_hash(item))
         if magnet_url:
             return magnet_url
-        return magnet_from_torrent_bytes(
-            response.content,
-            item.get("title") or "",
-        )
+        raise ValueError("torrent download contains no magnet or torrent")
     raise ValueError("torrent download redirect limit exceeded")
 
 
@@ -615,11 +570,11 @@ def resolve_prowlarr_download_url(item: dict, timeout=None) -> str:
     if magnet_url:
         return magnet_url
 
-    link = item.get("download_url") or item.get("downloadUrl") or ""
-    if _is_magnet_url(link):
+    link = str(item.get("download_url") or item.get("downloadUrl") or "").strip()
+    if submission_info_hash(link):
         return link
 
-    if not link:
+    if not link or link.lower().startswith("magnet:"):
         return ""
 
     protocol = str(item.get("protocol") or "").lower()
@@ -629,20 +584,26 @@ def resolve_prowlarr_download_url(item: dict, timeout=None) -> str:
     if timeout is None:
         timeout = _search_timeout(((runtime_context.config.get("search") or {}).get("prowlarr") or {}))
 
-    torrent_error = None
-    try:
-        return _fetch_magnet_from_torrent_download(link, item, timeout)
-    except Exception as e:
-        torrent_error = e
-        _warn(f"Prowlarr torrent 转磁力失败，将尝试详情页磁力兜底: {e}")
-
-    try:
-        magnet_url = _fetch_magnet_from_info_page(item, timeout)
-        if magnet_url:
-            return magnet_url
-    except Exception as e:
-        raise ProwlarrRequestError(
-            f"Prowlarr torrent 转磁力失败，详情页磁力提取也失败: torrent={torrent_error}; info_page={e}"
-        ) from e
-
-    raise ProwlarrRequestError(f"Prowlarr torrent 转磁力失败: {torrent_error}")
+    deadline = monotonic() + float(timeout)
+    info_url = item.get("info_url") or item.get("guidUrl") or item.get("guid_url") or item.get("infoUrl")
+    sources = [link]
+    if info_url and info_url != link:
+        sources.append(info_url)
+    failures = []
+    for source in sources:
+        try:
+            return _fetch_magnet(source, item, deadline)
+        except ProwlarrRequestError:
+            # A second page cannot disambiguate a result with no trusted BTIH.
+            raise
+        except (TimeoutError, requests.Timeout):
+            failures.append("timeout")
+        except Exception as exc:
+            # Request exceptions may contain the complete private tracker URL.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            failures.append(f"HTTP {status}" if isinstance(status, int) else type(exc).__name__)
+        if monotonic() >= deadline:
+            raise ProwlarrRequestError("Prowlarr 下载链接解析超时。", kind="timeout", retryable=True)
+        if source == link and len(sources) > 1:
+            _warn(f"Prowlarr 直链解析失败，尝试站点详情页（{failures[0]}）。")
+    raise ProwlarrRequestError(f"Prowlarr 下载链接解析失败（{'、'.join(failures)}）。")

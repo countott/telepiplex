@@ -29,7 +29,7 @@ class BotPluginRuntimeStartupTest(unittest.IsolatedAsyncioTestCase):
     async def test_core_runtime_version_matches_current_host_release(self):
         bot_module = await asyncio.to_thread(load_bot_module)
 
-        self.assertEqual(bot_module.get_version(), "v3.17.0-host")
+        self.assertEqual(bot_module.get_version(), "v3.18.0-host")
 
     async def test_uncaught_telegram_error_keeps_incident_number_only_in_machine_log(self):
         from app.utils.logger import Logger

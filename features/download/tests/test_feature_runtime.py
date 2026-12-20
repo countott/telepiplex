@@ -490,6 +490,22 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
             if asyncio.iscoroutine(task):
                 task.close()
 
+    async def test_conflicting_magnet_identities_cannot_create_a_job_or_manual_session(self):
+        from telepiplex_plugin_sdk import FeatureError
+
+        link = "magnet:?xt=urn:btih:" + "a" * 40 + "&xt=urn:btih:" + "b" * 40
+        self.feature.config["save_directories"] = [{"name": "电影", "path": "/Movies"}]
+        result = await self.feature.command({"command": "m", "args": [link], "chat_id": 2, "user_id": 1})
+        self.assertIn("完整磁力链接", result["actions"][0]["text"])
+        self.assertFalse(self.feature.sessions)
+        with self.assertRaises(FeatureError) as caught:
+            await self.feature.download_capability({
+                "method": "submit", "payload": {"link": link, "selected_path": "/Movies"},
+                "context": {"idempotency_key": "must-not-start"},
+            })
+        self.assertEqual(caught.exception.code, "invalid_download")
+        self.assertFalse(self.runtime.tasks)
+
     async def test_submit_returns_job_and_background_publishes_completion(self):
         result = await self.feature.download_capability({
             "method": "submit",
@@ -3164,18 +3180,18 @@ class FeatureSourceContractTest(unittest.TestCase):
         commands = [item["name"] for item in manifest["commands"]]
         self.assertNotIn("config", commands)
         self.assertIn("auth", commands)
-        self.assertEqual(manifest["version"], "2.11.0")
+        self.assertEqual(manifest["version"], "2.11.1")
         self.assertEqual(manifest["optional_requires"], ["subtitle.caption"])
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertEqual(manifest["config_schema_version"], 1)
         self.assertEqual(manifest["state_schema_version"], 1)
-        self.assertEqual(project["project"]["version"], "2.11.0")
+        self.assertEqual(project["project"]["version"], "2.11.1")
         self.assertEqual(
             project["project"]["dependencies"][0],
-            "telepiplex-plugin-sdk==2.8.0",
+            "telepiplex-plugin-sdk==2.9.0",
         )
-        self.assertIn("/tmp/download-2.11.0.tpx", readme)
-        self.assertNotIn("dist/download-2.11.0.tpx", readme)
+        self.assertIn("/tmp/download-2.11.1.tpx", readme)
+        self.assertNotIn("dist/download-2.11.1.tpx", readme)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

@@ -8,6 +8,7 @@ import math
 import re
 
 from .release_identity import stable_release_id
+from .release_report import size_label
 
 
 PAGE_SIZE = 5
@@ -62,18 +63,22 @@ def _sort_value(item, key, now):
         return (_number(item.get("seeders")) or 0) * 1000000 + (
             _number(item.get("leechers")) or 0
         )
-    if key in {"size", "files", "grabs"}:
+    if key == "size":
+        return _number(item.get(key)) or None
+    if key in {"files", "grabs"}:
         return _number(item.get(key))
     if key == "category":
         categories = item.get("categories") or []
+        if not isinstance(categories, list):
+            return None
         names = [str(cat.get("name") or "") for cat in categories if isinstance(cat, dict)]
         return next((name.casefold() for name in names if name), None)
     value = item.get("sort_title") or item.get("title") if key == "title" else item.get(key)
     return str(value).casefold() if value else None
 
 
-def sorted_releases(items, key="age", descending=False):
-    now = datetime.now(timezone.utc)
+def sorted_releases(items, key="age", descending=False, *, now=None):
+    now = now or datetime.now(timezone.utc)
     # Prowlarr defaults to title as its secondary sort. Unknown values go last
     # in either direction; sorting never mutates the cached result rows.
     values = [(item, _sort_value(item, key, now)) for item in items]
@@ -83,13 +88,32 @@ def sorted_releases(items, key="age", descending=False):
     return [item for item, _ in known] + [item for item, value in values if value is None]
 
 
+def _ordered_results(stored):
+    # ageMinutes is fixed at query time. Compare publishDate to that same
+    # instant even after a preview or a switch to another sort and back.
+    if "raw_as_of" not in stored:
+        stored["raw_as_of"] = datetime.now(timezone.utc)
+    items = stored["results"]
+    order = stored["raw_sort"], stored["raw_descending"]
+    cached = stored.get("_raw_order")
+    if cached is None or cached[0] is not items or cached[1] != order:
+        rows = sorted_releases(items, *order, now=stored["raw_as_of"])
+        stored["_raw_order"] = items, order, rows
+        return rows
+    return cached[2]
+
+
 def clipped_text(value, limit=220):
     text = str(value or "")
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
 def result_view(plan_id, stored, *, prefix=""):
-    results = sorted_releases(stored.get("results") or [], stored["raw_sort"], stored["raw_descending"])
+    results = _ordered_results(stored)
+    exit_row = [{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}]
+    if not results:
+        text = (prefix + "\n" if prefix else "") + "没有其他片源。退出后用 /pr 重搜。"
+        return {"kind": "edit_message", "text": text, "data": {"keyboard": [exit_row]}}
     pages = max(1, math.ceil(len(results) / PAGE_SIZE))
     page = min(stored.get("raw_page", 0), pages - 1)
     stored["raw_page"] = page
@@ -101,11 +125,9 @@ def result_view(plan_id, stored, *, prefix=""):
     lines.append(f"{label} {arrow} · {len(results)} 条{page_label}")
     choices = []
     for number, item in enumerate(results[page * PAGE_SIZE:(page + 1) * PAGE_SIZE], 1):
-        size = _number(item.get("size"))
-        size_text = f"{size / 1024**3:.2f} GB" if size is not None else "大小未知"
         seeders = _number(item.get("seeders"))
         published = _date(item.get("publish_date"))
-        facts = [size_text]
+        facts = [size_label(item.get("size"))]
         if seeders is not None:
             facts.append(f"做种 {int(seeders)}")
         if published:
@@ -118,8 +140,6 @@ def result_view(plan_id, stored, *, prefix=""):
             choices.append({"text": str(number), "callback_data": f"search:release:{plan_id}:{raw_release_id(item)}"})
         else:
             lines[-1] += " · 无可用链接" if not item.get("download_url") and not item.get("magnet_url") else " · 协议不支持"
-    if not results:
-        lines.append("无可用片源。退出后用 /pr 重搜。")
     keyboard = [choices] if choices else []
     navigation = []
     for target, label in ((page - 1, "上一页"), (page + 1, "下一页")):
@@ -132,7 +152,7 @@ def result_view(plan_id, stored, *, prefix=""):
         "callback_data": f"search:raw_sort:{plan_id}:{key}",
     } for key, label in SORT_LABELS.items()]
     keyboard += [sorts[index:index + 3] for index in range(0, len(sorts), 3)]
-    keyboard.append([{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}])
+    keyboard.append(exit_row)
     return {"kind": "edit_message", "text": "\n".join(lines), "data": {"keyboard": keyboard}}
 
 

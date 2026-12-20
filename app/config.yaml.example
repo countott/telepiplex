@@ -132,7 +132,7 @@ features:
       categories:
         movie: 2000
         tv: 5000
-      result_limit: 12
+      result_limit: 8
     scoring:
       reject_keywords:
       - 720p

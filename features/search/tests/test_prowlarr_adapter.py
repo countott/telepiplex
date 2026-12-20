@@ -1,5 +1,7 @@
+import base64
+import hashlib
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 import requests
 
@@ -143,6 +145,123 @@ class ProwlarrAdapterTest(unittest.TestCase):
             call.kwargs["allow_redirects"] is False
             for call in get.call_args_list
         ))
+
+    @patch.object(prowlarr.requests, "get")
+    def test_torrent_uses_original_info_bytes_ignoring_comment_and_nested_names(self, get):
+        comment = b"Also see magnet:?xt=urn:btih:" + b"a" * 40 + b"&dn=other release"
+        info = (b"d4:name3:old10:name.utf-87:Release5:filesld4:name5:otheree"
+                b"6:pieces20:" + bytes(range(20)) + b"e")
+        torrent = b"d7:comment%d:" % len(comment) + comment + b"4:info" + info + b"e"
+        response = Mock(status_code=200, headers={}, content=torrent)
+        type(response).text = PropertyMock(side_effect=AssertionError("decoded binary response"))
+        get.return_value = response
+        result = prowlarr.resolve_prowlarr_download_url({
+            "title": "fallback", "protocol": "torrent",
+            "download_url": "https://indexer.example/file",
+        })
+        digest = hashlib.sha1(info).hexdigest().upper()
+        self.assertEqual(result, f"magnet:?xt=urn:btih:{digest}&dn=Release")
+        get.assert_called_once()
+
+    def test_invalid_torrent_cannot_create_a_download(self):
+        for torrent in (
+            b"d4:info3:abce", b"d4:infod4:name3:abce", b"d4:infode4:infodee",
+            b"d4:infod4:name3:abceeextra", b"d4:infod6:lengthi-0eee",
+            b"d4:infod6:lengthi1xeee", b"d4:infod4:name99:abcee",
+        ):
+            with self.subTest(torrent=torrent), self.assertRaises(ValueError):
+                prowlarr.magnet_from_torrent_bytes(torrent)
+
+    @patch.object(prowlarr.requests, "get")
+    def test_truncated_torrent_cannot_fall_back_to_its_own_comment(self, get):
+        comment = b"magnet:?xt=urn:btih:" + b"a" * 40 + b" other"
+        data = b"d7:comment%d:" % len(comment) + comment + b"4:infod4:name7:Rele"
+        get.return_value = Mock(status_code=200, headers={}, content=data, text=data.decode())
+        with self.assertRaises(prowlarr.ProwlarrRequestError):
+            prowlarr.resolve_prowlarr_download_url({
+                "protocol": "torrent", "download_url": "https://indexer.example/file",
+            })
+
+    @patch.object(prowlarr.requests, "get")
+    def test_redirects_and_detail_fallback_share_one_timeout(self, get):
+        magnet = "magnet:?xt=urn:btih:" + "a" * 40
+        get.side_effect = [
+            Mock(status_code=302, headers={"Location": "/download/second"}),
+            requests.ConnectionError("private download URL"),
+            Mock(status_code=200, headers={}, text=magnet, content=magnet.encode()),
+        ]
+        with patch.object(prowlarr, "monotonic", side_effect=[10, 10, 12, 13, 14]):
+            result = prowlarr.resolve_prowlarr_download_url({
+                "protocol": "torrent", "download_url": "https://indexer.example/download/1",
+                "info_url": "https://indexer.example/item/1",
+            }, timeout=5)
+        self.assertEqual(result, magnet)
+        self.assertEqual([c.kwargs["timeout"] for c in get.call_args_list], [5, 3, 1])
+        self.assertEqual(get.call_args_list[1].args[0], "https://indexer.example/download/second")
+
+    @patch.object(prowlarr.requests, "get")
+    def test_expired_download_does_not_start_detail_request(self, get):
+        get.side_effect = requests.Timeout("private download URL")
+        with patch.object(prowlarr, "monotonic", side_effect=[10, 10, 16]):
+            with self.assertRaises(prowlarr.ProwlarrRequestError) as caught:
+                prowlarr.resolve_prowlarr_download_url({
+                    "protocol": "torrent", "download_url": "https://indexer.example/download/1",
+                    "info_url": "https://indexer.example/item/1",
+                }, timeout=5)
+        self.assertEqual(caught.exception.kind, "timeout")
+        get.assert_called_once()
+
+    @patch.object(prowlarr.requests, "get")
+    def test_download_errors_do_not_disclose_private_urls_or_exception_messages(self, get):
+        secret = "https://indexer.example/download?passkey=private-value"
+        get.side_effect = [
+            requests.HTTPError(f"HTTP error {secret}", response=Mock(status_code=403)),
+            requests.ConnectionError("another-private-value"),
+        ]
+        with patch.object(runtime_context, "logger") as logger:
+            with self.assertRaises(prowlarr.ProwlarrRequestError) as caught:
+                prowlarr.resolve_prowlarr_download_url({
+                    "protocol": "torrent", "download_url": secret,
+                    "info_url": "https://indexer.example/item/1",
+                })
+        report = str(caught.exception.as_dict()) + repr(logger.mock_calls)
+        self.assertIn("403", report)
+        self.assertIn("ConnectionError", report)
+        self.assertNotIn("private-value", report)
+        self.assertNotIn("indexer.example", report)
+        self.assertIsNone(caught.exception.__context__)
+
+    @patch.object(prowlarr.requests, "get")
+    def test_ambiguous_download_cannot_fall_through_to_an_unverified_detail_link(self, get):
+        first = "magnet:?xt=urn:btih:" + "a" * 40
+        for other in (
+            "magnet:?xt=urn:btih:" + "b" * 40,
+            "magnet:?dn=Other&amp;xt=urn:btih:" + "c" * 40,
+            "magnet:?xt=urn%3Abtih%3A" + "d" * 40,
+        ):
+            with self.subTest(other=other):
+                get.reset_mock()
+                html = f'<a href="{first}">One</a><a href="{other}">Two</a>'
+                get.side_effect = [
+                    Mock(status_code=200, headers={}, text=html, content=html.encode()),
+                    Mock(status_code=200, headers={}, text=first, content=first.encode()),
+                ]
+                with self.assertRaises(prowlarr.ProwlarrRequestError) as caught:
+                    prowlarr.resolve_prowlarr_download_url({
+                        "protocol": "torrent", "download_url": "https://indexer.example/download",
+                        "info_url": "https://indexer.example/details",
+                    })
+                self.assertEqual(caught.exception.kind, "ambiguous_magnet")
+                self.assertNotIn("magnet:?", str(caught.exception))
+                get.assert_called_once()
+
+    def test_same_torrent_repeated_in_different_encodings_keeps_original_link(self):
+        raw = bytes(range(20))
+        first = "magnet:?xt=urn:btih:" + raw.hex() + "&dn=One&tr=https%3A%2F%2Ftracker.example"
+        mirror = "magnet:?xt=urn:btih:" + base64.b32encode(raw).decode() + "&dn=Other"
+        html = f'<a href="{first.replace("&", "&amp;")}">First</a> {mirror}'
+        self.assertEqual(prowlarr._extract_magnet_from_text(html), first)
+        self.assertEqual(prowlarr._extract_magnet_from_text(html, expected="b" * 40), "")
 
     @patch.object(prowlarr.requests, "get")
     def test_plain_text_magnet_download_is_accepted(self, get):

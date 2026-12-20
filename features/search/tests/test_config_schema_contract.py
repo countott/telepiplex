@@ -16,9 +16,9 @@ class ConfigSchemaContractTest(unittest.TestCase):
         )
         pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
 
-        self.assertEqual(manifest["version"], "2.18.0")
+        self.assertEqual(manifest["version"], "2.19.0")
         self.assertEqual(manifest["config_schema_version"], 2)
-        self.assertIn('version = "2.18.0"', pyproject)
+        self.assertIn('version = "2.19.0"', pyproject)
 
     def test_config_schema_v2_declares_removal_of_legacy_ai_section(self):
         migration = json.loads(
@@ -167,7 +167,7 @@ class ConfigSchemaContractTest(unittest.TestCase):
         Draft202012Validator.check_schema(schema)
         Draft202012Validator(schema).validate(default)
 
-    def test_prowlarr_result_limit_is_fixed_at_twelve(self):
+    def test_prowlarr_result_limit_defaults_to_eight_and_cannot_exceed_it(self):
         schema = json.loads(
             (ROOT / "config.schema.json").read_text(encoding="utf-8")
         )
@@ -179,8 +179,8 @@ class ConfigSchemaContractTest(unittest.TestCase):
             schema["properties"]["search"]["properties"]["prowlarr"]
             ["properties"]["result_limit"]
         )
-        self.assertEqual(default["search"]["prowlarr"]["result_limit"], 12)
-        self.assertEqual(result_limit["maximum"], 12)
+        self.assertEqual(default["search"]["prowlarr"]["result_limit"], 8)
+        self.assertEqual(result_limit["maximum"], 8)
 
     def test_prowlarr_search_timeout_defaults_to_two_hundred_seconds(self):
         default = yaml.safe_load(

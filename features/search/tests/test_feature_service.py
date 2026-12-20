@@ -1606,7 +1606,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("keyboard", action.get("data") or {})
         self.assertNotIn(plan_id, self.feature.plans)
 
-    async def test_twelve_results_render_resolution_then_three_rows_of_four(self):
+    async def test_top_eight_results_render_resolution_then_two_rows_of_four(self):
         from telepiplex_search.series_scope import apply_series_scope
 
         contract = series_ranked_search_plan()["candidates"][0][
@@ -1617,9 +1617,9 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             "season",
             season_number=1,
         )
-        plan_id = "scope-twelve"
+        plan_id = "scope-eight"
         stored = {
-            "operation_id": "op-scope-twelve",
+            "operation_id": "op-scope-eight",
             "plan": {
                 "plan_id": plan_id,
                 "media_metadata": contract,
@@ -1642,9 +1642,9 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             [len(row) for row in keyboard[:-1]],
-            [1, 4, 4, 4],
+            [1, 4, 4],
         )
-        self.assertEqual(len(stored["results"]), 12)
+        self.assertEqual(len(stored["results"]), 8)
 
     async def test_pages_during_discovery_keep_running_and_return_to_the_chosen_resolution(self):
         from telepiplex_search.release_identity import IncrementalReleases
@@ -7228,12 +7228,12 @@ class FeatureSourceContractTest(unittest.TestCase):
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(manifest["version"], "2.18.0")
-        self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
-        self.assertEqual(project["project"]["version"], "2.18.0")
+        self.assertEqual(manifest["version"], "2.19.0")
+        self.assertEqual(manifest["host_api"], ">=1.12,<2.0")
+        self.assertEqual(project["project"]["version"], "2.19.0")
         self.assertEqual(
             project["project"]["dependencies"][0],
-            "telepiplex-plugin-sdk==2.8.0",
+            "telepiplex-plugin-sdk==2.9.0",
         )
 
     def test_default_config_enables_free_and_configured_sources(self):
@@ -7264,14 +7264,14 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/search-2.18.0.tpx", source)
+        self.assertIn("/tmp/search-2.19.0.tpx", source)
         self.assertIn("豆瓣", source)
         self.assertIn("用户确认", source)
         self.assertIn("不调用 AI", source)
         self.assertIn("Wikipedia", source)
         self.assertIn("TVDB", source)
         self.assertIn("Rename", source)
-        self.assertNotIn("dist/search-2.18.0.tpx", source)
+        self.assertNotIn("dist/search-2.19.0.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

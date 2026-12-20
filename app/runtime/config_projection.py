@@ -25,6 +25,16 @@ class ProjectionContract:
     def extended_timeout(self):
         return self.schema.get('x-telepiplex-metadata-timeout-contract') == 'seconds_1_300_v1'
 
+    def search_result_limit(self, limit):
+        # Only adapt previously valid values when the installed Search package
+        # has the new limit. Keep the original document usable with older packages.
+        if type(limit) is int and 8 < limit <= 12:
+            maximum = _get(self.schema, ('properties', 'search', 'properties', 'prowlarr',
+                                         'properties', 'result_limit', 'maximum'))
+            if maximum == 8:
+                return maximum
+        return limit
+
 
 def invalid(field, message='Invalid configuration field'):
     raise CentralConfigError('invalid_config', message, {'config_error_paths': [field]})
@@ -355,4 +365,9 @@ def project_feature_config(plugin_id, defaults, *, document, contract):
             invalid('features.download.save_directories', 'Upgrade Download to preserve directory segment spaces')
     if plugin_id == 'search' and contract is not None:
         timeouts(value, legacy=not v3, extended=contract.migration_source or contract.extended_timeout)
+        path = ('search', 'prowlarr', 'result_limit')
+        limit = _get(value, path)
+        effective = contract.search_result_limit(limit)
+        if effective != limit:
+            _set(value, path, effective)
     return value

@@ -316,7 +316,8 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
 
         urls = ("https://site.example/item/1", "https://site.example/?apikey=private",
                 "https://user@site.example", "https://site.example:invalid", "tg://another",
-                "https://site.example/?passkey=private")
+                "https://site.example/?passkey=private", "https://site.example/#access_token=private",
+                "https://site.example/item?api%5Fkey=private")
         router = Mock()
         router.plugin_route.return_value = SimpleNamespace(
             plugin_id="search", manifest=SimpleNamespace(callbacks=("search",)),

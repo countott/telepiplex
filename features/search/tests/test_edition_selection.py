@@ -27,7 +27,7 @@ def movie_release(label, number, scan="2160p"):
 
 def buttons(view):
     return {button["text"]: button["callback_data"].removeprefix("search:")
-            for row in view["details"]["keyboard"] for button in row}
+            for row in view["details"]["keyboard"] for button in row if "callback_data" in button}
 
 
 async def click(feature, view, text, *, user_id=1):
@@ -87,7 +87,7 @@ def test_menu_after_confirmation_then_filtered_results_and_local_switch():
         feature.release_search.assert_called_once_with("English Title", "movie")
         change = (await click(feature, view, "切换版本"))["operation"]
         assert change["stage"] == "release_edition_selection"
-        assert "当前筛选 · 导演剪辑版" in change["status_text"]
+        assert "当前版本 · 导演剪辑版" in change["status_text"]
         assert "IMAX" not in buttons(change) and "1.90:1" not in change["status_text"]
         assert "切换版本不会重新搜索。" in change["status_text"]
         assert change["segment"]["role"] == "search" and "photo_url" not in change["details"]
@@ -217,8 +217,8 @@ def test_incremental_versions_keep_other_resolutions_and_drop_unresolvable_link(
         for release in releases[1:]:
             result = feature._remove_unresolvable_release("selected", stored, stable_release_id(release), "test")
         assert "查看全部片源" in str(result)
-        assert len(stored["_edition_ranked"]) == 1
-        assert stored["_edition_ranked"][0]["title"] == releases[0]["title"]
+        assert len(stored["_ranked_releases"]) == 1
+        assert stored["_ranked_releases"][0]["title"] == releases[0]["title"]
     asyncio.run(run())
 
 
@@ -341,7 +341,7 @@ def test_late_conflicting_labels_revoke_a_previously_visible_release():
     assert stable_release_id(director) in stored["release_by_id"]
     feature._update_release_results(stored, [director, theatrical], contract)
     assert not stored["results"] and not stored["release_by_id"]
-    assert stored["_edition_ranked"]
+    assert stored["_ranked_releases"]
 
 
 def test_poster_detail_editions_survive_a_hydration_cache_hit():

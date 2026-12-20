@@ -13,11 +13,11 @@ from telepiplex_plugin_sdk import FeatureRuntime
 
 ROOT = Path(__file__).resolve().parents[1]
 FEATURES = {
-    "search": ("telepiplex_search", "2.18.0", "2.8.0"),
-    "download": ("telepiplex_download", "2.11.0", "2.8.0"),
-    "rename": ("telepiplex_rename", "2.12.2", "2.8.0"),
-    "sync": ("telepiplex_sync", "2.2.2", "2.8.0"),
-    "caption": ("telepiplex_caption", "1.12.2", "2.8.0"),
+    "search": ("telepiplex_search", "2.19.0", "2.9.0"),
+    "download": ("telepiplex_download", "2.11.1", "2.9.0"),
+    "rename": ("telepiplex_rename", "2.12.2", "2.9.0"),
+    "sync": ("telepiplex_sync", "2.2.2", "2.9.0"),
+    "caption": ("telepiplex_caption", "1.12.2", "2.9.0"),
 }
 LEGACY_FEATURE_DIRS = (
     "media-search",
@@ -45,7 +45,8 @@ def test_features_use_only_the_new_technical_identities():
         assert manifest["version"] == version
         assert manifest["entry_point"] == f"{package}.runtime:main"
         assert manifest["source"]["branch"] == "main"
-        assert manifest["host_api"] == ">=1.11,<2.0"
+        minimum = "1.12" if plugin_id == "search" else "1.11"
+        assert manifest["host_api"] == f">={minimum},<2.0"
         assert "core_api" not in manifest
 
         project = tomllib.loads(

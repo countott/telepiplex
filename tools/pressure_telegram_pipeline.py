@@ -163,6 +163,9 @@ class SimulatedTelegramRequest(BaseRequest):
     async def wait_for_forced_seal_edit(self) -> None:
         await self._forced_seal_edit_started.wait()
 
+    async def wait_for_terminal_visibility(self, operation_id: str) -> None:
+        await self._terminal_visible[operation_id].wait()
+
     async def do_request(
         self,
         url,
@@ -1034,6 +1037,12 @@ async def _run(
                 if terminal_segment is not None
                 else ""
             )
+            if force_inflight_seal_race:
+                # Only Download should race its seal in this scenario. If Rename
+                # seals during its terminal edit, that edit can clear the buttons
+                # itself, changing the number of normal keyboard cleanup calls.
+                async with asyncio.timeout(timeout_seconds):
+                    await transport.wait_for_terminal_visibility(operation_id)
             sealed = await rename_host.seal_operation_segment(
                 operation_id,
                 "rename",

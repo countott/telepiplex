@@ -252,7 +252,7 @@ def test_later_magnet_facts_must_agree_with_already_accepted_sort_title(first, s
     }) == expected
 
 
-def test_twelve_dense_format_results_keep_all_rows_and_callback_targets():
+def test_eight_dense_format_results_keep_their_callback_targets():
     ranked = [{
         "title": (
             f"Feature{index}.2026.2160p.REMUX.DV.HDR10+.HEVC.12bit."
@@ -265,9 +265,9 @@ def test_twelve_dense_format_results_keep_all_rows_and_callback_targets():
     report = format_release_report("Feature", None, ranked, {"total_indexers": 1, "final": True})
     lines = report.splitlines()
     assert len(report) <= 4096
-    assert len(lines) == 3 + 12
+    assert len(lines) == 3 + 8
     assert lines[2] == "🎞️ 重封装"
-    for index in range(12):
+    for index in range(8):
         row = lines[3 + index]
         assert row.startswith("①②③④⑤⑥⑦⑧⑨⑩⑪⑫"[index] + " ")
         assert len(row) <= 180
@@ -275,6 +275,6 @@ def test_twelve_dense_format_results_keep_all_rows_and_callback_targets():
         assert "活种" not in row
     buttons = [button for row in release_keyboard("formats", ranked)[1:-1] for button in row]
     assert [button["callback_data"] for button in buttons] == [
-        "search:release:formats:" + stable_release_id(item) for item in ranked
+        "search:release:formats:" + stable_release_id(item) for item in ranked[:8]
     ]
     assert all(len(button["callback_data"].encode()) <= 64 for button in buttons)

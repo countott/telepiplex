@@ -229,6 +229,10 @@ def setting_rows(manager, target, *, document=None, contract=None):
         if (adapter_timeout and version!=3
             and type(value) in (float,int) and not spec['minimum']<=value<=spec['maximum']):
             display+=f'，实际 {min(spec["maximum"],max(spec["minimum"],value))}'
+        if plugin == 'search' and name == 'search.prowlarr.result_limit':
+            effective = ProjectionContract(schema).search_result_limit(value)
+            if effective != value:
+                display += f'，实际 {effective}'
         deps = {}
         if inherited:
             common = ('features','caption','provider_defaults','github',path[-1])

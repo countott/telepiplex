@@ -6,13 +6,13 @@ import re
 import time
 from collections.abc import Mapping
 from dataclasses import replace
-from urllib.parse import parse_qsl, urlsplit
 from weakref import WeakValueDictionary
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, MessageEntity
 from telegram.error import BadRequest
 from telegram.ext import ApplicationHandlerStop
 from telepiplex_plugin_sdk.diagnostics import REDACTED, new_trace_id, set_diagnostic_context
+from telepiplex_plugin_sdk.release_links import release_details_url
 
 try:
     import init
@@ -1613,23 +1613,6 @@ def deduplicate_terminal_controls(rows):
     return result
 
 
-def _release_details_url(value):
-    if not isinstance(value, str) or not value or len(value) > 2048 or re.search(r"[\s\\]", value):
-        return None
-    try:
-        parsed = urlsplit(value)
-        if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
-            return None
-        if parsed.port == 0:
-            return None
-    except ValueError:
-        return None
-    if any(re.search("passkey|api[_-]?key|token|password|secret|authkey", name, re.I)
-           for name, _ in parse_qsl(parsed.query)):
-        return None
-    return value
-
-
 def _feature_status_rows(record: OperationRecord, router, *, segment=None):
     if record.state != "awaiting_input" and not (
         record.state == "running"
@@ -1655,7 +1638,7 @@ def _feature_status_rows(record: OperationRecord, router, *, segment=None):
             callback_data = str(raw_button.get("callback_data") or "")
             if (not callback_data and text and record.plugin_id == "search"
                     and record.stage == "release_confirmation"):
-                if url := _release_details_url(raw_button.get("url")):
+                if url := release_details_url(raw_button.get("url")):
                     buttons.append(InlineKeyboardButton(text, url=url))
                 continue
             namespace, separator, _payload = callback_data.partition(":")
@@ -1908,10 +1891,16 @@ async def _deliver_callback_feedback(update, application, record, segment, *, ac
 def _segment_callback_busy_text(segment, callback_data="") -> str:
     if callback_data.startswith("search:cancel:") or callback_data == "search:exit":
         return "正在退出搜索…"
-    if callback_data.startswith("search:release_back:"):
+    if callback_data.startswith(("search:release_back:", "search:raw_back:")):
         return "正在返回搜索结果…"
+    if callback_data.startswith("search:raw_sort:"):
+        return "正在排序…"
+    if callback_data.startswith("search:raw_path:"):
+        return "正在打开下载确认页…"
     if callback_data.startswith("search:release_page:"):
         return "正在切换片源…"
+    if callback_data.startswith("search:raw_page:"):
+        return "正在翻页…"
     if callback_data.startswith("search:edition:"):
         choice = callback_data.rsplit(":", 1)[-1]
         if choice == "back":
@@ -1921,7 +1910,7 @@ def _segment_callback_busy_text(segment, callback_data="") -> str:
         if choice.startswith("p"):
             return "正在翻页…"
         if segment.role == "search":
-            return "正在显示全部片源…" if choice in {"all", "any"} else "正在筛选片源…"
+            return "正在显示全部片源…" if choice in {"all", "any"} else "正在切换版本…"
         return "正在确认版本…"
     if segment.role == "identity":
         return VERIFY_WORK

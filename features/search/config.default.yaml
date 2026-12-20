@@ -29,7 +29,7 @@ search:
     categories:
       movie: 2000
       tv: 5000
-    result_limit: 12
+    result_limit: 8
   scoring:
     # 命中即排除，不再参与评分。
     reject_keywords: [720p, 576p, 480p, CAM, TS, TC, 枪版, 抢先, HC, HDTC, HDCAM]

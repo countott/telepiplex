@@ -1821,7 +1821,7 @@ class FeatureSourceContractTest(unittest.TestCase):
         self.assertEqual(package["project"]["version"], "2.2.2")
         self.assertEqual(
             package["project"]["dependencies"][0],
-            "telepiplex-plugin-sdk==2.8.0",
+            "telepiplex-plugin-sdk==2.9.0",
         )
         self.assertIn("/tmp/sync-2.2.2.tpx", source)
         self.assertNotIn("dist/sync-2.2.2.tpx", source)

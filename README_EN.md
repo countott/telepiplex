@@ -25,7 +25,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 ## What it does
 
 - **Confirm the work before finding a release.** Wikipedia and Wikidata discover works; TVDB, TMDB, Douban, and AniList enrich confirmed records within their respective roles. You choose between ambiguous matches. Search does not require AI.
-- **Search for a movie, full series, season, pack of aired episodes, or single episode.** Query your Prowlarr indexers, validate identity, year, and episode scope, then deduplicate and rank releases. Browse up to 12 releases per resolution page (2160p, 1080p, or other), grouped by source.
+- **Search for a movie, full series, season, pack of aired episodes, or single episode.** Query your Prowlarr indexers, validate identity, year, and episode scope, then deduplicate and rank releases. Each resolution tab (2160p, 1080p, or Other) shows up to eight top-ranked releases grouped by source.
 - **Download to 115 and track progress.** Authorize through a QR code or Access/Refresh Tokens, choose a destination, and follow download status with automatic token refresh.
 - **Organize actual files.** Identify movies, episodes, and external subtitles individually, and generate consistent paths and filenames. Files without a reliable mapping stay in place; destination conflicts are reported separately.
 - **Manage modules in Telegram.** Install, configure, update, enable, disable, and roll back Features. Routine Feature updates do not require restarting the Host container.
@@ -41,7 +41,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.17.0 supports old and new Features together. The new packages require Host API 1.11 and bundle SDK 2.8.0.
+Host 3.18.0 supports old and new Features together. Search 2.19.0 requires Host API 1.12. Download 2.11.1 still supports Host API 1.11. Both packages bundle SDK 2.9.0.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -102,7 +102,7 @@ Install `download` first, then `search` to find releases and download them to 11
 
 You can fill in the main configuration before installing modules. You can also send `/config` to edit shared or module settings and confirm changes to the same file.
 
-Upgrade Host to 3.17.0 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
+Upgrade Host to 3.18.0 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
 
 Edit several fields within an ordinary settings group. The panel marks pending fields and previews the changes with sensitive values hidden. Select a field again to revise or undo it. Confirm once to validate and save the group. Cancel all changes or send `/q` to discard them. Correct validation errors in place. If someone changed the same field, reopen the group to review the latest values.
 
@@ -143,9 +143,13 @@ You can also send a work page link from Douban, Wikipedia, Wikidata, TVDB, TMDB,
 
 After you confirm a title, Telepiplex shows alternate cuts documented in the metadata, such as a director’s cut or an extended cut. Choose an edition to see releases with that label. Choose “不限版本” (Any edition) to include unlabeled releases. Once the search finishes, “切换版本” (Switch edition) filters the results without searching again. When a release specifies the framing, IMAX, OPEN (open matte), or WIDE (widescreen) appears after the file size.
 
+Switch between 2160p, 1080p and “其他” (Other) to see the top eight releases in each tab. Telepiplex ranks releases using your `scoring` settings, then groups the selected releases under source headings. If a download link fails or cannot be matched to the selected release, the next eligible release takes its place when available. Select a release and confirm again to start the download.
+
 Select the episode range if needed, then select a release number. Check the original title and destination folder before choosing “确认下载” (Confirm download). After the download, `rename` organizes your files if enabled. Otherwise, Telepiplex shows the destination and tells you it skipped automatic organization.
 
-If you know the release name, try `/pr Interstellar 2014 2160p`. This searches the exact text you enter and skips title confirmation. Select the release and destination, then confirm the download.
+If you know the release name, try `/pr Interstellar 2014 2160p`. This searches the exact text you enter and skips title confirmation. The order by publication time stays fixed as you browse. Select the release and destination, then confirm the download.
+
+Telepiplex checks the link after you confirm. If the link fails, times out or points to a different torrent than the one identified in the result, you return to the same search. Choose and confirm another release to start a download.
 
 If you have a magnet link, send `/m` followed by the full link. **Choosing a folder immediately submits the download.** If the folder list is empty, open `/config`, choose “115 目录与用途” and set up “手动下载菜单”.
 
@@ -300,7 +304,7 @@ Local builds do not change the official `ghcr.io/countott/telepiplex:latest` ima
 
 The Host owns Telegram access, command routing, durable tasks and events, configuration, and module lifecycles. Each Feature runs in its own Python virtual environment and subprocess. Capabilities are called over Unix Domain Sockets under the temporary `/tmp/telepiplex` directory. Business source is not bundled into the Host image, and Features do not directly import one another.
 
-Host API 1.11 supports shared settings navigation, path semantics and package-specific timeout bounds. Host API 1.10 adds authenticated configuration reads and field-level writes, with one main YAML and isolated process snapshots. It retains optional dependencies and caption segments from Host API 1.9, next-action choices from Host API 1.8, operation segments from Host API 1.7, milestones from Host API 1.6, and configuration migrations from Host API 1.5. Each module declares its `host_api` range and dependencies in `manifest.yaml`.
+Host API 1.12 adapts legacy release counts to the installed Search package’s limit. Host API 1.11 supports shared settings navigation, path semantics and package-specific timeout bounds. Host API 1.10 adds authenticated configuration reads and field-level writes, with one main YAML and isolated process snapshots. It retains optional dependencies and caption segments from Host API 1.9, next-action choices from Host API 1.8, operation segments from Host API 1.7, milestones from Host API 1.6, and configuration migrations from Host API 1.5. Each module declares its `host_api` range and dependencies in `manifest.yaml`.
 
 ### Independent releases
 
@@ -310,19 +314,19 @@ The v3 main YAML stores directory references, shared credentials and one automat
 
 | Component | Version |
 | --- | --- |
-| Host | `3.17.0` |
-| SDK | `2.8.0` |
-| `download` | `2.11.0` |
-| `search` | `2.18.0` |
+| Host | `3.18.0` |
+| SDK | `2.9.0` |
+| `download` | `2.11.1` |
+| `search` | `2.19.0` |
 | `rename` | `2.12.2` |
 | `sync` | `2.2.2` |
 | `caption` | `1.12.2` |
 
-Choose a documented cut after confirming the title. Releases are grouped by resolution and source, with framing shown after file size. The download summary identifies where the specs came from. Reply to a subtitle result with `/caption` to see details or resume.
+Search picks up to eight top-ranked releases per resolution, then groups them by source. If a link cannot be verified, the next eligible release takes its place. Select a release and confirm again to download. The download summary identifies where the specs came from. Reply to a subtitle result with `/caption` to see details or resume.
 
-The post-rename prompt for a series expires after 60 seconds. Pause new downloads while updating Host, Search, Caption, Download and Rename in that order. Sync stays at 2.2.2. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
+The post-rename prompt for a series expires after 60 seconds. When no tasks are running, update Host, Download and Search in that order. Caption, Rename and Sync keep their current versions. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
 
-Host 3.17.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Each new package requires API 1.11 and bundles SDK 2.8.0. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
+Host 3.18.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
 
 Use the cancel button for pending handoffs. Reply to the subtitle result with `/caption` to see details or review the remaining files. See the [local test results for iterations 16–20](archive/audits/2026-12-18-iterations-16-20.md) (in Chinese). Earlier SDK versions cannot read the new `episode_range` field.
 

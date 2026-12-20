@@ -4,13 +4,13 @@ import asyncio
 from copy import deepcopy
 import hashlib
 from pathlib import PurePosixPath
-import re
 import threading
 import uuid
 
 from telepiplex_plugin_sdk import FeatureError
 from telepiplex_plugin_sdk.operation_cache import OperationCache
 from telepiplex_plugin_sdk.operation_receipts import segment_sealed
+from telepiplex_plugin_sdk.release_links import submission_info_hash
 from telepiplex_plugin_sdk.release_formats import merge_release_specs, parse_release_specs
 from telepiplex_plugin_sdk.media_metadata_v2 import (
     validate_media_metadata_v2,
@@ -32,7 +32,6 @@ from .subtitle_read import SubtitleReader
 from telepiplex_plugin_sdk.storage_snapshot import build_snapshot, encoded, SnapshotError, TRANSPORT
 
 
-_MAGNET = re.compile(r"^magnet:\?xt=urn:btih:(?:[A-Fa-f0-9]{40}|[A-Za-z2-7]{32})(?:&.*)?$")
 SESSION_TTL_SECONDS = 30 * 60
 _DESTINATION_PROMPT = "选择 115 目录后立即提交下载。"
 _ACCESS_PROMPT = "1/2 · 单独发送 Access Token"
@@ -292,7 +291,7 @@ class DownloadFeature:
             link = " ".join(str(item) for item in request.get("args") or []).strip()
             if link == "retry" or link.startswith("retry "):
                 return self._manual_delivery(request, link[5:].strip())
-            if not _MAGNET.fullmatch(link):
+            if not submission_info_hash(link):
                 return self._message("发送 /m 加完整磁力链接（magnet:?xt=urn:btih:…）。")
             directories = self.config.get("save_directories") or []
             if not directories:
@@ -947,7 +946,7 @@ class DownloadFeature:
             payload["media_metadata"] = validated_metadata
         link = str(payload.get("link") or "").strip()
         selected_path = "/" + str(payload.get("selected_path") or "").strip("/")
-        if not _MAGNET.fullmatch(link) or selected_path == "/":
+        if not submission_info_hash(link) or selected_path == "/":
             raise FeatureError("invalid_download", "valid magnet link and selected_path are required")
         job_id = str(call_context.get("idempotency_key") or "").strip() or hashlib.sha256(
             f"{link}\0{selected_path}".encode("utf-8")

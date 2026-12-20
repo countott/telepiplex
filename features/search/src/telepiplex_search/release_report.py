@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from functools import lru_cache
 import re
-from urllib.parse import urlsplit
+
+from telepiplex_plugin_sdk.release_links import release_details_url
 
 from .edition_selection import edition_label
 from .release_editions import FRAMING_LABELS, release_tags
@@ -19,8 +20,9 @@ from .release_formats import (
 from .release_identity import alternate_titles, stable_release_id
 
 
+MAX_RELEASES_PER_RESOLUTION = 8
 _CIRCLED = tuple("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳")
-_PAGES = {"2160p": "2160p", "1080p": "1080p", "other": "其他"}
+PAGE_LABELS = {"2160p": "2160p", "1080p": "1080p", "other": "其他"}
 _SOURCE_ICONS = {
     "bd_remux": "💿", "bd_rip": "💿", "web": "🌐", "web_rip": "🌐",
     "dvd_remux": "📀", "dvd_rip": "📀", "bd_disc": "💽", "dvd_disc": "💽",
@@ -53,7 +55,7 @@ def _count(value) -> int | None:
         return None
 
 
-def _size_label(value) -> str:
+def size_label(value) -> str:
     size = _count(value)
     if not size:
         return "大小未知"
@@ -68,7 +70,7 @@ def _fields(*values) -> str:
 
 def _size_and_framing(item: dict, tags: frozenset[str]) -> str:
     framing = next((label for tag, label in FRAMING_LABELS.items() if tag in tags), "")
-    return _fields(_size_label(item.get("size")), framing)
+    return _fields(size_label(item.get("size")), framing)
 
 
 def _editions(item: dict, tags: frozenset[str]) -> list[str]:
@@ -113,19 +115,22 @@ def _seed_status(item: dict) -> str:
     return f"{status}　{counts}"
 
 
-def release_confirmation(plan_id: str, release_id: str, item: dict, selected_path: str) -> dict:
+def release_confirmation(plan_id: str, release_id: str, item: dict, selected_path: str, *, notice="") -> dict:
     """Expose the original provider facts before any download is submitted."""
     title = str(item.get("title") or "未提供标题")
     specs = release_specs(item)
     tags = release_tags(item)
     heading = f"下载到 115 · {_clip(selected_path, 200)}"
+    extra_codec = specs.video_codec if not parse_release_specs(title).video_codec else ""
     picture = _fields(_size_and_framing(item, tags), specs.resolution_label or "分辨率未知",
-                      specs.range_label, specs.bit_depth, specs.frame_rate)
+                      specs.range_label, specs.bit_depth, specs.frame_rate, extra_codec)
     channels = f"{specs.channel_layout} 声道" if specs.channel_layout else specs.channel_label
     source = _fields("超分" if specs.upscaled else "", SOURCE_LABELS[specs.source_kind],
                      channels, specs.audio_tier, *_editions(item, tags))
     status = _seed_status(item)
-    lines = [heading, title[:2200], "", picture, source, "", status]
+    lines = [heading, "", "", picture, source, "", status]
+    if notice:
+        lines.insert(2, notice)
     site = _clip(item.get("indexer"), 100)
     files = _count(item.get("files"))
     facts = _fields(f"站点 {site}" if site else "", f"共 {files} 个文件" if files is not None else "")
@@ -133,16 +138,19 @@ def release_confirmation(plan_id: str, release_id: str, item: dict, selected_pat
         lines.append(facts)
     if published := _clip(item.get("publish_date"), 60):
         lines.append("发布于 " + re.split(r"[T ]", published, 1)[0])
+    # Telegram entity offsets count UTF-16 units. Reserve the facts and
+    # destination first, then clip only the provider title at a code point.
+    room = 4096 - len("\n".join(lines).encode("utf-16-le")) // 2
+    encoded = title[:2200].encode("utf-16-le")
+    if len(encoded) > 2 * room or len(title) > 2200:
+        lines[1] = encoded[:2 * max(0, room - 1)].decode("utf-16-le", errors="ignore") + "…"
+    else:
+        lines[1] = title
     keyboard = [[{
         "text": "确认下载", "callback_data": f"search:release_confirm:{plan_id}:{release_id}",
     }, {"text": "返回结果", "callback_data": f"search:release_back:{plan_id}"}]]
-    info_url = str(item.get("info_url") or "")
-    try:
-        parsed = urlsplit(info_url)
-        if parsed.scheme in {"http", "https"} and parsed.hostname and parsed.username is None:
-            keyboard.append([{"text": "查看站点详情", "url": info_url}])
-    except ValueError:
-        pass
+    if info_url := release_details_url(item.get("info_url")):
+        keyboard.append([{"text": "查看站点详情", "url": info_url}])
     keyboard.append([{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}])
     return {"text": "\n".join(lines), "data": {
         "keyboard": keyboard, "bold_prefixes": [heading, picture, status.split("　")[0]],
@@ -157,41 +165,62 @@ def _shared_scope(items) -> str:
     return re.sub(r"^第\s*(\d+)\s*季整季$", r"第\1季整季", scopes.pop())
 
 
-def _page_key(resolution: str) -> str:
-    return resolution if resolution in _PAGES else "other"
+def resolution_page(resolution: str) -> str:
+    return resolution if resolution in PAGE_LABELS else "other"
 
 
 def release_page_key(item: dict) -> str:
     # Scoring already parsed the primary title. Only consult alternate names
     # here when the resolution is missing, even for a large incremental batch.
     resolution = parse_release_specs(item.get("title")).resolution or release_specs(item).resolution
-    return _page_key(resolution)
+    return resolution_page(resolution)
 
 
-def display_versions(ranked, limit=12) -> list[dict]:
+def version_key(item: dict) -> tuple:
+    """Group equal names and sizes without borrowing facts between magnets."""
+    title = re.sub(r"[\s._-]+", " ", str(item.get("title") or "").casefold()).strip()
+    size = _count(item.get("size"))
+    return (title, size) if title and size else (stable_release_id(item),)
+
+
+def display_versions(ranked, limit=MAX_RELEASES_PER_RESOLUTION) -> list[dict]:
     """Take the highest ranked distinct versions independently on each page."""
+    limit = min(limit, MAX_RELEASES_PER_RESOLUTION)
     versions = []
     seen = set()
-    counts = dict.fromkeys(_PAGES, 0)
+    counts = dict.fromkeys(PAGE_LABELS, 0)
     for item in ranked or ():
         if not isinstance(item, dict):
             continue
+        fingerprint = version_key(item)
+        if fingerprint in seen:
+            continue
+        seen.add(fingerprint)
         page = release_page_key(item)
         if counts[page] >= limit:
             continue
-        title = re.sub(r"[\s._-]+", " ", str(item.get("title") or "").casefold()).strip()
-        size = _count(item.get("size"))
-        fingerprint = (title, size) if title and size else (stable_release_id(item),)
-        if fingerprint in seen:
-            continue
-        # Same-hash facts were merged before ranking. Separate magnets with
-        # matching titles must keep the selected site's own seed counts.
-        seen.add(fingerprint)
         counts[page] += 1
         versions.append(item)
         if all(count >= limit for count in counts.values()):
             break
     return versions
+
+
+def _no_match(gate, *, failed, edition):
+    if gate and gate.eligible:
+        return "没有可显示的片源，请核对「拒绝关键词」。"
+    reasons = set(gate.rejection_counts) - {"duplicate"} if gate else set()
+    if reasons == {"missing_download_url"}:
+        return "站点返回的片源都没有下载链接。"
+    if reasons == {"scope_mismatch"}:
+        return "没找到匹配片源。返回的片源不符合所选季集范围。"
+    if reasons == {"year_mismatch"}:
+        return "没找到匹配片源。片源年份与所选作品不符。"
+    if failed:
+        return "其余站点没有匹配片源，请稍后再试。"
+    if edition:
+        return "没找到任何版本的片源。试试用 /pr 加片名搜索。"
+    return "没找到匹配片源。试试 /pr 原文搜索。"
 
 
 @dataclass(frozen=True)
@@ -207,10 +236,10 @@ class ReleasePage:
         pages = {}
         for item in versions:
             specs = release_specs(item)
-            sections = pages.setdefault(_page_key(specs.resolution), {})
+            sections = pages.setdefault(resolution_page(specs.resolution), {})
             kind = "upscale" if specs.upscaled else specs.source_kind
             sections.setdefault(kind, []).append((kind, item, specs))
-        available = tuple(key for key in _PAGES if key in pages)
+        available = tuple(key for key in PAGE_LABELS if key in pages)
         key = requested if requested in pages else next(iter(available), "")
         sections = pages.get(key, {})
         rows = tuple(row for kind in _HEADINGS for row in sections.get(kind, ()))
@@ -220,7 +249,7 @@ class ReleasePage:
         keyboard = []
         if self.available:
             keyboard.append([{
-                "text": ("✓ " if key == self.key else "") + _PAGES[key],
+                "text": ("✓ " if key == self.key else "") + PAGE_LABELS[key],
                 "callback_data": f"search:release_page:{plan_id}:{key}",
             } for key in self.available])
         buttons = [{
@@ -232,7 +261,10 @@ class ReleasePage:
         keyboard.append([{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}])
         return keyboard
 
-    def render(self, plan_id, query, indexer_summary, *, edition="", can_switch=False):
+    def render(
+        self, plan_id, query, indexer_summary, *, edition="", can_switch=False,
+        gate=None, scope="",
+    ):
         summary = indexer_summary or {}
         total = _count(summary.get("total_indexers")) or len(summary.get("enabled_indexers") or [])
         completed = _count(summary.get("completed_indexers"))
@@ -242,7 +274,7 @@ class ReleasePage:
         final = summary.get("final", completed >= total)
         progress = f"已查 {completed}/{total} 站点" if total else ""
         failures = f"失败 {failed}" if failed else ""
-        scope = _shared_scope(item for _, item, _ in self.rows)
+        scope = _shared_scope(item for _, item, _ in self.rows) or scope
         title = _clip(query, 120) or "未知作品"
         lines = [_fields(title, progress, failures, scope, edition if self.rows or not final else "")]
         bold = [title]
@@ -255,15 +287,13 @@ class ReleasePage:
         if not self.rows:
             if final and total and failed >= total:
                 lines.append("所有站点查询失败，请检查搜索服务。")
-            elif can_switch and edition:
+            elif final and can_switch and edition:
                 lines.append(f"没找到标注为「{edition}」的片源。")
                 keyboard.insert(0, [{
                     "text": "查看全部片源", "callback_data": f"search:edition:{plan_id}:all",
                 }])
-            elif final and edition:
-                lines.append("没找到任何版本的片源。试试用 /pr 加片名搜索。")
             elif final:
-                lines.append("没找到匹配片源。试试 /pr 原文搜索。")
+                lines.append(_no_match(gate, failed=failed, edition=edition))
             elif not progress:
                 lines.append("正在查询站点…")
         previous = None
@@ -274,8 +304,10 @@ class ReleasePage:
                 bold.append(heading)
                 previous = kind
             resolution = (specs.resolution_label or "分辨率未知") if self.key == "other" else ""
-            row = _fields(_size_and_framing(item, release_tags(item)), resolution, specs.range_label,
-                          specs.bit_depth, specs.audio_label)
+            tags = release_tags(item)
+            cut = edition_label(tags) if not edition and item.get("gate_evidence") else ""
+            row = _fields(_size_and_framing(item, tags), resolution, specs.range_label,
+                          specs.bit_depth, specs.audio_label, cut)
             lines.append(f"{_CIRCLED[index]} {row}")
         if self.rows and not final:
             lines.extend(("", "选片源将停止搜索。"))
@@ -292,5 +324,7 @@ def format_release_report(
     query: str, gate, ranked: list[dict], indexer_summary: dict, *,
     search_queries: list[str] | None = None, page="",
 ) -> str:
-    del gate, search_queries
-    return ReleasePage.from_versions(display_versions(ranked), page).render("", query, indexer_summary)["text"]
+    del search_queries
+    return ReleasePage.from_versions(display_versions(ranked), page).render(
+        "", query, indexer_summary, gate=gate,
+    )["text"]

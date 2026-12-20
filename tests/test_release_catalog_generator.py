@@ -185,7 +185,7 @@ class ReleaseCatalogGeneratorTest(unittest.TestCase):
         names = ("download", "search", "rename", "sync", "caption")
         paths = [release(self.root, key, old=key != "search") for key in names]
         catalog = build_catalog("local/telepiplex", "platform-v1.0.0", paths)
-        for key, floor, artifact in zip(names, ("1.10", "1.11", "1.9", "1.8", "1.9"), paths):
+        for key, floor, artifact in zip(names, ("1.10", "1.12", "1.9", "1.8", "1.9"), paths):
             entry, = catalog["plugins"][key]["versions"].values()
             self.assertEqual(entry["host_api"], f">={floor},<2.0")
             self.assertEqual(entry["sha256"], hashlib.sha256(artifact.read_bytes()).hexdigest())
@@ -193,7 +193,11 @@ class ReleaseCatalogGeneratorTest(unittest.TestCase):
         path.write_text(yaml.safe_dump(catalog))
         reader = PluginCatalog(path, self.root/"cache")
         installed = dict.fromkeys(names, "1.0.0")
-        for host, expected in (("1.10", set(names) - {"search"}), ("1.11", set(names))):
+        for host, expected in (
+            ("1.10", set(names) - {"search"}),
+            ("1.11", set(names) - {"search"}),
+            ("1.12", set(names)),
+        ):
             self.assertEqual({row.plugin_id for row in asyncio.run(reader.available_updates(installed, host))}, expected)
 
     def test_builds_catalog_from_main_source_identity(self):

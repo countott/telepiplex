@@ -137,7 +137,7 @@ def edition_menu(plan_id, stored, *, page=0, changing=False):
     if countries:
         facts.append("、".join(countries)[:80])
     current = (stored.get("selected_edition") or {}).get("label") or ANY_EDITION
-    lines = [edition_title(contract), "｜".join(facts), "", f"当前筛选 · {current}" if changing else "选择版本"]
+    lines = [edition_title(contract), "｜".join(facts), "", f"当前版本 · {current}" if changing else "选择版本"]
     # The buttons already name each edition. Only list them again to compare details.
     if any(option["detail"] != option["label"] for option in visible):
         lines.extend(option["detail"] for option in visible)

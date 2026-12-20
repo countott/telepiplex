@@ -11,6 +11,30 @@ from telepiplex_search.release_identity import stable_release_id
 
 
 class ReleaseReportTest(unittest.TestCase):
+    def test_long_confirmation_keeps_the_path_and_facts_within_telegram_budget(self):
+        item = {"title": "Movie." + "🎬" * 2300, "indexer": "🎬" * 110, "seeders": 1}
+        path = "/" + "🎞" * 180
+        preview = release_confirmation("p", "id", item, path)
+        text = preview["text"]
+        self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+        self.assertTrue(text.splitlines()[1].endswith("…"))
+        self.assertIn(path, text)
+        self.assertIn("做种 1", text)
+        self.assertNotIn("�", text)
+
+    def test_private_detail_urls_never_enter_the_operation_payload(self):
+        for url in (
+            "https://site.example/file?passkey=private", "https://site.example/file?api%5FKey=private",
+            "https://site.example/file#access_token=private", "https://user:private@site.example/item",
+            "https://site.example/file?return=https%3A%2F%2Fother.example%2F%3Ftoken%3Dprivate",
+            "https://site.example:wrong/file", "https://site.example/file\\bad",
+        ):
+            with self.subTest(url=url):
+                preview = release_confirmation("p", "id", {"title": "Movie", "info_url": url}, "/电影")
+                self.assertNotIn("url", str(preview))
+                self.assertNotIn("private", str(preview))
+                self.assertIn("确认下载", str(preview["data"]))
+
     def test_logged_flac_title_stays_unknown_but_explicit_filename_has_two_channels(self):
         title = "[yolerejiju] The Secret World of Arrietty 2010 (BD Remux 1080p FLAC H.264) [Multi-Audio] | Karigurashi no Arrietty | 借りぐらしのアリエッティ"
         row = self._specification_row({"title": title})
@@ -474,7 +498,7 @@ class ReleaseReportTest(unittest.TestCase):
                 ):
                     self.assertNotIn(hidden_format, first_result)
 
-    def test_keyboard_has_twelve_circled_buttons_in_four_columns(self):
+    def test_keyboard_has_eight_circled_buttons_in_four_columns(self):
         ranked = [{
             "title": f"Title {index}",
             "magnet_url": (
@@ -486,10 +510,10 @@ class ReleaseReportTest(unittest.TestCase):
 
         self.assertEqual(
             [len(row) for row in keyboard[:-1]],
-            [1, 4, 4, 4],
+            [1, 4, 4],
         )
         self.assertEqual(keyboard[1][0]["text"], "①")
-        self.assertEqual(keyboard[3][3]["text"], "⑫")
+        self.assertEqual(keyboard[2][3]["text"], "⑧")
         self.assertEqual(keyboard[-1][0]["text"], "退出")
         self.assertEqual(
             keyboard[1][0]["callback_data"],
@@ -558,7 +582,7 @@ class ReleaseReportTest(unittest.TestCase):
             line for line in text.splitlines()
             if line and line[0] in "①②③④⑤⑥⑦⑧⑨⑩⑪⑫"
         ]
-        self.assertEqual(len(result_lines), 12)
+        self.assertEqual(len(result_lines), 8)
         for hidden_detail in (
             "128分",
             "Prowlarr",
@@ -572,7 +596,7 @@ class ReleaseReportTest(unittest.TestCase):
             self.assertNotIn(hidden_detail, text)
         self.assertLessEqual(len(text), 4096)
 
-    def test_long_titles_keep_all_twelve_compact_rows_under_telegram_limit(self):
+    def test_long_titles_keep_eight_compact_rows_under_telegram_limit(self):
         ranked = [{
             "title": (
                 f"Title-{index}.2160p.REMUX.HEVC.Atmos."
@@ -633,13 +657,13 @@ class ReleaseReportTest(unittest.TestCase):
                 line for line in text.splitlines()
                 if line and line[0] in "①②③④⑤⑥⑦⑧⑨⑩⑪⑫"
             ]),
-            12,
+            8,
         )
         self.assertIn("🎞️ 重封装", text)
         self.assertNotIn("x265", text)
         self.assertNotIn("M-Team", text)
         self.assertNotIn("(+", text)
-        self.assertIn("⑫ 35GB", text)
+        self.assertIn("⑧ 35GB", text)
 
     def test_zero_eligible_report_keeps_one_short_reason_line(self):
         text = format_release_report(
@@ -662,8 +686,42 @@ class ReleaseReportTest(unittest.TestCase):
 
         self.assertEqual(text.splitlines(), [
             "Title S01",
-            "没找到匹配片源。试试 /pr 原文搜索。",
+            "没找到匹配片源。返回的片源不符合所选季集范围。",
         ])
+
+    def test_empty_report_explains_only_confirmed_causes_after_all_sites_finish(self):
+        for reasons, eligible, failed, expected in (
+            ({"missing_download_url": 2}, (), 0, "没有下载链接"),
+            ({"duplicate": 1, "year_mismatch": 1}, (), 0, "年份与所选作品不符"),
+            ({"identity_mismatch": 1, "scope_mismatch": 1}, (), 0, "/pr 原文搜索"),
+            ({"identity_mismatch": 2}, (), 1, "其余站点没有匹配片源"),
+            ({}, ({"title": "Title.2026.CAM"},), 0, "拒绝关键词"),
+            ({}, (), 2, "所有站点查询失败"),
+        ):
+            with self.subTest(expected=expected):
+                gate = ReleaseGateResult(2, eligible, reasons, ())
+                summary = {"total_indexers": 2, "down_indexers": [{"error": "private"}] * failed}
+                progress = format_release_report("Title", gate, [], dict(summary, final=False))
+                self.assertNotIn(expected, progress)
+                final = format_release_report("Title", gate, [], dict(summary, final=True))
+                self.assertIn(expected, final)
+                self.assertNotIn("private", final)
+                self.assertEqual(len(final.splitlines()), 2)
+
+    def test_cut_on_unrestricted_results_and_missing_codec_in_confirmation(self):
+        from telepiplex_search.release_report import ReleasePage
+
+        item = {
+            "title": "Film.2026.2160p", "sort_title": "Film.2026.Extended.2160p.x265",
+            "gate_evidence": ["identity:film"],
+        }
+        page = ReleasePage.from_versions([item])
+        self.assertIn("① 大小未知 · 加长版", page.render("p", "Film", {})["text"])
+        self.assertEqual(page.render("p", "Film", {}, edition="加长版")["text"].count("加长版"), 1)
+        self.assertIn("4K · HEVC", release_confirmation("p", "r", item, "/电影")["text"])
+        conflict = dict(item, fileName="Film.2026.Theatrical.2160p")
+        self.assertNotIn("加长版", self._specification_row(conflict))
+        self.assertNotIn("院线版", self._specification_row(conflict))
 
     def test_empty_progress_is_distinct_from_failure_and_no_match(self):
         from telepiplex_search.release_report import format_release_report

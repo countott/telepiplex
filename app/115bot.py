@@ -106,7 +106,7 @@ DEFAULT_PLUGIN_CATALOG_URL = PLUGIN_DEFAULTS["catalog"]
 
 
 def get_version(md_format=False):
-    version = "v3.17.0-host"
+    version = "v3.18.0-host"
     if md_format:
         return escape_markdown(version, version=2)
     return version

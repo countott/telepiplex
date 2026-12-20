@@ -208,6 +208,8 @@ class RawSearch:
             return {"actions": [], "operation": feature._operation_view(operation)}
         if operation["state"] != "awaiting_input":
             raise FeatureError("invalid_state", "raw search choice is no longer active")
+        if not stored["results"]:
+            raise FeatureError("invalid_state", "raw search has no remaining choices")
         stage = operation["stage"]
         value = arguments[0] if len(arguments) == 1 else None
         if action == "raw_sort" and stage == "release_selection" and value in SORT_LABELS:
@@ -272,15 +274,13 @@ class RawSearch:
             raise FeatureError("invalid_callback", "raw search index is out of range")
         return index
 
-    def remove_release(self, plan_id, stored, release_id):
+    def remove_release(self, plan_id, stored, release_id, notice):
         stored["release_by_id"].pop(release_id, None)
         stored["results"] = list(stored["release_by_id"].values())
         stored["selection_frozen"] = False
         stored.pop("raw_selected_release", None)
         stored.pop("selected_release_id", None)
         return {
-            "actions": [result_view(
-                plan_id, stored, prefix="无法获取下载链接，已移除这个片源。",
-            )],
+            "actions": [result_view(plan_id, stored, prefix=notice)],
             "release_resolution_recovered": True,
         }
