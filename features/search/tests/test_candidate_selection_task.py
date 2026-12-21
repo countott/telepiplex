@@ -15,7 +15,7 @@ from tests.test_feature_service import FakeHost, FakeRuntime, frozen_douban_movi
 def setup_selection():
     feature = SearchFeature(
         config={}, host=FakeHost(),
-        indexer_loader=lambda: [], indexer_summary=lambda _items: {},
+        indexer_loader=lambda: None, indexer_status_loader=set, indexer_summary=lambda _items: {},
     )
     runtime = FakeRuntime()
     feature.bind_runtime(runtime)

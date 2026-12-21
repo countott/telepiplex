@@ -215,7 +215,8 @@ class FixtureProviders:
                 ('service', 'search_tvdb_movies', lambda *a, **kw: []),
                 ('service', 'search_anilist', lambda *a, **kw: []),
                 ('service', 'search_prowlarr', self.releases),
-                ('service', 'list_prowlarr_indexers', lambda: []),
+                ('service', 'list_prowlarr_indexers', lambda: None),
+                ('service', 'blocked_prowlarr_indexer_ids', set),
                 ('service', 'get_prowlarr_indexer_summary', lambda *args, **kwargs: {}),
             ):
                 stack.enter_context(patch(f'telepiplex_search.{module}.{name}', replacement))

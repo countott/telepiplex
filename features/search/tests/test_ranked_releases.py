@@ -276,8 +276,8 @@ def test_scoring_selects_top_eight_per_resolution_before_grouping(monkeypatch, i
             labels = list(tabs)
             labels[page] = "✓ " + labels[page]
             assert list(buttons(view)) == [*labels, *"①②③④⑤⑥⑦⑧", "退出"]
-            assert view["status_text"].count("💿 蓝光重封") == 1
-            assert view["status_text"].count("🌐 流媒体") == 1
+            assert view["status_text"].count("蓝光重封") == 1
+            assert view["status_text"].count("流媒体") == 1
             assert "筛选" not in view["status_text"]
             assert "第 1/" not in view["status_text"]
             # Score picks 0,9,8,7,6,5,4,3. Grouping only rearranges those eight.

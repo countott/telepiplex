@@ -339,7 +339,7 @@ class SearchPipelineLoggingTest(unittest.IsolatedAsyncioTestCase):
             "state": "sealed",
         })
         feature = SearchFeature(config={}, host=host)
-        feature.indexer_loader = lambda: []
+        feature.indexer_loader = lambda: None
         feature._confirm_and_search_aggregate = AsyncMock(
             return_value={"actions": []},
         )

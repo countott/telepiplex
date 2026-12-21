@@ -63,7 +63,7 @@ def test_report_covers_resolution_video_audio_separator_and_case_product(
     tab = resolution[1] if resolution[1] in ("2160p", "1080p") else "其他"
     assert release_keyboard("id", [{"title": title}])[0][0]["text"] == "✓ " + tab
     extra = "" if tab != "其他" else f" · {resolution[1]}"
-    assert report.splitlines()[2:] == ["🌐 流媒体", f"① 大小未知{extra} · 10bit · {audio[1]}"]
+    assert report.splitlines()[2:] == ["流媒体", f"① 大小未知{extra} · 10bit · {audio[1]}"]
 
 
 @pytest.mark.parametrize("alias,expected", (
@@ -101,8 +101,8 @@ def test_only_technical_web_marker_contributes_a_short_source_without_changing_r
     from telepiplex_search.release_formats import release_source_profile
 
     title = "Madame.Web.2024.1080p"
-    assert "❔ 来源未明" in format_release_report("Title", None, [{"title": title}], {})
-    assert "🌐 流媒体" in format_release_report("Title", None, [{"title": title + ".WEB"}], {})
+    assert "来源未明" in format_release_report("Title", None, [{"title": title}], {})
+    assert "流媒体" in format_release_report("Title", None, [{"title": title + ".WEB"}], {})
     assert release_source_profile(title + ".WEB") == ("", False)
     assert specification_row({"title": title + ".WEB", "sort_title": title + ".WEB-DL.DTS5.1"}) == (
         "① 大小未知 · 5.1有损"
@@ -110,20 +110,20 @@ def test_only_technical_web_marker_contributes_a_short_source_without_changing_r
 
 
 @pytest.mark.parametrize("suffix,source,expected", (
-    ("480p.DVDRip.MPEG-2.MP2.2CH", "📀 DVD压制", "SD · 2声道有损"),
-    ("576p.BDRip.XviD.MP3.2CH", "💿 蓝光压制", "SD · 2声道有损"),
-    ("1080i.HDTV.VC-1.AC3.5.1", "📺 电视录制", "1080i · 5.1有损"),
-    ("2160p.REMUX.H.265.DTS-HD.HRA.7.1", "🎞️ 重封装", "7.1高码"),
-    ("1080p.WEBRip.H264.HE-AAC.2CH", "🌐 流媒体压制", "2声道有损"),
-    ("1080p.WEB-DL.VP8.Vorbis.2CH", "🌐 流媒体", "2声道有损"),
-    ("1080p.BluRay.AVC.ALAC.6CH", "💿 蓝光", "6声道无损"),
-    ("1080p.BluRay.AVC.LPCM.5.1", "💿 蓝光", "5.1无损"),
-    ("2160p.REMUX.HEVC.TrueHD.7.1.4.Atmos", "🎞️ 重封装", "7.1.4无损"),
-    ("2160p.REMUX.HEVC.DTS-X.7.1.4", "🎞️ 重封装", "7.1.4"),
-    ("1080P_WEB_DL_H_264_DDP5_1", "🌐 流媒体", "5.1有损"),
-    ("2160p.Blu-Ray.H-265.DTS_HD_MA_7_1", "💿 蓝光", "7.1无损"),
-    ("1080p.WEBRip.h264.HE_AAC.2_0", "🌐 流媒体压制", "2.0有损"),
-    ("1080p.WEB-DL.AVC.DD51", "🌐 流媒体", "5.1有损"),
+    ("480p.DVDRip.MPEG-2.MP2.2CH", "DVD压制", "SD · 2声道有损"),
+    ("576p.BDRip.XviD.MP3.2CH", "蓝光压制", "SD · 2声道有损"),
+    ("1080i.HDTV.VC-1.AC3.5.1", "电视录制", "1080i · 5.1有损"),
+    ("2160p.REMUX.H.265.DTS-HD.HRA.7.1", "重封装", "7.1高码"),
+    ("1080p.WEBRip.H264.HE-AAC.2CH", "流媒体压制", "2声道有损"),
+    ("1080p.WEB-DL.VP8.Vorbis.2CH", "流媒体", "2声道有损"),
+    ("1080p.BluRay.AVC.ALAC.6CH", "蓝光", "6声道无损"),
+    ("1080p.BluRay.AVC.LPCM.5.1", "蓝光", "5.1无损"),
+    ("2160p.REMUX.HEVC.TrueHD.7.1.4.Atmos", "重封装", "7.1.4无损"),
+    ("2160p.REMUX.HEVC.DTS-X.7.1.4", "重封装", "7.1.4"),
+    ("1080P_WEB_DL_H_264_DDP5_1", "流媒体", "5.1有损"),
+    ("2160p.Blu-Ray.H-265.DTS_HD_MA_7_1", "蓝光", "7.1无损"),
+    ("1080p.WEBRip.h264.HE_AAC.2_0", "流媒体压制", "2.0有损"),
+    ("1080p.WEB-DL.AVC.DD51", "流媒体", "5.1有损"),
 ))
 def test_source_channels_and_tier_survive_internal_separators(suffix, source, expected):
     text = format_release_report("Feature", None, [{"title": "Feature.2026." + suffix}], {})
@@ -266,7 +266,7 @@ def test_eight_dense_format_results_keep_their_callback_targets():
     lines = report.splitlines()
     assert len(report) <= 4096
     assert len(lines) == 3 + 8
-    assert lines[2] == "🎞️ 重封装"
+    assert lines[2] == "重封装"
     for index in range(8):
         row = lines[3 + index]
         assert row.startswith("①②③④⑤⑥⑦⑧⑨⑩⑪⑫"[index] + " ")

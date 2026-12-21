@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import unittest
 import threading
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlsplit
 
 import requests
 
@@ -57,8 +58,14 @@ class RawSearchTest(unittest.IsolatedAsyncioTestCase):
         self.feature.bind_runtime(self.runtime)
         self.responses = [release(n) for n in range(1, 14)]
         self.requests = []
+        self.indexers = [{"id": 7, "name": "A"}, {"id": 9, "name": "B"}]
+        self.blocks = []
 
         def get(url, **kwargs):
+            if url.endswith("/indexer"):
+                return Mock(json=lambda: self.indexers)
+            if url.endswith("/indexerstatus"):
+                return Mock(json=lambda: self.blocks)
             self.requests.append((url, deepcopy(kwargs)))
             return Mock(json=lambda: deepcopy(self.responses))
 
@@ -103,7 +110,8 @@ class RawSearchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(url, "http://prowlarr:9696/api/v1/search")
         self.assertEqual(kwargs["params"]["query"], query)
         self.assertEqual(kwargs["params"]["type"], "search")
-        self.assertEqual(kwargs["params"]["indexerIds"], "7,9")
+        prepared = requests.Request("GET", url, params=kwargs["params"]).prepare()
+        self.assertEqual(parse_qs(urlsplit(prepared.url).query)["indexerIds"], ["7", "9"])
         self.assertNotIn("categories", kwargs["params"])
         self.assertNotIn("sortKey", kwargs["params"])
         self.assertEqual(report["state"], "awaiting_input")
@@ -280,6 +288,20 @@ class RawSearchTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["state"], "completed")
         self.assertNotIn(self.plan_id, self.feature.plans)
         self.assertEqual(self.host.calls, [])
+
+    async def test_raw_query_never_searches_a_blocked_site(self):
+        self.blocks = [{"indexerId": 9, "disabledTill": "2099-01-01T00:00:00Z"}]
+        await self.start()
+        self.assertEqual(self.requests[0][1]["params"]["indexerIds"], "7")
+
+    async def test_no_available_sites_stops_raw_query_before_search(self):
+        self.blocks = [{"indexerId": n, "disabledTill": "2099-01-01T00:00:00Z"} for n in (7, 9)]
+        report = await self.start()
+        self.assertEqual(self.requests, [])
+        self.assertEqual(report["state"], "failed")
+        self.assertEqual(report["control"], "")
+        self.assertEqual(report["status_text"], "暂无可用站点，已停止搜索。")
+        self.assertNotIn(self.plan_id, self.feature.plans)
 
     async def test_last_broken_link_leaves_only_exit_and_invalidates_navigation(self):
         self.responses = [release(1)]

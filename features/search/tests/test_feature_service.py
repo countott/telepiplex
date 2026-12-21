@@ -980,7 +980,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
                 plan_id = await self._prepare_search()
                 stored = self.feature.plans[plan_id]
                 logger = Mock()
-                self.feature.indexer_loader = lambda: []
+                self.feature.indexer_loader = lambda: None
                 self.feature.indexer_summary = lambda _items: {}
                 if not has_results:
                     self.feature.release_search = lambda *_args: []
@@ -1014,7 +1014,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         from telepiplex_search.context import runtime_context
         plan_id = await self._prepare_search()
         stored = self.feature.plans[plan_id]
-        self.feature.indexer_loader = lambda: []
+        self.feature.indexer_loader = lambda: None
         self.feature.indexer_summary = lambda _items: {}
         if not has_results:
             self.feature.release_search = lambda *_args: []
@@ -1692,7 +1692,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(task.done())
         await update(4)
         self.assertEqual(len(stored["results"]), 3)
-        self.assertIn("中文标题 (2024) · 已查 4/5 站点", operation["status_text"])
+        self.assertIn("中文标题 (2024) · 已查 4/5 站", operation["status_text"])
         self.assertEqual(operation["details"]["keyboard"][0][2]["text"], "✓ 其他")
         preview = (await click(operation["details"]["keyboard"][1][0]["callback_data"]))["operation"]
         self.assertIn(releases[1]["title"], preview["status_text"])
@@ -2481,7 +2481,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         stored["selected_candidate"] = deepcopy(
             ranked_search_plan()["candidates"][0]
         )
-        self.feature.indexer_loader = lambda: []
+        self.feature.indexer_loader = lambda: None
         def aggregate_search(_query, _media_type):
             return [{
                 "title": "English.Title.2024.1080p.WEB-DL",
@@ -3080,7 +3080,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             "media_metadata": contract,
             "prowlarr_queries": ["The Glory"],
         }
-        self.feature.indexer_loader = lambda: []
+        self.feature.indexer_loader = lambda: None
         calls = []
 
         def search(query, media_type):
@@ -7229,9 +7229,9 @@ class FeatureSourceContractTest(unittest.TestCase):
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(manifest["version"], "2.20.0")
+        self.assertEqual(manifest["version"], "2.21.0")
         self.assertEqual(manifest["host_api"], ">=1.12,<2.0")
-        self.assertEqual(project["project"]["version"], "2.20.0")
+        self.assertEqual(project["project"]["version"], "2.21.0")
         self.assertEqual(
             project["project"]["dependencies"][0],
             "telepiplex-plugin-sdk==2.9.0",
@@ -7265,14 +7265,14 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/search-2.20.0.tpx", source)
+        self.assertIn("/tmp/search-2.21.0.tpx", source)
         self.assertIn("豆瓣", source)
         self.assertIn("用户确认", source)
         self.assertIn("不调用 AI", source)
         self.assertIn("Wikipedia", source)
         self.assertIn("TVDB", source)
         self.assertIn("Rename", source)
-        self.assertNotIn("dist/search-2.20.0.tpx", source)
+        self.assertNotIn("dist/search-2.21.0.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

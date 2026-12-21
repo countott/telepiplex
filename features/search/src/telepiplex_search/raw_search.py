@@ -16,6 +16,7 @@ from .adapters.prowlarr import (
     search_prowlarr,
 )
 from .context import runtime_context
+from .indexer_availability import discover_indexers
 from .raw_results import (
     PAGE_SIZE,
     SORT_LABELS,
@@ -126,13 +127,23 @@ class RawSearch:
         stored["raw_worker_started"] = True
         pending = None
         try:
+            deadline = asyncio.get_running_loop().time() + feature._global_prowlarr_timeout()
+            sites = await discover_indexers(
+                feature.indexer_loader, feature.indexer_status_loader, deadline=deadline,
+            )
+            if plan_id not in feature.plans:
+                return
+            if sites.empty:
+                await feature._stop_without_indexers(plan_id, stored)
+                return
+            ids = [site["id"] for site in sites.available] if sites.available else None
             pending = asyncio.create_task(asyncio.to_thread(
-                search_prowlarr, stored["plan"]["raw_query"], None,
+                search_prowlarr, stored["plan"]["raw_query"], None, indexer_ids=ids,
             ))
             started = time.monotonic()
             # Heartbeats are not progress. Bound the entire wait even when
             # the synchronous adapter never reaches its own socket timeout.
-            async with asyncio.timeout(feature._global_prowlarr_timeout()):
+            async with asyncio.timeout_at(deadline):
                 while not pending.done():
                     done, _ = await asyncio.wait({pending}, timeout=5)
                     if not done:

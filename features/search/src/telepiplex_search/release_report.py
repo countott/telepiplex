@@ -24,15 +24,7 @@ from .release_identity import alternate_titles, stable_release_id
 MAX_RELEASES_PER_RESOLUTION = 8
 _CIRCLED = tuple("①②③④⑤⑥⑦⑧⑨⑩⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳")
 PAGE_LABELS = {"2160p": "2160p", "1080p": "1080p", "other": "其他"}
-_SOURCE_ICONS = {
-    "bd_remux": "💿", "bd_rip": "💿", "web": "🌐", "web_rip": "🌐",
-    "dvd_remux": "📀", "dvd_rip": "📀", "bd_disc": "💽", "dvd_disc": "💽",
-    "tv": "📺", "bd": "💿", "dvd": "📀", "remux": "🎞️", "hd_dvd": "💽",
-    "vhs": "📼", "vcd": "💿", "screener": "🎬", "workprint": "🎬",
-    "cam": "🎥", "telecine": "🎞️", "other": "🎞️", "": "❔",
-}
-_HEADINGS = {kind: f"{icon} {SOURCE_LABELS[kind]}" for kind, icon in _SOURCE_ICONS.items()}
-_HEADINGS["upscale"] = "⬆️ 超分"
+_HEADINGS = {**SOURCE_LABELS, "upscale": "超分"}
 
 
 def circled_number(number: int) -> str:
@@ -115,8 +107,8 @@ def _seed_status(item: dict) -> str:
     seeders = _count(item.get("seeders"))
     peers = _count(item.get("leechers"))
     if seeders is None:
-        return "⚪ 做种情况未知"
-    status = "🟢 活种" if seeders else "🟠 疑似死种" if peers else "🔴 死种"
+        return "做种情况未知"
+    status = "活种" if seeders else "疑似死种" if peers else "死种"
     counts = _fields(f"做种 {seeders}", f"下载中 {peers}" if peers is not None else "")
     return f"{status}　{counts}"
 
@@ -210,7 +202,7 @@ def display_versions(ranked, limit=MAX_RELEASES_PER_RESOLUTION) -> list[dict]:
     return versions
 
 
-def _no_match(gate, *, failed, edition):
+def _no_match(gate, *, edition):
     if gate and gate.eligible:
         return "没有可显示的片源，请核对「拒绝关键词」。"
     reasons = set(gate.rejection_counts) - {"duplicate"} if gate else set()
@@ -220,8 +212,6 @@ def _no_match(gate, *, failed, edition):
         return "没找到匹配片源。返回的片源不符合所选季集范围。"
     if reasons == {"year_mismatch"}:
         return "没找到匹配片源。片源年份与所选作品不符。"
-    if failed:
-        return "其余站点没有匹配片源，请稍后再试。"
     if edition:
         return "没找到任何版本的片源。试试用 /pr 加片名搜索。"
     return "没找到匹配片源。试试 /pr 原文搜索。"
@@ -276,11 +266,10 @@ class ReleasePage:
             completed = total
         failed = sum(isinstance(row, dict) for row in summary.get("down_indexers") or ())
         final = summary.get("final", completed >= total)
-        progress = f"已查 {completed}/{total} 站点" if total else ""
-        failures = f"失败 {failed}" if failed else ""
+        progress = f"已查 {completed}/{total} 站" if total and not final else ""
         scope = _shared_scope(item for _, item, _ in self.rows) or scope
         title = _clip(query, 120) or "未知作品"
-        lines = [_fields(title, progress, failures, scope, edition if self.rows or not final else "")]
+        lines = [_fields(title, scope, edition if self.rows or not final else "", progress)]
         bold = [title]
         keyboard = self.keyboard(plan_id)
         if can_switch:
@@ -290,14 +279,14 @@ class ReleasePage:
             })
         if not self.rows:
             if final and total and failed >= total:
-                lines.append("所有站点查询失败，请检查搜索服务。")
+                lines.append("暂时无法获取片源，请稍后重试。")
             elif final and can_switch and edition:
                 lines.append(f"没找到标注为「{edition}」的片源。")
                 keyboard.insert(0, [{
                     "text": "查看全部片源", "callback_data": f"search:edition:{plan_id}:all",
                 }])
             elif final:
-                lines.append(_no_match(gate, failed=failed, edition=edition))
+                lines.append(_no_match(gate, edition=edition))
             elif not progress:
                 lines.append("正在查询站点…")
         previous = None

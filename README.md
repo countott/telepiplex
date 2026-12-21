@@ -321,10 +321,12 @@ Host API 1.12 支持按 Search 包的配置上限转换旧的片源数量。Host
 | Host | `3.19.0` |
 | SDK | `2.9.0` |
 | `download` | `2.11.2` |
-| `search` | `2.20.0` |
+| `search` | `2.21.0` |
 | `rename` | `2.12.2` |
 | `sync` | `2.2.2` |
 | `caption` | `1.12.2` |
+
+Search 2.21.0 在作品确认卡显示“Prowlarr 可用站点 21/25”。搜索会跳过临时停用的站点。没有可用站点时，搜索在原卡结束。Host 3.19.0 用户只需更新 Search。
 
 Search 按评分在每个分辨率中选出前 8 条片源，再按来源分组。片源列表先显示已知信息，再并发读取文件清单。“补全中”消失前也可以点选。无法核实下载链接时移除该条，按原排名补位，重新确认后才提交。下载完成后不再重复规格。用 `/caption` 回复字幕结果即可查看明细或继续处理。
 
@@ -336,7 +338,7 @@ Search 按评分在每个分辨率中选出前 8 条片源，再按来源分组�
 
 Host 3.19.0 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
 
-Search 2.20.0 要求 Host API 1.12。Download 2.11.2 仍支持 Host API 1.11。两个包均提供 SDK 2.9.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
+Search 2.21.0 要求 Host API 1.12。Download 2.11.2 仍支持 Host API 1.11。两个包均提供 SDK 2.9.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
 
 `main` 是 Core/Host 与五个 Feature 的有效源码分支。Host 使用 `telepiplex-v<semver>` tag，发布前验证提交已包含在远端 `main`；正式流水线生成 `ghcr.io/<owner>/telepiplex:<semver>` 与 `latest` 镜像，创建标题为 `Telepiplex <semver>` 的 GitHub Release 并强制设为 **Latest**。普通 `main` push 不更新正式镜像或 Latest 入口。
 

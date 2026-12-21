@@ -186,6 +186,39 @@ class ButtonLifecycleTest(unittest.IsolatedAsyncioTestCase):
         bot.send_photo.assert_not_awaited()
         bot.delete_message.assert_not_awaited()
 
+    async def test_no_sites_finishes_on_the_existing_identity_photo_without_buttons(self):
+        import sys
+        from pathlib import Path
+        from app.handlers.interaction_handler import render_operation
+
+        root = Path(__file__).resolve().parents[1]
+        with patch.object(sys, "path", [str(root / "features/search/src"), *sys.path]):
+            from telepiplex_search.service import SearchFeature
+
+        async def report(operation):
+            record, _ = self.coordinator.accept_segment_report("search", operation)
+            await render_operation(self.context.application, self.router, record)
+            return {"accepted": True}
+
+        feature = SearchFeature(config={}, host=SimpleNamespace(report_operation=report))
+        initial = feature._new_operation(
+            {"chat_id": 10, "user_id": 1}, state="running", stage="identity_confirmation",
+            status_text="正在核对作品信息…", control="cancel", kind="search",
+        )
+        self.native(kind="photo", **initial)
+        stored = feature.plans["p1"] = {"operation_id": initial["operation_id"]}
+        caption = "绝望主妇 2004\n剧集｜第4季整季\nProwlarr 可用站点 0/25"
+        await feature._stop_without_indexers("p1", stored, {
+            "text": caption, "photo_url": "https://image.example/series.jpg",
+        })
+        bot = self.context.bot
+        edit = bot.edit_message_media.await_args.kwargs
+        self.assertEqual(edit["message_id"], 92)
+        self.assertEqual(edit["media"].caption, caption + "\n已停止搜索。")
+        self.assertEqual(edit["reply_markup"], {"inline_keyboard": []})
+        bot.send_message.assert_not_awaited()
+        bot.send_photo.assert_not_awaited()
+
     async def test_host_routes_resolution_tabs_and_preview_on_the_same_search_message(self):
         import sys
         from pathlib import Path

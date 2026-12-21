@@ -80,7 +80,7 @@ def test_menu_after_confirmation_then_filtered_results_and_local_switch():
         await runtime.run("search-releases-")
         view = feature.host.reports[-1]
         assert view["stage"] == "release_selection"
-        assert "中文标题1 (2024) · 已查 1/1 站点 · 导演剪辑版" in view["status_text"]
+        assert "中文标题1 (2024) · 导演剪辑版" in view["status_text"]
         assert list(buttons(view)) == ["✓ 2160p", "①", "切换版本", "退出"]
         assert [item["title"] for item in stored["results"]] == [director["title"]]
         assert "edition" not in str(stored["confirmed_contract"])
@@ -255,7 +255,7 @@ def test_framing_follows_size_without_a_selection_step_and_preserves_the_title()
         assert menu is None
         await runtime.run("search-releases-")
         results = feature.host.reports[-1]
-        assert results["status_text"].splitlines()[0] == "中文标题1 (2024) · 已查 1/1 站点"
+        assert results["status_text"].splitlines()[0] == "中文标题1 (2024)"
         assert list(buttons(results)) == ["✓ 2160p", "①", "退出"]
         assert "① 2GB · IMAX" in results["status_text"]
         assert "OPEN" not in results["status_text"]

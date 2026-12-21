@@ -55,11 +55,11 @@ class ReleaseReportTest(unittest.TestCase):
         from telepiplex_search.adapters.prowlarr import _normalize_result
 
         for fields, expected in (
-            ({"seeders": 0}, "🔴 死种　做种 0"),
-            ({"seeders": 0, "leechers": 1}, "🟠 疑似死种　做种 0 · 下载中 1"),
-            ({"seeders": 1, "leechers": 0}, "🟢 活种　做种 1 · 下载中 0"),
-            ({}, "⚪ 做种情况未知"),
-            ({"seeders": -1}, "⚪ 做种情况未知"),
+            ({"seeders": 0}, "死种　做种 0"),
+            ({"seeders": 0, "leechers": 1}, "疑似死种　做种 0 · 下载中 1"),
+            ({"seeders": 1, "leechers": 0}, "活种　做种 1 · 下载中 0"),
+            ({}, "做种情况未知"),
+            ({"seeders": -1}, "做种情况未知"),
         ):
             with self.subTest(fields=fields):
                 item = _normalize_result({"title": "Movie", "size": 2 * 1024**3, **fields})
@@ -94,9 +94,9 @@ class ReleaseReportTest(unittest.TestCase):
         self.assertNotIn(ranked[5], selected)
         text = format_release_report("蜘蛛人：重生日 (2026)", None, selected, {"total_indexers": 25})
         self.assertEqual(text.splitlines(), [
-            "蜘蛛人：重生日 (2026) · 已查 25/25 站点", "",
-            "💿 蓝光重封", "① 4GB · DV HDR10 · 10bit · 7.1无损", "",
-            "🌐 流媒体压制", "② 2GB", "③ 5GB", "", "⬆️ 超分", "④ 3GB",
+            "蜘蛛人：重生日 (2026)", "",
+            "蓝光重封", "① 4GB · DV HDR10 · 10bit · 7.1无损", "",
+            "流媒体压制", "② 2GB", "③ 5GB", "", "超分", "④ 3GB",
         ])
         keyboard = release_keyboard("p", selected)
         self.assertEqual([button["text"] for button in keyboard[0]], ["✓ 2160p", "1080p", "其他"])
@@ -105,8 +105,8 @@ class ReleaseReportTest(unittest.TestCase):
         ])
         other = format_release_report("Movie", None, selected, {}, page="other")
         self.assertEqual(other.splitlines()[2:], [
-            "🌐 流媒体", "① 1GB · 8K · HDR10", "② 9GB · 1440p", "",
-            "📺 电视录制", "③ 10GB · 1080i", "", "⬆️ 超分", "④ 8GB · 8K",
+            "流媒体", "① 1GB · 8K · HDR10", "② 9GB · 1440p", "",
+            "电视录制", "③ 10GB · 1080i", "", "超分", "④ 8GB · 8K",
         ])
         self.assertEqual(release_keyboard("p", selected, page="other")[0][2]["text"], "✓ 其他")
 
@@ -117,10 +117,10 @@ class ReleaseReportTest(unittest.TestCase):
                         "indexer": "Site", "seeders": 3, "leechers": 2, "files": 4,
                         "publish_date": "2026-12-09T12:13:14Z", "size": int(15.2 * 1024**3)}
                 text = format_release_report("Movie", None, [item], {})
-                self.assertEqual(text.splitlines()[2:], ["⬆️ 超分", "① 15.2GB · 5.1无损"])
+                self.assertEqual(text.splitlines()[2:], ["超分", "① 15.2GB · 5.1无损"])
                 self.assertEqual(release_confirmation("p", "r", item, "/电影")["text"].splitlines(), [
                     "下载到 115 · /电影", item["title"], "", "15.2GB · 4K", "超分 · 蓝光压制 · 5.1无损",
-                    "", "🟢 活种　做种 3 · 下载中 2", "站点 Site · 共 4 个文件", "发布于 2026-12-09",
+                    "", "活种　做种 3 · 下载中 2", "站点 Site · 共 4 个文件", "发布于 2026-12-09",
                 ])
         normal = format_release_report("Movie", None, [{"title": "Movie.2026.8K.WEB.TheUpscaler"}], {})
         self.assertNotIn("超分", normal)
@@ -157,33 +157,33 @@ class ReleaseReportTest(unittest.TestCase):
 
     def test_source_labels_are_compact_and_remux_needs_origin_evidence(self):
         for expected, sources in (
-            ("💿 蓝光重封", ("BDRemux", "BD Remux", "BluRay.REMUX", "UHD.Blu-Ray.Remux")),
-            ("💿 蓝光压制", ("BDRip", "BRRip", "BluRay.x264", "BluRay.x265")),
-            ("🌐 流媒体", ("WEB", "WEB-DL", "WEBMux", "WEBRemux", "WEB-DL.REMUX")),
-            ("🌐 流媒体压制", ("WEBRip", "WEB-Rip")),
-            ("📀 DVD重封", ("DVD Remux", "DVDRemux")),
-            ("📀 DVD压制", ("DVDRip", "DVD.Rip")),
-            ("💽 蓝光原盘", ("BDMV", "BDISO", "BD ISO", "BluRay.ISO")),
-            ("💽 DVD原盘", ("DVD ISO", "DVDISO", "VIDEO_TS")),
-            ("📺 电视录制", ("HDTV", "UHDTV", "TVRip", "PDTV", "SDTV", "DSR")),
-            ("💿 蓝光", ("BluRay", "BD", "蓝光", "BluRay.HEVC", "Blu-Ray.AVC")),
-            ("📀 DVD", ("DVD", "DVD5", "DVD9")),
-            ("🎞️ 重封装", ("REMUX", "UHDRemux")),
-            ("💽 HD DVD", ("HD DVD", "HDDVDRip")),
-            ("📼 录像带", ("VHS", "VHSRip")),
-            ("💿 VCD", ("VCD", "SVCD")),
-            ("🎬 预览版", ("DVDSCR", "Screener", "SCR")),
-            ("🎬 工作样片", ("WORKPRINT", "WP")),
-            ("🎥 枪版", ("CAM", "HDCAM", "TS", "HDTS")),
-            ("🎞️ 胶片转录", ("Telecine", "TC", "HDTC")),
-            ("❔ 来源未明", ("", "MPEG-TS")),
+            ("蓝光重封", ("BDRemux", "BD Remux", "BluRay.REMUX", "UHD.Blu-Ray.Remux")),
+            ("蓝光压制", ("BDRip", "BRRip", "BluRay.x264", "BluRay.x265")),
+            ("流媒体", ("WEB", "WEB-DL", "WEBMux", "WEBRemux", "WEB-DL.REMUX")),
+            ("流媒体压制", ("WEBRip", "WEB-Rip")),
+            ("DVD重封", ("DVD Remux", "DVDRemux")),
+            ("DVD压制", ("DVDRip", "DVD.Rip")),
+            ("蓝光原盘", ("BDMV", "BDISO", "BD ISO", "BluRay.ISO")),
+            ("DVD原盘", ("DVD ISO", "DVDISO", "VIDEO_TS")),
+            ("电视录制", ("HDTV", "UHDTV", "TVRip", "PDTV", "SDTV", "DSR")),
+            ("蓝光", ("BluRay", "BD", "蓝光", "BluRay.HEVC", "Blu-Ray.AVC")),
+            ("DVD", ("DVD", "DVD5", "DVD9")),
+            ("重封装", ("REMUX", "UHDRemux")),
+            ("HD DVD", ("HD DVD", "HDDVDRip")),
+            ("录像带", ("VHS", "VHSRip")),
+            ("VCD", ("VCD", "SVCD")),
+            ("预览版", ("DVDSCR", "Screener", "SCR")),
+            ("工作样片", ("WORKPRINT", "WP")),
+            ("枪版", ("CAM", "HDCAM", "TS", "HDTS")),
+            ("胶片转录", ("Telecine", "TC", "HDTC")),
+            ("来源未明", ("", "MPEG-TS")),
         ):
             for source in sources:
                 with self.subTest(source=source):
                     item = {"title": f"Movie.2026.1080p.{source}.AAC2.0.ts"}
                     text = format_release_report("Movie", None, [item], {})
                     self.assertEqual(text.splitlines()[2:], [expected, "① 大小未知 · 2.0有损"])
-        for scan, expected in (("1080p", "💿 蓝光重封"), ("2160p", "🎞️ 重封装")):
+        for scan, expected in (("1080p", "蓝光重封"), ("2160p", "重封装")):
             item = {"title": "Movie.1080p.REMUX.AAC2.0", "sort_title": f"Movie.{scan}.BDRemux.AAC2.0"}
             self.assertIn(expected, format_release_report("Movie", None, [item], {}))
 
@@ -383,13 +383,13 @@ class ReleaseReportTest(unittest.TestCase):
         keyboard = release_keyboard("plan", ranked)
 
         self.assertEqual(text.splitlines(), [
-            "康斯坦丁 (2005) · 已查 3/3 站点", "", "💿 蓝光重封", "① 57GB · 7.1无损",
+            "康斯坦丁 (2005)", "", "蓝光重封", "① 57GB · 7.1无损",
         ])
         self.assertNotIn("10568", text)
         self.assertEqual([len(row) for row in keyboard], [2, 1, 1])
         self.assertEqual([button["text"] for button in keyboard[0]], ["✓ 2160p", "1080p"])
         second = format_release_report("康斯坦丁 (2005)", None, ranked, {}, page="1080p")
-        self.assertEqual(second.splitlines()[2:], ["💿 蓝光压制", "① 2GB · 5.1有损"])
+        self.assertEqual(second.splitlines()[2:], ["蓝光压制", "① 2GB · 5.1有损"])
         selected = release_keyboard("plan", ranked, page="1080p")[1][0]
         self.assertEqual(selected["callback_data"], f"search:release:plan:{stable_release_id(mirrored[0])}")
 
@@ -564,18 +564,18 @@ class ReleaseReportTest(unittest.TestCase):
                 "result_sources": {"A": 10},
                 "down_indexers": [
                     {"source": "B", "message": "timeout"},
-                    {"source": "C", "message": "server error"},
                 ],
                 "error": "",
-                "completed_indexers": 1,
+                "completed_indexers": 2,
                 "total_indexers": 3,
                 "final": False,
             },
         )
 
         lines = text.splitlines()
-        self.assertEqual(lines[0], "Constantine 2005 · 已查 1/3 站点 · 失败 2")
-        self.assertEqual(lines[2:4], ["🎞️ 重封装", "① 35GB"])
+        self.assertEqual(lines[0], "Constantine 2005 · 已查 2/3 站")
+        self.assertNotIn("失败", text)
+        self.assertEqual(lines[2:4], ["重封装", "① 35GB"])
         self.assertEqual(lines[-1], "选片源将停止搜索。")
         self.assertNotIn("活种", text)
         result_lines = [
@@ -659,7 +659,7 @@ class ReleaseReportTest(unittest.TestCase):
             ]),
             8,
         )
-        self.assertIn("🎞️ 重封装", text)
+        self.assertIn("重封装", text)
         self.assertNotIn("x265", text)
         self.assertNotIn("M-Team", text)
         self.assertNotIn("(+", text)
@@ -694,9 +694,9 @@ class ReleaseReportTest(unittest.TestCase):
             ({"missing_download_url": 2}, (), 0, "没有下载链接"),
             ({"duplicate": 1, "year_mismatch": 1}, (), 0, "年份与所选作品不符"),
             ({"identity_mismatch": 1, "scope_mismatch": 1}, (), 0, "/pr 原文搜索"),
-            ({"identity_mismatch": 2}, (), 1, "其余站点没有匹配片源"),
+            ({"identity_mismatch": 2}, (), 1, "没找到匹配片源"),
             ({}, ({"title": "Title.2026.CAM"},), 0, "拒绝关键词"),
-            ({}, (), 2, "所有站点查询失败"),
+            ({}, (), 2, "暂时无法获取片源"),
         ):
             with self.subTest(expected=expected):
                 gate = ReleaseGateResult(2, eligible, reasons, ())
@@ -727,8 +727,8 @@ class ReleaseReportTest(unittest.TestCase):
         from telepiplex_search.release_report import format_release_report
 
         for final, failed, expected in (
-            (False, 0, "已查 1/2 站点"),
-            (True, 2, "所有站点查询失败"),
+            (False, 0, "已查 1/2 站"),
+            (True, 2, "暂时无法获取片源"),
             (True, 0, "没找到匹配"),
         ):
             with self.subTest(final=final, failed=failed):
@@ -742,11 +742,11 @@ class ReleaseReportTest(unittest.TestCase):
     def test_compact_rows_cover_movie_season_episode_and_unknown_specs(self):
         for query, title, scope, size, header, expected in (
             ("Constantine 2005", "Constantine.2005.2160p", "电影", 1.4,
-             "Constantine 2005 · 已查 2/2 站点", ["❔ 来源未明", "① 1.4GB"]),
+             "Constantine 2005", ["来源未明", "① 1.4GB"]),
             ("The Glory", "The.Glory.S02.1080p.WEB-DL.Atmos", "第 2 季整季", 10.6,
-             "The Glory · 已查 2/2 站点 · 第2季整季", ["🌐 流媒体", "① 10.6GB"]),
+             "The Glory · 第2季整季", ["流媒体", "① 10.6GB"]),
             ("The Glory", "The.Glory.S01E02", "S01E02", 0,
-             "The Glory · 已查 2/2 站点 · S01E02", ["❔ 来源未明", "① 大小未知 · 分辨率未知"]),
+             "The Glory · S01E02", ["来源未明", "① 大小未知 · 分辨率未知"]),
         ):
             with self.subTest(title=title):
                 item = {"title": title, "scope_label": scope, "size": int(size * 1024**3)}

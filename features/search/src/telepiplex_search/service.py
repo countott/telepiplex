@@ -33,6 +33,7 @@ from .adapters.anilist import (
 )
 from .adapters.prowlarr import (
     ProwlarrRequestError,
+    blocked_prowlarr_indexer_ids,
     get_prowlarr_indexer_summary,
     list_prowlarr_indexers,
     resolve_prowlarr_download_url,
@@ -98,6 +99,7 @@ from .input_contract import classify_search_input, contains_url
 from .identity_presentation import (
     build_identity_presentation, country_labels, identity_photo_url, retain_candidate_presentation, scope_label,
 )
+from .indexer_availability import discover_indexers
 from .log_sanitizer import sanitize_log_value
 from .metadata_resolutions import MetadataResolutionStore
 from .subtitle_context import build_subtitle_context
@@ -752,6 +754,7 @@ class SearchFeature:
         release_resolver=None,
         indexer_summary=None,
         indexer_loader=None,
+        indexer_status_loader=None,
         indexer_search=None,
         exact_link_resolver=None,
         selected_candidate_supplementer=None,
@@ -772,6 +775,7 @@ class SearchFeature:
             indexer_summary or get_prowlarr_indexer_summary
         )
         self.indexer_loader = indexer_loader or list_prowlarr_indexers
+        self.indexer_status_loader = indexer_status_loader or blocked_prowlarr_indexer_ids
         self.indexer_search = indexer_search or search_prowlarr_indexer
         self.exact_link_resolver = exact_link_resolver or resolve_direct_link
         self._uses_default_selected_candidate_supplementer = (
@@ -2133,9 +2137,9 @@ class SearchFeature:
     async def _release_search_task(self, plan_id, stored, operation_id):
         try:
             result = await self._confirm_and_search(plan_id, stored)
-            stored["release_search_phase"] = "search_result_delivery"
             if stored.get("selection_frozen") or stored.get("release_search_stopped"):
                 return
+            stored["release_search_phase"] = "search_result_delivery"
             action = (result.get("actions") or [{}])[0]
             recovery_details = deepcopy(action.get("data") or {})
             if plan_id in self.plans and (stored.get("results") or stored.get("_ranked_releases")):
@@ -2633,7 +2637,7 @@ class SearchFeature:
                 ),
                 code=code,
             )
-            return self._closed(f"❌ {message}")
+            return self._closed(message)
         except Exception as exc:
             self._log_measurement(
                 "search.discovery.failed",
@@ -4127,6 +4131,28 @@ class SearchFeature:
 
         stored["deferred_enrichment_task"] = asyncio.create_task(enrich())
 
+    async def _stop_without_indexers(self, plan_id, stored, presentation=None):
+        # No search segment should be opened just to end the identity card.
+        text = "暂无可用站点，已停止搜索。"
+        details = {}
+        if presentation:
+            text = presentation["text"] + "\n已停止搜索。"
+            details = {"photo_url": presentation["photo_url"], "identity_confirmed": True}
+        operation_id = stored["operation_id"]
+        if operation_id in self.operations:
+            await self._report_operation(
+                operation_id, state="failed",
+                stage="identity_confirmation" if presentation else "prowlarr_search",
+                status_text=text, control="", details=details,
+            )
+        stored["release_search_stopped"] = True
+        self._log_completed_once(
+            plan_id, stored, terminal_status="source_unavailable",
+            stage="indexer_discovery", release_result_count=0,
+        )
+        self._release_plan(plan_id)
+        return self._closed(text)
+
     async def _confirm_and_search(self, plan_id: str, stored: dict) -> dict:
         self._measurement_session_id.set(plan_id)
         plan = stored["plan"]
@@ -4142,7 +4168,25 @@ class SearchFeature:
             projection_candidate,
             requested_scope=_v2_scope_from_private_contract(contract),
         )
+        # Capture the list once, before sealing the identity card. Charge the
+        # lookup to the search budget but exclude Telegram delivery time.
+        stored["release_search_phase"] = "indexer_discovery"
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._global_prowlarr_timeout()
+        try:
+            sites = await discover_indexers(
+                self.indexer_loader, self.indexer_status_loader, deadline=deadline,
+            )
+        except TimeoutError:
+            sites = None
+        discovered_at = loop.time()
+        if sites and sites.label:
+            presentation["text"] += "\n" + sites.label
         stored["identity_presentation"] = deepcopy(presentation)
+        if sites and sites.empty:
+            return await self._stop_without_indexers(
+                plan_id, stored, None if stored.get("identity_segment_sealed") else presentation,
+            )
         stored["release_search_phase"] = "identity_delivery"
         if not stored.get("identity_segment_sealed"):
             if stored["operation_id"] in self.operations:
@@ -4214,26 +4258,17 @@ class SearchFeature:
         stored["confirmed_contract"] = public_contract
         stored["active_prowlarr_queries"] = list(queries)
         stored["release_search_phase"] = "prowlarr_request"
-        # Discovery, fallback and per-indexer queries share one wall-clock budget.
-        deadline = asyncio.get_running_loop().time() + self._global_prowlarr_timeout()
-        try:
-            async with asyncio.timeout_at(deadline):
-                indexers = await asyncio.to_thread(self.indexer_loader)
-        except TimeoutError:
+        if sites is None:
             return self._query_recovery(plan_id, "获取站点列表超时。请稍后重试。")
-        except Exception as exc:
-            indexers = []
-            indexer_list_error = f"{type(exc).__name__}: {exc}"
-        else:
-            indexer_list_error = ""
-        if indexers:
+        deadline += loop.time() - discovered_at
+        if sites.available is not None:
             return await self._confirm_and_search_indexers(
                 plan_id,
                 stored,
                 queries,
                 media_type,
                 contract,
-                indexers,
+                sites.available,
                 deadline=deadline,
             )
         return await self._confirm_and_search_aggregate(
@@ -4242,7 +4277,7 @@ class SearchFeature:
             queries,
             media_type,
             contract,
-            indexer_list_error=indexer_list_error,
+            indexer_list_error=sites.error,
             deadline=deadline,
         )
 
@@ -4554,17 +4589,7 @@ class SearchFeature:
         )
         normalized_indexers = [*first_wave, *remaining_wave]
         if not normalized_indexers:
-            return await self._confirm_and_search_aggregate(
-                plan_id,
-                stored,
-                queries,
-                media_type,
-                contract,
-                deadline=deadline,
-                indexer_list_error=(
-                    "Prowlarr enabled indexer list contained no valid IDs"
-                ),
-            )
+            return await self._stop_without_indexers(plan_id, stored)
         enabled_names = [item["name"] for item in normalized_indexers]
         wave_by_indexer_id = {
             item["id"]: "first" for item in first_wave

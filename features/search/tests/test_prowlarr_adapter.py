@@ -11,6 +11,7 @@ from telepiplex_search.context import runtime_context
 
 class ProwlarrAdapterTest(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(runtime_context.configure, runtime_context.config)
         runtime_context.configure({
             "search": {
                 "prowlarr": {
@@ -70,6 +71,29 @@ class ProwlarrAdapterTest(unittest.TestCase):
         indexers = prowlarr.list_prowlarr_indexers()
 
         self.assertEqual(indexers, [{"id": 1, "name": "Fast"}])
+
+    @patch.object(prowlarr.requests, "get")
+    def test_aggregate_query_uses_configured_ids_once_and_does_not_repeat_discovery(self, get):
+        runtime_context.config["search"]["prowlarr"]["indexer_ids"] = "7,9,7"
+        get.return_value.json.return_value = []
+        items = prowlarr.search_prowlarr("Title", "movie")
+        self.assertEqual(get.call_args.kwargs["params"]["indexerIds"], ["7", "9"])
+        self.assertEqual(prowlarr.get_prowlarr_indexer_summary(items)["down_indexers"], [])
+        self.assertEqual(prowlarr.search_prowlarr("Title", "movie", indexer_ids=[]), [])
+        get.assert_called_once()
+
+    @patch.object(prowlarr.requests, "get")
+    def test_unreadable_indexer_lists_are_not_empty_lists(self, get):
+        for fetch, response in [
+            (prowlarr.list_prowlarr_indexers, [{}]),
+            (prowlarr.blocked_prowlarr_indexer_ids, {"error": "unsupported"}),
+            (prowlarr.blocked_prowlarr_indexer_ids, [{"id": 1, "disabledTill": "2099-01-01"}]),
+            (prowlarr.blocked_prowlarr_indexer_ids, [{"indexerId": 1, "disabledTill": "broken"}]),
+        ]:
+            with self.subTest(response=response):
+                get.return_value.json.return_value = response
+                with self.assertRaises(prowlarr.ProwlarrRequestError):
+                    fetch()
 
     @patch.object(prowlarr.requests, "get")
     def test_single_indexer_search_uses_its_id_and_short_timeout(self, get):

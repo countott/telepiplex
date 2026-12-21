@@ -31,14 +31,8 @@ def _positive_score(value) -> bool:
     return math.isfinite(score) and score > 0
 
 
-def plan_prowlarr_waves(
-    indexers,
-    *,
-    explicit_ids,
-    indexer_scores,
-):
-    """Partition enabled indexers without changing their relative order."""
-
+def normalize_indexers(indexers):
+    """Use one entry per valid indexer ID for both display and dispatch."""
     normalized = []
     seen = set()
     for raw in indexers or ():
@@ -52,7 +46,18 @@ def plan_prowlarr_waves(
         item["id"] = indexer_id
         item["name"] = str(raw.get("name") or indexer_id)
         normalized.append(item)
+    return normalized
 
+
+def plan_prowlarr_waves(
+    indexers,
+    *,
+    explicit_ids,
+    indexer_scores,
+):
+    """Partition enabled indexers without changing their relative order."""
+
+    normalized = normalize_indexers(indexers)
     preferred_ids = {
         indexer_id
         for indexer_id in (
@@ -88,4 +93,4 @@ def plan_prowlarr_waves(
     )
 
 
-__all__ = ["plan_prowlarr_waves"]
+__all__ = ["normalize_indexers", "plan_prowlarr_waves"]

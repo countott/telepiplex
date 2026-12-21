@@ -627,12 +627,14 @@ async def run_business_case(case: dict, *, mode="offline", config=None, allow_ne
         elif mode == "public":
             from unittest.mock import patch
             stack.enter_context(patch("telepiplex_search.service.search_prowlarr", fixture.releases))
-            stack.enter_context(patch("telepiplex_search.service.list_prowlarr_indexers", lambda: []))
+            stack.enter_context(patch("telepiplex_search.service.list_prowlarr_indexers", lambda: None))
+            stack.enter_context(patch("telepiplex_search.service.blocked_prowlarr_indexer_ids", set))
             stack.enter_context(patch("telepiplex_search.service.get_prowlarr_indexer_summary", lambda: {}))
         if mode == "prowlarr":
             from unittest.mock import patch
             from . import service
-            for name in ("search_prowlarr", "search_prowlarr_indexer", "list_prowlarr_indexers", "get_prowlarr_indexer_summary"):
+            for name in ("search_prowlarr", "search_prowlarr_indexer", "list_prowlarr_indexers",
+                         "blocked_prowlarr_indexer_ids", "get_prowlarr_indexer_summary"):
                 original = getattr(service, name)
                 def observe(*args, _original=original, _name=name, **kwargs):
                     observed_prowlarr_calls.append(_name)

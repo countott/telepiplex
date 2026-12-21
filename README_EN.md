@@ -41,7 +41,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.19.0 supports old and new Features together. Search 2.20.0 requires Host API 1.12. Download 2.11.2 still supports Host API 1.11. Both packages bundle SDK 2.9.0.
+Host 3.19.0 supports old and new Features together. Search 2.21.0 requires Host API 1.12. Download 2.11.2 still supports Host API 1.11. Both packages bundle SDK 2.9.0.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -323,10 +323,12 @@ The v3 main YAML stores directory references, shared credentials and one automat
 | Host | `3.19.0` |
 | SDK | `2.9.0` |
 | `download` | `2.11.2` |
-| `search` | `2.20.0` |
+| `search` | `2.21.0` |
 | `rename` | `2.12.2` |
 | `sync` | `2.2.2` |
 | `caption` | `1.12.2` |
+
+Search 2.21.0 shows how many Prowlarr indexers are available on the confirmation card. It skips temporarily disabled indexers and stops on the same card if none are available. On Host 3.19.0, only Search needs an update.
 
 Search picks up to eight top-ranked releases per resolution, then groups them by source. If a link cannot be verified, the next eligible release takes its place. Select a release and confirm again to download. Search displays known specs immediately and checks file names in the background. You can select a release while the row shows “补全中”. The download completion message omits the specs. Reply to a subtitle result with `/caption` to see details or resume.
 

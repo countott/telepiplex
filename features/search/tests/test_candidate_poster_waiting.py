@@ -264,7 +264,7 @@ class CandidatePosterCommandTest(unittest.IsolatedAsyncioTestCase):
         self.feature = self.fixture.feature
         self.host = self.fixture.host
         self.runtime = self.fixture.runtime
-        self.feature.indexer_loader = lambda: []
+        self.feature.indexer_loader = lambda: None
         self.feature.indexer_summary = lambda _items: {}
         self.lookup = GatedPosters(1)
         self.addAsyncCleanup(self.lookup.cleanup)

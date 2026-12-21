@@ -168,7 +168,7 @@ def test_scope_specific_context_reads_root_inventory_before_offering_other_episo
 def test_same_work_release_search_always_calls_prowlarr_again():
     async def run():
         releases = Mock(return_value=[])
-        feature = SearchFeature(config={}, host=FakeHost(), release_search=releases, indexer_loader=lambda: [])
+        feature = SearchFeature(config={}, host=FakeHost(), release_search=releases, indexer_loader=lambda: None)
         for plan_id in ("first", "second"):
             plan = search_plan()
             plan["plan_id"] = plan_id

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import UTC, datetime
 import hashlib
 from html import unescape
 import re
@@ -23,6 +24,8 @@ from ..release_identity import alternate_titles, expected_info_hash
 DEFAULT_PROWLARR_SEARCH_TIMEOUT = 200
 DEFAULT_PROWLARR_INDEXER_TIMEOUT = 75
 PROWLARR_STATUS_TIMEOUT = 15
+# The optional block list must not hold up a search on an older server.
+INDEXER_STATUS_BUDGET = 1.5
 MAX_TORRENT_DOWNLOAD_REDIRECTS = 3
 
 
@@ -101,27 +104,15 @@ def _indexer_timeout(prowlarr_config: dict):
     return max(1, timeout)
 
 
-def _configured_indexer_ids(prowlarr_config: dict) -> set[int] | None:
-    raw_ids = prowlarr_config.get("indexer_ids", "-2")
-    if isinstance(raw_ids, (list, tuple, set)):
-        values = [str(value).strip() for value in raw_ids]
-    else:
-        values = [
-            value.strip()
-            for value in str(raw_ids or "").split(",")
-        ]
-    selected = set()
+def _indexer_ids(raw_ids) -> list[int]:
+    values = raw_ids if isinstance(raw_ids, (list, tuple, set)) else str(raw_ids or "").split(",")
+    ids = []
     for value in values:
-        if not value:
-            continue
         try:
-            indexer_id = int(value)
-        except (TypeError, ValueError):
+            ids.append(int(str(value).strip()))
+        except ValueError:
             continue
-        if indexer_id < 0:
-            return None
-        selected.add(indexer_id)
-    return selected or None
+    return list(dict.fromkeys(ids))
 
 
 def _warn(message: str):
@@ -222,14 +213,14 @@ def search_prowlarr(
         category = categories.get(normalized_media_type, default_category)
 
     if indexer_ids is None:
-        selected_indexers = prowlarr_config.get("indexer_ids", "-2")
-    elif isinstance(indexer_ids, (list, tuple, set)):
-        selected_indexers = ",".join(str(value) for value in indexer_ids)
-    else:
-        selected_indexers = str(indexer_ids)
+        indexer_ids = prowlarr_config.get("indexer_ids") or "-2"
+    selected_indexers = [str(value) for value in _indexer_ids(indexer_ids)]
+    if not selected_indexers:
+        return []
     params = {
         "query": query,
-        "indexerIds": selected_indexers,
+        # requests encodes a list as repeated indexerIds parameters.
+        "indexerIds": selected_indexers[0] if len(selected_indexers) == 1 else selected_indexers,
         "categories": category,
         "type": "search",
     }
@@ -331,24 +322,9 @@ def _prowlarr_get_json(path: str, timeout: float | None = None):
     return response.json()
 
 
-def _normalize_health_entry(item: dict) -> dict | None:
-    if not isinstance(item, dict):
-        return None
-
-    source = str(item.get("source") or item.get("name") or "").strip()
-    message = str(item.get("message") or item.get("type") or "").strip()
-    if not source and not message:
-        return None
-
-    return {
-        "source": source or "Prowlarr",
-        "message": message,
-    }
-
-
 def list_prowlarr_indexers() -> list[dict]:
     prowlarr_config, _, _ = _get_prowlarr_config()
-    selected_ids = _configured_indexer_ids(prowlarr_config)
+    selected_ids = set(_indexer_ids(prowlarr_config.get("indexer_ids") or "-2"))
     data = _prowlarr_get_json(
         "/api/v1/indexer",
         timeout=_status_timeout(prowlarr_config),
@@ -360,62 +336,79 @@ def list_prowlarr_indexers() -> list[dict]:
         )
 
     indexers = []
+    invalid_rows = False
     for item in data:
-        if not isinstance(item, dict) or not item.get("enable", True):
+        if not isinstance(item, dict):
+            invalid_rows = True
+            continue
+        if not item.get("enable", True) or item.get("supportsSearch") is False:
             continue
         try:
             indexer_id = int(item.get("id"))
         except (TypeError, ValueError):
+            invalid_rows = True
             continue
         name = str(item.get("name") or "").strip()
-        if not name or (
-            selected_ids is not None and indexer_id not in selected_ids
-        ):
+        if indexer_id <= 0 or not name:
+            invalid_rows = True
             continue
+        if indexer_id not in selected_ids:
+            # Prowlarr's protocol selectors apply to both /s and /pr. Older
+            # indexer responses omit protocol, so retain them for wildcards.
+            protocol = str(item.get("protocol") or "").casefold()
+            if not (
+                (-2 in selected_ids and protocol in {"", "torrent"})
+                or (-1 in selected_ids and protocol in {"", "usenet"})
+            ):
+                continue
         indexer = {"id": indexer_id, "name": name}
         if str(item.get("privacy") or "").casefold() == "public":
             indexer["public"] = True
         indexers.append(indexer)
+    if invalid_rows and not indexers:
+        raise ProwlarrRequestError("Prowlarr 站点列表格式异常", kind="invalid_response")
     return indexers
 
 
+def blocked_prowlarr_indexer_ids() -> set[int]:
+    """Read Prowlarr's temporary blocks without testing individual sites."""
+    config, _, _ = _get_prowlarr_config()
+    rows = _prowlarr_get_json(
+        "/api/v1/indexerstatus", timeout=min(_status_timeout(config), INDEXER_STATUS_BUDGET),
+    )
+    if not isinstance(rows, list):
+        raise ProwlarrRequestError("Prowlarr 站点状态格式异常", kind="invalid_response")
+    now = datetime.now(UTC)
+    blocked = set()
+    for row in rows:
+        if not isinstance(row, dict) or "indexerId" not in row or "disabledTill" not in row:
+            raise ProwlarrRequestError("Prowlarr 站点状态格式异常", kind="invalid_response")
+        if row["disabledTill"] is None:
+            continue
+        try:
+            until = datetime.fromisoformat(row["disabledTill"])
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=UTC)
+            if until > now:
+                blocked.add(int(row["indexerId"]))
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ProwlarrRequestError("Prowlarr 站点状态格式异常", kind="invalid_response") from exc
+    return blocked
+
+
 def get_prowlarr_indexer_summary(results: list[dict] | None = None) -> dict:
+    """Aggregate fallback has no per-site outcomes. Do not recheck /indexer or infer them from /health."""
     result_sources = Counter()
     for item in results or []:
         indexer = str((item or {}).get("indexer") or "未知").strip() or "未知"
         result_sources[indexer] += 1
 
-    summary = {
+    return {
         "enabled_indexers": [],
         "result_sources": dict(result_sources),
         "down_indexers": [],
         "error": "",
     }
-
-    try:
-        prowlarr_config, _, _ = _get_prowlarr_config()
-        timeout = _status_timeout(prowlarr_config)
-        indexers = _prowlarr_get_json("/api/v1/indexer", timeout=timeout)
-        if isinstance(indexers, list):
-            summary["enabled_indexers"] = [
-                str(item.get("name") or "").strip()
-                for item in indexers
-                if isinstance(item, dict)
-                and item.get("enable", True)
-                and str(item.get("name") or "").strip()
-            ]
-
-        health = _prowlarr_get_json("/api/v1/health", timeout=timeout)
-        if isinstance(health, list):
-            summary["down_indexers"] = [
-                entry
-                for entry in (_normalize_health_entry(item) for item in health)
-                if entry
-            ]
-    except Exception as e:
-        summary["error"] = str(e)
-
-    return summary
 
 
 def _read_bencoded_bytes(data: bytes, pos: int) -> tuple[memoryview, int]:

@@ -301,14 +301,14 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
         from app.handlers.interaction_handler import _segment_text_styles
 
         title = "🐈 <b>电影</b> (2026)"
-        text = title + " · 已查 2/2 站点\n\n💿 蓝光重封\n① 35GB"
-        styles = _segment_text_styles(text, {"bold_prefixes": [title, "💿 蓝光重封"]})
+        text = title + " · 已查 1/2 站\n\n蓝光重封\n① 35GB"
+        styles = _segment_text_styles(text, {"bold_prefixes": [title, "蓝光重封"]})
         self.assertEqual(set(styles), {"entities"})
         encoded = text.encode("utf-16-le")
         self.assertEqual([
             encoded[2 * e.offset:2 * (e.offset + e.length)].decode("utf-16-le")
             for e in styles["entities"] if e.type == "bold"
-        ], [title, "💿 蓝光重封"])
+        ], [title, "蓝光重封"])
         self.assertEqual(_segment_text_styles(text, {}), {})
 
     def test_only_release_confirmation_accepts_site_links_without_credentials(self):

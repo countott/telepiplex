@@ -68,11 +68,11 @@ def test_23_episode_files_override_conflicting_folder_without_exposing_codecs():
     key = stable_release_id(item)
     page = ReleasePage.from_versions([item])
     first = page.render("p", "绝望主妇", {}, pending={key})
-    assert first["text"].endswith("🌐 流媒体压制\n① 55.4GB · 补全中")
+    assert first["text"].endswith("流媒体压制\n① 55.4GB · 补全中")
     facts = file_specifications(root, names)
     assert facts["channel_codec"] == "DD"
     result = page.render("p", "绝望主妇", {}, file_specs={key: facts})
-    assert result["text"].endswith("🌐 流媒体\n① 55.4GB · 5.1有损")
+    assert result["text"].endswith("流媒体\n① 55.4GB · 5.1有损")
     assert first["data"]["keyboard"] == result["data"]["keyboard"]
 
 
@@ -133,7 +133,7 @@ def test_live_list_first_then_metadata_then_preview_back_and_submission():
         await until(lambda: "5.1有损" in feature.host.reports[-1]["status_text"])
         done = feature.host.reports[-1]
         assert "补全中" not in done["status_text"] and "private" not in str(done)
-        assert done["status_text"].endswith("🌐 流媒体\n① 1GB · 10bit · 5.1有损")
+        assert done["status_text"].endswith("流媒体\n① 1GB · 10bit · 5.1有损")
         assert done["segment"] == first["segment"] and buttons(done) == buttons(first)
         assert done["revision"] > first["revision"]
         preview = (await click(feature, done, "①"))["operation"]
