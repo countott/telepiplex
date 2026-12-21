@@ -189,6 +189,11 @@ def _normalize_result(item):
     extra = [name for name in alternate_titles(item, link=download_url) if name != result["sort_title"]]
     if extra:
         result["_spec_titles"] = extra
+    # Submission still uses the original magnet. A separate Prowlarr link
+    # may also provide the file inventory for that same release.
+    proxy = item.get("downloadUrl") or item.get("download_url") or item.get("magnetUrl")
+    if isinstance(proxy, str) and proxy.startswith(("http://", "https://")) and proxy != download_url:
+        result["_torrent_url"] = proxy
     return result
 
 
@@ -367,7 +372,10 @@ def list_prowlarr_indexers() -> list[dict]:
             selected_ids is not None and indexer_id not in selected_ids
         ):
             continue
-        indexers.append({"id": indexer_id, "name": name})
+        indexer = {"id": indexer_id, "name": name}
+        if str(item.get("privacy") or "").casefold() == "public":
+            indexer["public"] = True
+        indexers.append(indexer)
     return indexers
 
 

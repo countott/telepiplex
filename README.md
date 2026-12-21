@@ -100,7 +100,7 @@ docker logs -f telepiplex
 
 可以先填写主配置，再安装模块。也可以发送 `/config` 选择公共配置或模块设置，确认后保存到同一份主配置。
 
-请先升级 Host 至 3.18.1，再更新对应插件。Download、Search、Rename 和 Caption 的普通设置由 Host 直接打开。`/search_config`、`/rename_config` 和 `/caption_config` 保留为快捷入口。115 授权由 Download 执行，Sync 保留原入口。
+请先升级 Host 至 3.19.0，再更新对应插件。Download、Search、Rename 和 Caption 的普通设置由 Host 直接打开。`/search_config`、`/rename_config` 和 `/caption_config` 保留为快捷入口。115 授权由 Download 执行，Sync 保留原入口。
 
 进入普通配置分组后，可以连续修改多个字段。面板会标出“待保存”，显示修改摘要并隐藏敏感值。点字段可修改或撤销本项。点“确认保存”统一校验并写入，点“取消全部修改”或发送 `/q` 放弃整组。校验失败可继续修正。若其他操作改了同一字段，请重新打开分组核对。
 
@@ -318,23 +318,25 @@ Host API 1.12 支持按 Search 包的配置上限转换旧的片源数量。Host
 
 | 组件 | 版本 |
 | --- | --- |
-| Host | `3.18.1` |
+| Host | `3.19.0` |
 | SDK | `2.9.0` |
-| `download` | `2.11.1` |
-| `search` | `2.19.0` |
+| `download` | `2.11.2` |
+| `search` | `2.20.0` |
 | `rename` | `2.12.2` |
 | `sync` | `2.2.2` |
 | `caption` | `1.12.2` |
 
-Search 按评分在每个分辨率中选出前 8 条片源，再按来源分组。无法核实下载链接时移除该条，按原排名补位，重新确认后才提交。下载完成后，消息会注明规格来自文件名还是目录名。用 `/caption` 回复字幕结果即可查看明细或继续处理。
+Search 按评分在每个分辨率中选出前 8 条片源，再按来源分组。片源列表先显示已知信息，再并发读取文件清单。“补全中”消失前也可以点选。无法核实下载链接时移除该条，按原排名补位，重新确认后才提交。下载完成后不再重复规格。用 `/caption` 回复字幕结果即可查看明细或继续处理。
 
-从 3.18.0 升级时，只需在没有运行中任务时更新 Host。3.18.1 改进了配置保存、模块管理和 Plex 扫描的进度与结果提示，防止重复点击触发同一操作。五个插件均沿用原版本。
+从 3.18.1 升级时，先更新 Host，再更新 Search 和 Download。选中剧集会显示单张海报，点“重选作品”可回到原候选页。
+
+仅有磁力链接时，可选用公共 P2P 读取文件清单。此功能默认关闭，仅用于明确标为公开的站点。公共节点可见服务器 IP 和资源标识。要启用，请发送 `/search_config`，依次点“Prowlarr 连接与搜索参数” → “通过公共 P2P 补全磁力规格” → “启用” → “确认保存 1 项”。
 
 剧集整理后的选择卡仍保留 60 秒。Rename 会将保留的包内字幕和视频一起规范命名，只为缺字幕的视频发起外部检索。关闭自动补字幕仍会检查包内字幕。
 
-Host 3.18.1 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
+Host 3.19.0 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
 
-Search 2.19.0 要求 Host API 1.12。Download 2.11.1 仍支持 Host API 1.11。两个包均提供 SDK 2.9.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
+Search 2.20.0 要求 Host API 1.12。Download 2.11.2 仍支持 Host API 1.11。两个包均提供 SDK 2.9.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
 
 `main` 是 Core/Host 与五个 Feature 的有效源码分支。Host 使用 `telepiplex-v<semver>` tag，发布前验证提交已包含在远端 `main`；正式流水线生成 `ghcr.io/<owner>/telepiplex:<semver>` 与 `latest` 镜像，创建标题为 `Telepiplex <semver>` 的 GitHub Release 并强制设为 **Latest**。普通 `main` push 不更新正式镜像或 Latest 入口。
 

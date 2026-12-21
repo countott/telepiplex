@@ -19,7 +19,7 @@ from app.runtime.telegram_feedback import ProgressMessage, answer_button
 from app.runtime.interaction_coordinator import TERMINAL_STATES
 from app.runtime.search_timeouts import interrupt_search
 from app.runtime.command_catalog import sync_bot_commands
-from app.runtime.poster_grid import build_poster_grid
+from app.runtime.poster_grid import build_poster_grid, normalize_poster_items
 from app.runtime.telegram_text import CALLBACK_ACK, MODULE_NAMES, bounded_photo_caption, configure_module_label
 from app.utils.log_sanitizer import sanitize_log_value
 from app.handlers.shared_config_handler import (
@@ -1831,44 +1831,7 @@ def _photo_url(data):
 
 
 def _poster_items(data):
-    if not isinstance(data, dict):
-        return False
-    raw_items = data.get("poster_items")
-    if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 6:
-        return False
-    result = []
-    for index, item in enumerate(raw_items, 1):
-        if not isinstance(item, dict):
-            return False
-        try:
-            number = int(item.get("number"))
-        except (TypeError, ValueError):
-            return False
-        title = " ".join(str(item.get("title") or "").split())
-        poster_url = str(item.get("poster_url") or "").strip()
-        if (
-            number != index
-            or not title
-            or len(title) > 200
-            or (
-                poster_url
-                and (
-                    not poster_url.startswith("https://")
-                    or len(poster_url) > 2048
-                    or any(
-                        character.isspace()
-                        for character in poster_url
-                    )
-                )
-            )
-        ):
-            return False
-        result.append({
-            "number": number,
-            "title": title,
-            "poster_url": poster_url,
-        })
-    return result
+    return normalize_poster_items(data) or False
 
 
 def _native_callback_source(update, context=None):

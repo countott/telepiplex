@@ -39,6 +39,7 @@ from .adapters.prowlarr import (
     search_prowlarr,
     search_prowlarr_indexer,
 )
+from .adapters.torrent_metadata import SPEC_CONCURRENCY, TorrentMetadataReader
 from .adapters.tvdb import (
     TvdbAuthenticationError,
     TvdbConfigError,
@@ -94,7 +95,9 @@ from .direct_plan import (
     build_direct_entity_plan,
 )
 from .input_contract import classify_search_input, contains_url
-from .identity_presentation import build_identity_presentation, country_labels, retain_candidate_presentation, scope_label
+from .identity_presentation import (
+    build_identity_presentation, country_labels, identity_photo_url, retain_candidate_presentation, scope_label,
+)
 from .log_sanitizer import sanitize_log_value
 from .metadata_resolutions import MetadataResolutionStore
 from .subtitle_context import build_subtitle_context
@@ -114,8 +117,9 @@ from .prowlarr_query import (
 from .prowlarr_waves import plan_prowlarr_waves
 from .source_schedule import SourceRequestKey, SourceScheduler
 from .edition_evidence import merge_edition_options
-from .edition_selection import edition_choices, edition_menu, scope_with_edition
+from .edition_selection import edition_choices, edition_menu, edition_title, scope_with_edition
 from .release_editions import matches_edition
+from .release_enrichment import ReleaseEnrichment
 from .release_gate import gate_releases
 from .release_identity import confirmed_releases, expected_info_hash, stable_release_id, IncrementalReleases
 from .release_report import (
@@ -660,6 +664,7 @@ def _ambiguous_milestone_error(exc: Exception) -> bool:
         isinstance(exc, FeatureError) and exc.code == "internal_error"
     )
 
+_CANDIDATE_PAGE_SIZE = 5
 _QUERY_PROMPT = "输入片名，可加年份或季集\n星际穿越 2014 · 西部世界 S01E02"
 _DIRECTORY_MISSING = "缺少分类目录。请在 /config → 115 目录与用途中设置。"
 _PLANNING_ERROR_MESSAGES = {
@@ -762,6 +767,7 @@ class SearchFeature:
         self.release_search = release_search or self._search_releases
         self.release_rank = release_rank or rank_releases
         self.release_resolver = release_resolver or resolve_prowlarr_download_url
+        self._spec_slots = asyncio.Semaphore(SPEC_CONCURRENCY)
         self.indexer_summary = (
             indexer_summary or get_prowlarr_indexer_summary
         )
@@ -1624,7 +1630,8 @@ class SearchFeature:
             return self._show_release_page(plan_id, stored, parts[2], running=running)
         choice_stages = {
             "confirm": {"plan_confirmation", "candidate_selection", "prowlarr_recovery"},
-            "scope": {"plan_confirmation", "candidate_selection", "series_scope", "series_scope_number"},
+            "scope": {"series_scope", "series_scope_number"},
+            "reselect": {"series_scope"},
             "select": {"plan_confirmation", "candidate_selection"},
             "browse": {"plan_confirmation", "candidate_selection"},
             "candidate_page": {"plan_confirmation", "candidate_selection"},
@@ -1696,7 +1703,7 @@ class SearchFeature:
                 evidence = (candidate.get("media_metadata") or {}).get("evidence") or {}
                 if evidence.get("edition_options"):
                     self._retain_editions(stored["plan"], evidence)
-                    stored["edition_return"] = stored["plan"], 0
+                    stored["candidate_return"] = stored["plan"], 0, stored.get("selected_path", "")
             return self._start_release_search_task(plan_id, stored)
         if action == "clarify" and len(parts) == 3:
             return self._clarify_choice(plan_id, stored, parts[2], request)
@@ -1733,6 +1740,8 @@ class SearchFeature:
             return self._browse_candidate(plan_id, stored, parts[2])
         if action == "candidate_page" and len(parts) == 3:
             return self._candidate_page(plan_id, stored, parts[2])
+        if action == "reselect" and len(parts) == 2:
+            return self._return_to_candidates(plan_id, stored)
         if action == "select" and len(parts) == 3:
             try:
                 index = int(parts[2])
@@ -1882,7 +1891,7 @@ class SearchFeature:
                     control=str(
                         returned_operation.get("control") or ""
                     ),
-                    details=deepcopy(action.get("data") or {}),
+                    details=returned_operation.get("details") or action.get("data") or {},
                 )
                 return
             if plan_id in self.plans:
@@ -2004,11 +2013,16 @@ class SearchFeature:
         return self._show_editions(plan_id, stored)
 
     def _show_editions(self, plan_id, stored, *, page=0, changing=False):
+        if changing and (enrichment := stored.get("_spec_enrichment")):
+            enrichment.cancel()
         action = edition_menu(plan_id, stored, page=page, changing=changing)
+        details = dict(action["data"])
+        if not changing:
+            details["identity_confirmed"] = True
         operation = self._advance_operation(
             stored["operation_id"], state="awaiting_input",
             stage="release_edition_selection" if changing else "edition_selection",
-            status_text=action["text"], control="exit", details=deepcopy(action["data"]),
+            status_text=action["text"], control="exit", details=details,
         )
         return {"actions": [action], "operation": operation}
 
@@ -2043,13 +2057,7 @@ class SearchFeature:
                         plan_id, stored, int(decision["season_number"]),
                     )
                 return self._series_scope_action(plan_id, stored)
-            stored["plan"], index = stored.pop("edition_return")
-            stored.pop("selected_candidate", None)
-            stored.pop("selected_candidate_key", None)
-            stored.pop("identity_presentation", None)
-            if stored["plan"].get("links_frozen"):
-                return self._candidate_page(plan_id, stored, str(index // 5))
-            return self._browse_candidate(plan_id, stored, str(index))
+            return self._return_to_candidates(plan_id, stored)
 
         options = stored["edition_options"]
         stored["selected_edition"] = {} if value in {"any", "all"} else {
@@ -2251,6 +2259,38 @@ class SearchFeature:
             return scope_label(contract, "series")
         return ""
 
+    def _new_spec_enrichment(self, plan_id, stored):
+        config = (self.config.get("search") or {}).get("prowlarr") or {}
+        try:
+            timeout = max(1.0, min(float(config.get("spec_timeout", 30)), 120.0))
+        except (ValueError, TypeError):
+            timeout = 30
+
+        async def refresh():
+            operation_id = stored["operation_id"]
+            operation = self.operations.get(operation_id) or {}
+            if self.plans.get(plan_id) is not stored or stored.get("selection_frozen"):
+                return
+            running = operation.get("stage") == "prowlarr_search" and operation.get("state") == "running"
+            selecting = operation.get("stage") == "release_selection" and operation.get("state") == "awaiting_input"
+            if not (running or selecting):
+                return
+            view = self._release_view(plan_id, stored, running=running)
+            if running:
+                stored["last_incremental_report"] = time.monotonic()
+            try:
+                await self._report_operation(
+                    operation_id, state=operation["state"], stage=operation["stage"],
+                    status_text=view["text"], control=operation["control"], details=view["data"],
+                    optional_update=True,
+                )
+            except Exception as exc:
+                log_search_event(runtime_context.logger, "search.background_task_failed",
+                                 search_session_id=plan_id, level="warning", operation_id=operation_id,
+                                 stage="release_specs", error_type=type(exc).__name__)
+
+        return ReleaseEnrichment(TorrentMetadataReader(config), refresh, timeout=timeout, slots=self._spec_slots)
+
     def _release_view(self, plan_id, stored, *, requested="", fallback="", running=False):
         page = ReleasePage.from_versions(
             stored.get("results") or (), requested or stored.get("release_page", ""),
@@ -2266,12 +2306,19 @@ class SearchFeature:
         stopped = not running and summary.get("final") is False
         if stopped:
             summary["final"] = True
+        enrichment = stored.get("_spec_enrichment")
+        if self.plans.get(plan_id) is stored and not stored.get("selection_frozen"):
+            if enrichment is None:
+                enrichment = stored["_spec_enrichment"] = self._new_spec_enrichment(plan_id, stored)
+            enrichment.observe(page.rows)
         view = page.render(
             plan_id, title, summary,
             edition=(stored.get("selected_edition") or {}).get("label", ""),
             can_switch=not running and bool(stored.get("edition_options") and stored.get("_ranked_releases")),
             gate=stored.get("gate_report"),
             scope=self._release_scope(stored),
+            file_specs=enrichment.completed if enrichment else None,
+            pending=enrichment.pending if enrichment else (),
         )
         if running:
             view["data"]["allow_running_callbacks"] = True
@@ -2302,7 +2349,9 @@ class SearchFeature:
             stored["release_page"] = release_page_key(item)
         stored.update(pending_release_id=release_id, selection_frozen=True, release_search_stopped=True)
         self._cancel_release_tasks(stored)
-        preview = release_confirmation(plan_id, release_id, item, stored.get("selected_path") or "")
+        enrichment = stored.get("_spec_enrichment")
+        preview = release_confirmation(plan_id, release_id, item, stored.get("selected_path") or "",
+                                       file_specs=enrichment.completed.get(release_id) if enrichment else None)
         return {"actions": [], "operation": self._advance_operation(
             stored["operation_id"], state="awaiting_input", stage="release_confirmation",
             status_text=preview["text"], control="exit", details=preview["data"],
@@ -2343,9 +2392,11 @@ class SearchFeature:
             worker.close()
             stored.pop("selected_release_id", None)
             stored["pending_release_id"] = release_id
+            enrichment = stored.get("_spec_enrichment")
             preview = release_confirmation(
                 plan_id, release_id, release_by_id[release_id], stored.get("selected_path") or "",
                 notice="未提交下载，请重试或返回结果。",
+                file_specs=enrichment.completed.get(release_id) if enrichment else None,
             )
             restored = self._advance_operation(
                 operation_id, state="awaiting_input", stage="release_confirmation",
@@ -2367,6 +2418,8 @@ class SearchFeature:
         }
 
     def _cancel_release_tasks(self, stored: dict):
+        if enrichment := stored.get("_spec_enrichment"):
+            enrichment.cancel()
         operation = self.operations.get(stored.get("operation_id")) or {}
         search_task = operation.get("task")
         if (
@@ -2875,6 +2928,11 @@ class SearchFeature:
                     "text": "确认作品",
                     "callback_data": f"search:select:{plan_id}:{index}",
                 }])
+            if edit and not stored["plan"].get("auto_confirm"):
+                keyboard.append([{
+                    "text": "重选作品",
+                    "callback_data": f"search:candidate_page:{plan_id}:{index // _CANDIDATE_PAGE_SIZE}",
+                }])
             keyboard.append([{
                 "text": "都不是",
                 "callback_data": f"search:reject:{plan_id}",
@@ -2942,7 +3000,7 @@ class SearchFeature:
 
     def _candidate_grid_action(self, stored: dict, *, page: int = 0) -> dict:
         all_candidates = list(stored.get("candidates") or ())
-        page_size = 5
+        page_size = _CANDIDATE_PAGE_SIZE
         page_count = max(1, (len(all_candidates) + page_size - 1) // page_size)
         page = max(0, min(int(page), page_count - 1))
         start = page * page_size
@@ -3051,7 +3109,7 @@ class SearchFeature:
                 "candidate page is invalid",
             ) from None
         total = len(stored.get("candidates") or ())
-        if page < 0 or page * 5 >= total:
+        if page < 0 or page * _CANDIDATE_PAGE_SIZE >= total:
             raise FeatureError(
                 "invalid_candidate",
                 "candidate page is invalid",
@@ -3061,11 +3119,27 @@ class SearchFeature:
             stored["operation_id"],
             state="awaiting_input",
             stage="candidate_selection",
-            status_text=f"选择作品 · 第 {page + 1} 页",
+            status_text=action["text"],
             control="exit",
             details=deepcopy(action["data"]),
         )
         return {"actions": [action], "operation": operation}
+
+    def _return_to_candidates(self, plan_id, stored):
+        if stored.get("identity_segment_sealed") or not stored.get("candidate_return"):
+            raise FeatureError("invalid_state", "no candidate selection to return to")
+        # Only the selected work is being discarded. Keep the original previews,
+        # the operation and the consumed Telegram update IDs for the next choice.
+        self.content_cache.delete("continuation", stored["operation_id"])
+        stored["plan"], index, stored["selected_path"] = stored.pop("candidate_return")
+        for key in (
+            "selected_candidate", "selected_candidate_key", "identity_presentation", "season_page",
+            "edition_options", "edition_before_scope", "edition_scope_contract", "selected_edition",
+        ):
+            stored.pop(key, None)
+        if stored["plan"].get("links_frozen"):
+            return self._candidate_page(plan_id, stored, str(index // _CANDIDATE_PAGE_SIZE))
+        return self._browse_candidate(plan_id, stored, str(index))
 
     def _browse_candidate(self, plan_id: str, stored: dict, raw_index: str) -> dict:
         try:
@@ -3092,11 +3166,15 @@ class SearchFeature:
         if update_key and update_key in stored.get("confirmation_updates", set()):
             raise FeatureError("invalid_state", "this confirmation update was already consumed")
         previous = self._operation_view(self.operations[operation_id])
+        candidate = stored["candidates"][int(raw_index)]
+        contract = candidate["media_metadata"]
         operation = self._advance_operation(
             operation_id, state="running", stage="candidate_hydration",
-            status_text="读取作品资料…", control="cancel", details={"keyboard": []},
+            status_text=f"{edition_title(contract)}\n读取作品资料…", control="cancel",
+            details={"keyboard": [], "photo_url": identity_photo_url(contract, candidate),
+                     "identity_confirmed": True},
         )
-        task_id = f"search-select-{operation_id}"
+        task_id = f"search-select-{operation_id}-{operation['revision']}"
         worker = self._candidate_selection_task(plan_id, stored, raw_index)
         try:
             task = self.runtime.spawn(worker, task_id=task_id)
@@ -3134,7 +3212,7 @@ class SearchFeature:
                 stage=returned.get("stage") or "candidate_selection",
                 status_text=action.get("text") or "所选作品资料读取失败，请重试。",
                 control=returned.get("control") or ("exit" if active else ""),
-                details=deepcopy(action.get("data") or {}),
+                details=returned.get("details") or action.get("data") or {},
             )
         except asyncio.CancelledError:
             raise
@@ -3201,7 +3279,6 @@ class SearchFeature:
                     require_anchor=True,
                 )
                 ensure_current()
-                stored["candidates"][index].update(deepcopy(candidate))
             except CandidateHydrationError as exc:
                 ensure_current()
                 source_links = [
@@ -3269,9 +3346,6 @@ class SearchFeature:
                     else:
                         ensure_current()
                         retain_candidate_presentation(degraded, candidate)
-                        stored["candidates"][index].update(
-                            deepcopy(candidate)
-                        )
                         log_search_event(
                             runtime_context.logger,
                             "search.tvdb_completed",
@@ -3348,8 +3422,8 @@ class SearchFeature:
             ensure_current()
             contract = selected_plan["media_metadata"]
             self._remember_series(stored, candidate)
-            if (contract.get("evidence") or {}).get("edition_options") and not stored["plan"].get("auto_confirm"):
-                stored["edition_return"] = stored["plan"], index
+            if not stored["plan"].get("auto_confirm"):
+                stored["candidate_return"] = stored["plan"], index, stored.get("selected_path", "")
             placement = contract.get("placement") or {}
             if placement.get("mapping_kind") == "temporary_related_special":
                 stored["plan"] = selected_plan
@@ -3431,6 +3505,31 @@ class SearchFeature:
             stored["edition_scope_contract"] = contract
         return self._series_scope_action(plan_id, stored)
 
+    @staticmethod
+    def _scope_controls(plan_id, stored):
+        controls = []
+        if stored.get("candidate_return"):
+            controls.append({"text": "重选作品", "callback_data": f"search:reselect:{plan_id}"})
+        controls.append({"text": "退出", "callback_data": f"search:cancel:{plan_id}"})
+        return controls
+
+    def _scope_menu(self, stored, text, keyboard):
+        operation_id = stored["operation_id"]
+        text = scope_with_edition(stored, text)
+        data = {"keyboard": keyboard}
+        details = {}
+        # A continuation starts on a new text message, with no candidate grid.
+        if not self.operations[operation_id].get("continued_series"):
+            details["identity_confirmed"] = True
+            if photo := identity_photo_url(stored["plan"]["media_metadata"], stored.get("selected_candidate")):
+                data["photo_url"] = photo
+        action = {"kind": "edit_photo" if "photo_url" in data else "edit_message", "text": text, "data": data}
+        operation = self._advance_operation(
+            operation_id, state="awaiting_input", stage="series_scope",
+            status_text=text, control="exit", details=details | data,
+        )
+        return {"actions": [action], "operation": operation}
+
     def _series_scope_action(self, plan_id: str, stored: dict, page: int = 0) -> dict:
         contract = stored["plan"]["media_metadata"]
         inventory = series_inventory(contract)
@@ -3505,13 +3604,12 @@ class SearchFeature:
                 }])
         keyboard = _scope_page(
             keyboard, page, f"search:scope:{plan_id}:seasons",
-            [{"text": "退出", "callback_data": f"search:cancel:{plan_id}"}],
+            self._scope_controls(plan_id, stored),
         )
         stored["season_page"] = page
         text = f"共 {len(seasons)} 季 · 选择下载范围" if all_completed else (
             f"选季 · 共 {len(seasons)} 季\n部分集数未播或播期未定，暂不支持全剧。"
         )
-        text = scope_with_edition(stored, text)
         inventory_evidence = (
             (contract.get("evidence") or {}).get("series_inventory") or {}
         )
@@ -3543,20 +3641,7 @@ class SearchFeature:
                 for season in seasons
             },
         )
-        action = {
-            "kind": "edit_message",
-            "text": text,
-            "data": {"keyboard": keyboard},
-        }
-        operation = self._advance_operation(
-            stored["operation_id"],
-            state="awaiting_input",
-            stage="series_scope",
-            status_text=text,
-            control="exit",
-            details=deepcopy(action["data"]),
-        )
-        return {"actions": [action], "operation": operation}
+        return self._scope_menu(stored, text, keyboard)
 
     def _series_episode_scope_action(
         self,
@@ -3612,7 +3697,7 @@ class SearchFeature:
                 "text": "返回选季",
                 "callback_data": f"search:scope:{plan_id}:seasons:{stored.get('season_page', 0)}",
             })
-        controls.append({"text": "退出", "callback_data": f"search:cancel:{plan_id}"})
+        controls.extend(self._scope_controls(plan_id, stored))
         keyboard = _scope_page(
             keyboard, page, f"search:scope:{plan_id}:episodes:{season}", controls,
         )
@@ -3627,7 +3712,6 @@ class SearchFeature:
                 text += "\n已播合集不含后续更新。"
             elif not episodes:
                 text += "\n暂无可搜索的已播集。"
-        text = scope_with_edition(stored, text)
         log_search_event(
             runtime_context.logger,
             "search.series_episode_menu",
@@ -3643,20 +3727,7 @@ class SearchFeature:
                 inventory.unknown_by_season.get(season, ())
             ),
         )
-        action = {
-            "kind": "edit_message",
-            "text": text,
-            "data": {"keyboard": keyboard},
-        }
-        operation = self._advance_operation(
-            stored["operation_id"],
-            state="awaiting_input",
-            stage="series_scope",
-            status_text=text,
-            control="exit",
-            details=deepcopy(action["data"]),
-        )
-        return {"actions": [action], "operation": operation}
+        return self._scope_menu(stored, text, keyboard)
 
     def _related_placement_action(self, plan_id: str, stored: dict) -> dict:
         contract = stored["plan"]["media_metadata"]
@@ -4100,7 +4171,7 @@ class SearchFeature:
                     "Host did not seal the confirmed media identity",
                 ) from exc
             stored["identity_segment_sealed"] = True
-            stored.pop("edition_return", None)
+            stored.pop("candidate_return", None)
             stored.pop("edition_scope_contract", None)
         if stored["operation_id"] in self.operations:
             await self._report_operation(
@@ -4770,6 +4841,10 @@ class SearchFeature:
                         if not isinstance(raw_item, dict):
                             continue
                         normalized = dict(raw_item)
+                        normalized["_public_indexer"] = (
+                            item.get("public") is True
+                            and str(normalized.get("indexer_id") or item["id"]) == str(item["id"])
+                        )
                         normalized["indexer"] = (
                             str(normalized.get("indexer") or "").strip()
                             or item["name"]
@@ -7463,14 +7538,8 @@ class SearchFeature:
         # Reuse must not extend the freshness of an unchanged episode inventory.
         self.content_cache.put("continuation", operation_id, snapshot, 7 * 86400)
         result = self._enter_series_scope(plan_id, stored)
-        identity = contract.get("identity") or {}
-        title = identity.get("chinese_title") or identity.get("english_title") or ""
-        if title and result["operation"]["stage"] == "series_scope":
-            text = f"{title}\n{result['actions'][0]['text']}"
-            result["actions"][0]["text"] = text
-            self.operations[operation_id]["status_text"] = text
-            result["operation"] = self._operation_view(self.operations[operation_id])
-        result["actions"][0]["kind"] = "send_message"
+        action = result["actions"][0]
+        action["kind"] = "send_photo" if action["kind"] == "edit_photo" else "send_message"
         result["session"] = {"state": "close"}
         self._log_measurement("search.series.continued", search_session_id=plan_id,
                               source_operation_id=request.get("resume_operation_id"),
@@ -7480,6 +7549,8 @@ class SearchFeature:
     def _release_plan(self, plan_id: str):
         stored = self.plans.pop(plan_id, None)
         if isinstance(stored, dict):
+            if enrichment := stored.pop("_spec_enrichment", None):
+                enrichment.cancel()
             for key in ("candidate_poster_task", "deferred_enrichment_task"):
                 task = stored.get(key)
                 if task is not None and not task.done():
@@ -7693,18 +7764,20 @@ class SearchFeature:
                 operation["details"].pop(key, None)
         return self._operation_view(operation)
 
-    async def _report_operation(self, operation_id, **changes):
+    async def _report_operation(self, operation_id, *, optional_update=False, **changes):
         if self.operations[operation_id].get("host_interrupted"):
             return
         view = self._advance_operation(operation_id, **changes)
         if view["chat_id"] and view["user_id"]:
             operation = self.operations[operation_id]
-            operation.pop("_host_report_rejected", None)
+            if not optional_update:
+                operation.pop("_host_report_rejected", None)
             plan_id = str(operation.get("plan_id") or "")
             try:
                 response = await self.host.report_operation(view)
             except Exception as exc:
-                operation["_host_report_rejected"] = True
+                if not optional_update:
+                    operation["_host_report_rejected"] = True
                 log_search_event(
                     runtime_context.logger,
                     "search.operation_report_failed",
@@ -7723,6 +7796,10 @@ class SearchFeature:
                 )
                 raise
             if not isinstance(response, dict) or response.get("accepted") is not True:
+                # A late metadata refresh must never interrupt a newer user
+                # action, including a page change or download confirmation.
+                if optional_update:
+                    raise FeatureError("operation_rejected", "Host rejected an optional status update")
                 operation.update({
                     "state": "interrupted",
                     "status_text": "本次搜索未启动。请查看当前任务消息。",

@@ -78,11 +78,118 @@ class ButtonLifecycleTest(unittest.IsolatedAsyncioTestCase):
                 self.assertLessEqual(len(encoded.encode()), 64)
                 self.assertEqual(_decode_segment_callback(encoded)[0], token)
 
+    def search_click(self, feature, segment):
+        from app.handlers.interaction_handler import drain_callback_feedback, operation_gate, operation_markup
+        from app.handlers.plugin_handler import dynamic_callback_gateway
+
+        async def dispatch(method, request, **kwargs):
+            self.assertEqual(method, "callback.dispatch")
+            return await feature.callback(request)
+
+        self.route.client.request.side_effect = dispatch
+
+        async def click(text):
+            record = self.coordinator.get(segment.operation_id)
+            current = self.coordinator.get_active_segment(segment.operation_id)
+            self.assertEqual((current.segment_id, current.message_id), (segment.segment_id, 92))
+            markup = operation_markup(record, self.router, segment=current)
+            data = next(b.callback_data for row in markup.inline_keyboard for b in row if b.text == text)
+            update = self.fixture.callback_update(data, message_id=92)
+            update.update_id += self.route.client.request.await_count
+            await operation_gate(update, self.context)
+            with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
+                await dynamic_callback_gateway(update, self.context)
+            await drain_callback_feedback(self.context.application, timeout=1)
+            return data
+
+        return click
+
+    async def test_series_poster_and_candidate_grid_share_one_message_and_reject_old_buttons(self):
+        import sys
+        from pathlib import Path
+        from app.handlers.interaction_handler import operation_gate, render_operation
+        from app.runtime import poster_grid
+        from tests.test_poster_grid import ImageResponse, jpeg_payload
+        from telegram.ext import ApplicationHandlerStop
+
+        root = Path(__file__).resolve().parents[1]
+        with patch.object(sys, "path", [str(root / "features/search/src"), *sys.path]):
+            from telepiplex_search.audit_transport import AuditRuntime
+            from telepiplex_search.service import SearchFeature
+
+        async def report(operation):
+            record, _ = self.coordinator.accept_segment_report("search", operation)
+            await render_operation(self.context.application, self.router, record)
+            return {"accepted": True}
+
+        feature = SearchFeature(config={}, host=SimpleNamespace(report_operation=report))
+        feature.bind_runtime(AuditRuntime())
+        initial = feature._new_operation(
+            {"chat_id": 10, "user_id": 1}, state="awaiting_input", stage="candidate_selection",
+            status_text="选择作品", control="exit", kind="search",
+        )
+        op_id = initial["operation_id"]
+        feature.operations[op_id]["plan_id"] = "p1"
+        totals = {season: 23 if season == 3 else 1 for season in range(1, 9)}
+        candidates = [{
+            "poster_url": f"https://img.example/back-{n}.jpg",
+            "media_metadata": {
+                "identity": {"chinese_title": name, "year": "2020", "content_kind": "series"},
+                "placement": {"library_type": "series"},
+                "items": [{"season_number": season, "episode_number": episode, "aired": "2020-01-01"}
+                          for season, count in totals.items() for episode in range(1, count + 1)],
+                "evidence": {"series_inventory": {"season_totals": totals}},
+            },
+        } for n, name in enumerate(("第一部", "第二部"))]
+        stored = feature.plans["p1"] = {
+            "owner": (10, 1), "operation_id": op_id, "candidates": [candidates[0]] * 5 + candidates,
+            "plan": {"plan_id": "p1", "links_frozen": True},
+        }
+        original = feature._candidate_page("p1", stored, "1")["operation"]
+        self.assertEqual([item["number"] for item in original["details"]["poster_items"]], [6, 7])
+        record, segment = self.native(kind="photo", **original)
+        click = self.search_click(feature, segment)
+        bot = self.context.bot
+        with patch.object(poster_grid, "urlopen", return_value=ImageResponse(
+            jpeg_payload(), "https://img.example/poster.jpg",
+        )) as fetch:
+            await render_operation(self.context.application, self.router, record)
+            grid = bot.edit_message_media.await_args.kwargs["media"].media.input_file_content
+            first, second = [row[0]["text"] for row in original["details"]["keyboard"][:2]]
+            old = await click(first)
+            await feature.runtime.drain()
+            self.assertEqual(self.coordinator.get(op_id).stage, "series_scope")
+            self.assertNotEqual(bot.edit_message_media.await_args.kwargs["media"].media.input_file_content, grid)
+            self.assertEqual(bot.edit_message_media.await_count, 2)
+            season = await click("第三季")
+            self.assertIn("第 3 季 · 共 23 集", self.coordinator.get(op_id).status_text)
+            await click("下一页")
+            await click("下一页")
+            await click("返回选季")
+            await click("第三季")
+            self.assertEqual(bot.edit_message_media.await_count, 2)
+            await click("重选作品")
+            restored = self.coordinator.get(op_id)
+            self.assertEqual(restored.details, original["details"])
+            self.assertEqual(restored.status_text, original["status_text"])
+            self.assertEqual(bot.edit_message_media.await_args.kwargs["media"].media.input_file_content, grid)
+            self.assertEqual(bot.edit_message_media.await_count, 3)
+            self.assertEqual(fetch.call_count, 2)
+            for token in (old, season):
+                with self.assertRaises(ApplicationHandlerStop):
+                    await operation_gate(self.fixture.callback_update(token, message_id=92), self.context)
+            await click(second)
+            await feature.runtime.drain()
+            self.assertEqual(self.coordinator.get(op_id).details["photo_url"], candidates[1]["poster_url"])
+        self.assertTrue(all(c.kwargs["message_id"] == 92 for c in bot.edit_message_media.await_args_list))
+        bot.send_message.assert_not_awaited()
+        bot.send_photo.assert_not_awaited()
+        bot.delete_message.assert_not_awaited()
+
     async def test_host_routes_resolution_tabs_and_preview_on_the_same_search_message(self):
         import sys
         from pathlib import Path
-        from app.handlers.interaction_handler import drain_callback_feedback, operation_gate, operation_markup
-        from app.handlers.plugin_handler import dynamic_callback_gateway
+        from app.handlers.interaction_handler import operation_gate, operation_markup
         from telegram.ext import ApplicationHandlerStop
 
         root = Path(__file__).resolve().parents[1]
@@ -107,25 +214,7 @@ class ButtonLifecycleTest(unittest.IsolatedAsyncioTestCase):
         report = feature._show_release_page("p1", stored)["operation"]
         _, segment = self.native(**report)
 
-        async def dispatch(method, request, **kwargs):
-            self.assertEqual(method, "callback.dispatch")
-            return await feature.callback(request)
-
-        self.route.client.request.side_effect = dispatch
-
-        async def click(text):
-            record = self.coordinator.get(op_id)
-            current = self.coordinator.get_active_segment(op_id)
-            self.assertEqual((current.segment_id, current.message_id), (segment.segment_id, 92))
-            markup = operation_markup(record, self.router, segment=current)
-            data = next(b.callback_data for row in markup.inline_keyboard for b in row if b.text == text)
-            update = self.fixture.callback_update(data, message_id=92)
-            await operation_gate(update, self.context)
-            with patch("app.handlers.plugin_handler.init.check_user", return_value=True):
-                await dynamic_callback_gateway(update, self.context)
-            await drain_callback_feedback(self.context.application, timeout=1)
-            return data
-
+        click = self.search_click(feature, segment)
         old = await click("1080p")
         with self.assertRaises(ApplicationHandlerStop):
             await operation_gate(self.fixture.callback_update(old, message_id=92), self.context)

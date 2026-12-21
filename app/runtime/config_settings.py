@@ -43,7 +43,7 @@ NAVIGATION = {
 FIELDS = {
     'search_prowlarr': tuple('search.prowlarr.' + name for name in (
         'base_url','api_key','timeout','indexer_timeout','status_timeout','indexer_ids',
-        'first_wave_indexer_ids','wave_delay','result_limit')),
+        'first_wave_indexer_ids','wave_delay','result_limit','spec_timeout','public_magnet_metadata')),
     'search_tvdb': ('metadata.tvdb.base_url','metadata.tvdb.api_key','metadata.tvdb.subscriber_pin','metadata.tvdb.timeout','metadata.tvdb.enable'),
     'search_anilist': ('metadata.anilist.endpoint','metadata.anilist.timeout','metadata.anilist.enable'),
     'search_tmdb_endpoint': ('metadata.tmdb.base_url','metadata.tmdb.timeout','metadata.tmdb.enable'),

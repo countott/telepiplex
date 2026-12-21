@@ -10,6 +10,7 @@ from telepiplex_plugin_sdk.release_links import release_details_url
 
 from .edition_selection import edition_label
 from .release_editions import FRAMING_LABELS, release_tags
+from .release_enrichment import apply_file_specifications
 from .release_formats import (
     SOURCE_LABELS,
     ReleaseSpecs,
@@ -73,6 +74,11 @@ def _size_and_framing(item: dict, tags: frozenset[str]) -> str:
     return _fields(size_label(item.get("size")), framing)
 
 
+def _picture(specs: ReleaseSpecs, *, show_resolution: bool) -> str:
+    resolution = (specs.resolution_label or "分辨率未知") if show_resolution else ""
+    return _fields(resolution, specs.range_label, specs.bit_depth, specs.frame_rate)
+
+
 def _editions(item: dict, tags: frozenset[str]) -> list[str]:
     title = normalize_release_text(item.get("title") or "")
     labels = []
@@ -115,18 +121,16 @@ def _seed_status(item: dict) -> str:
     return f"{status}　{counts}"
 
 
-def release_confirmation(plan_id: str, release_id: str, item: dict, selected_path: str, *, notice="") -> dict:
+def release_confirmation(plan_id: str, release_id: str, item: dict, selected_path: str, *,
+                         notice="", file_specs=None) -> dict:
     """Expose the original provider facts before any download is submitted."""
     title = str(item.get("title") or "未提供标题")
-    specs = release_specs(item)
+    specs = apply_file_specifications(release_specs(item), file_specs)
     tags = release_tags(item)
     heading = f"下载到 115 · {_clip(selected_path, 200)}"
-    extra_codec = specs.video_codec if not parse_release_specs(title).video_codec else ""
-    picture = _fields(_size_and_framing(item, tags), specs.resolution_label or "分辨率未知",
-                      specs.range_label, specs.bit_depth, specs.frame_rate, extra_codec)
-    channels = f"{specs.channel_layout} 声道" if specs.channel_layout else specs.channel_label
+    picture = _fields(_size_and_framing(item, tags), _picture(specs, show_resolution=True))
     source = _fields("超分" if specs.upscaled else "", SOURCE_LABELS[specs.source_kind],
-                     channels, specs.audio_tier, *_editions(item, tags))
+                     specs.audio_label, *_editions(item, tags))
     status = _seed_status(item)
     lines = [heading, "", "", picture, source, "", status]
     if notice:
@@ -263,7 +267,7 @@ class ReleasePage:
 
     def render(
         self, plan_id, query, indexer_summary, *, edition="", can_switch=False,
-        gate=None, scope="",
+        gate=None, scope="", file_specs=None, pending=(),
     ):
         summary = indexer_summary or {}
         total = _count(summary.get("total_indexers")) or len(summary.get("enabled_indexers") or [])
@@ -298,16 +302,21 @@ class ReleasePage:
                 lines.append("正在查询站点…")
         previous = None
         for index, (kind, item, specs) in enumerate(self.rows):
+            # Keep the existing numbering, page and download targets as facts arrive.
+            release_id = stable_release_id(item)
+            if facts := (file_specs or {}).get(release_id):
+                specs = apply_file_specifications(specs, facts)
+                kind = "upscale" if specs.upscaled else specs.source_kind
             if kind != previous:
                 heading = _HEADINGS[kind]
                 lines.extend(("", heading))
                 bold.append(heading)
                 previous = kind
-            resolution = (specs.resolution_label or "分辨率未知") if self.key == "other" else ""
             tags = release_tags(item)
             cut = edition_label(tags) if not edition and item.get("gate_evidence") else ""
-            row = _fields(_size_and_framing(item, tags), resolution, specs.range_label,
-                          specs.bit_depth, specs.audio_label, cut)
+            picture = _picture(specs, show_resolution=resolution_page(specs.resolution) != self.key or self.key == "other")
+            row = _fields(_size_and_framing(item, tags), picture, specs.audio_label, cut,
+                          "补全中" if release_id in pending else "")
             lines.append(f"{_CIRCLED[index]} {row}")
         if self.rows and not final:
             lines.extend(("", "选片源将停止搜索。"))

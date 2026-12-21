@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter, OrderedDict
+from collections.abc import Mapping
 from io import BytesIO
 import socket
 import threading
@@ -34,6 +35,49 @@ _POSTERS: OrderedDict[str, tuple[float, bytes]] = OrderedDict()
 
 class PosterGridUnavailable(RuntimeError):
     """No supplied remote poster could be decoded into the candidate grid."""
+
+
+def normalize_poster_items(details, *, truncate_titles=False) -> list[dict]:
+    """Use consecutive global candidate numbers, including on later pages."""
+    if not isinstance(details, Mapping):
+        return []
+    raw_items = details.get("poster_items")
+    if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 6:
+        return []
+    result = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            return []
+        try:
+            number = int(item.get("number"))
+        except (TypeError, ValueError, OverflowError):
+            return []
+        title = " ".join(str(item.get("title") or "").split())
+        poster_url = str(item.get("poster_url") or "").strip()
+        if (
+            number < 1
+            or (result and number != result[-1]["number"] + 1)
+            or not title
+            or (not truncate_titles and len(title) > 200)
+            or (
+                poster_url
+                and (
+                    not poster_url.startswith("https://")
+                    or len(poster_url) > 2048
+                    or any(
+                        character.isspace()
+                        for character in poster_url
+                    )
+                )
+            )
+        ):
+            return []
+        result.append({
+            "number": number,
+            "title": title[:200],
+            "poster_url": poster_url,
+        })
+    return result
 
 
 def _number_label(number: int) -> str:
@@ -222,15 +266,17 @@ def _card(
     title = " ".join(str(item.get("title") or "").split())
     poster_url = str(item.get("poster_url") or "")
     requested = poster_url.startswith("https://")
-    image, failure_reason = _download_image(
-        poster_url,
-        timeout=timeout,
-    )
+    cached = cached_identity_poster(poster_url) if requested else None
     failure = None
-    if requested and image is None:
-        host = (urlsplit(poster_url).hostname or "unknown").casefold()
-        failure = (host, failure_reason)
-        _log_download_failure(number, poster_url, failure_reason)
+    if cached:
+        with Image.open(cached) as source:
+            image = source.convert("RGB")
+    else:
+        image, failure_reason = _download_image(poster_url, timeout=timeout)
+        if requested and image is None:
+            host = (urlsplit(poster_url).hostname or "unknown").casefold()
+            failure = (host, failure_reason)
+            _log_download_failure(number, poster_url, failure_reason)
     if image is None:
         card = _placeholder(number, title)
     else:
@@ -242,7 +288,8 @@ def _card(
         canvas = Image.new("RGB", (CARD_WIDTH, CARD_HEIGHT), "#111318")
         canvas.paste(card, (0, 0))
         card = canvas
-        _remember_poster(poster_url, image)
+        if not cached:
+            _remember_poster(poster_url, image)
     draw = ImageDraw.Draw(card)
     draw.rectangle(
         (0, CARD_HEIGHT - LABEL_HEIGHT, CARD_WIDTH, CARD_HEIGHT),

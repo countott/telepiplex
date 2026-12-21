@@ -45,6 +45,11 @@ def _poster_url(value) -> str:
         return ""
 
 
+def identity_photo_url(contract: dict, candidate: dict | None = None) -> str:
+    identity = contract.get("identity") or {}
+    return _poster_url(identity.get("poster_url")) or _poster_url((candidate or {}).get("poster_url"))
+
+
 def retain_candidate_presentation(preview: dict, selected: dict) -> None:
     """Carry only this candidate's presentation across an exact source read."""
     original = (preview.get("media_metadata") or {}).get("identity") or {}
@@ -183,7 +188,6 @@ def build_identity_presentation(contract: dict, candidate: dict | None = None) -
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")).hexdigest()[:24]
-    photo_url = _poster_url(identity.get("poster_url")) or _poster_url((candidate or {}).get("poster_url"))
     return {
         "title": title,
         "title_status": (
@@ -192,6 +196,6 @@ def build_identity_presentation(contract: dict, candidate: dict | None = None) -
             else "latin_fallback"
         ),
         "text": text,
-        "photo_url": photo_url,
+        "photo_url": identity_photo_url(contract, candidate),
         "milestone_id": f"media-{digest}",
     }

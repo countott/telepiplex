@@ -4809,7 +4809,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             for row in result["actions"][0]["data"]["keyboard"]
             for button in row
         ]
-        self.assertEqual(labels, ["退出"])
+        self.assertEqual(labels, ["重选作品", "退出"])
 
     async def test_unique_hard_match_announces_identity_before_auto_confirmation(self):
         async def planner(_raw_query, plan_id):
@@ -5816,6 +5816,7 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
             for button in row
         }
         self.assertNotIn(f"search:select:{plan_id}:0", callbacks)
+        self.assertIn(f"search:candidate_page:{plan_id}:0", callbacks)
         self.assertIn("作品资料不完整", action["text"])
         self.assertNotIn("canonical_latin_title", action["text"])
         self.assertNotIn("可重试", action["text"])
@@ -7228,9 +7229,9 @@ class FeatureSourceContractTest(unittest.TestCase):
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(manifest["version"], "2.19.0")
+        self.assertEqual(manifest["version"], "2.20.0")
         self.assertEqual(manifest["host_api"], ">=1.12,<2.0")
-        self.assertEqual(project["project"]["version"], "2.19.0")
+        self.assertEqual(project["project"]["version"], "2.20.0")
         self.assertEqual(
             project["project"]["dependencies"][0],
             "telepiplex-plugin-sdk==2.9.0",
@@ -7264,14 +7265,14 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/search-2.19.0.tpx", source)
+        self.assertIn("/tmp/search-2.20.0.tpx", source)
         self.assertIn("豆瓣", source)
         self.assertIn("用户确认", source)
         self.assertIn("不调用 AI", source)
         self.assertIn("Wikipedia", source)
         self.assertIn("TVDB", source)
         self.assertIn("Rename", source)
-        self.assertNotIn("dist/search-2.19.0.tpx", source)
+        self.assertNotIn("dist/search-2.20.0.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

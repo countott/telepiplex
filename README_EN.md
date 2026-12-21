@@ -41,7 +41,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.18.1 supports old and new Features together. Search 2.19.0 requires Host API 1.12. Download 2.11.1 still supports Host API 1.11. Both packages bundle SDK 2.9.0.
+Host 3.19.0 supports old and new Features together. Search 2.20.0 requires Host API 1.12. Download 2.11.2 still supports Host API 1.11. Both packages bundle SDK 2.9.0.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -102,7 +102,7 @@ Install `download` first, then `search` to find releases and download them to 11
 
 You can fill in the main configuration before installing modules. You can also send `/config` to edit shared or module settings and confirm changes to the same file.
 
-Upgrade Host to 3.18.1 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
+Upgrade Host to 3.19.0 first. Host opens ordinary settings for Download, Search, Rename and Caption directly. The shortcuts `/search_config`, `/rename_config` and `/caption_config` open the same panels. Download handles 115 authorization. Sync keeps its existing configuration flow.
 
 Edit several fields within an ordinary settings group. The panel marks pending fields and previews the changes with sensitive values hidden. Select a field again to revise or undo it. Confirm once to validate and save the group. Cancel all changes or send `/q` to discard them. Correct validation errors in place. If someone changed the same field, reopen the group to review the latest values.
 
@@ -320,21 +320,23 @@ The v3 main YAML stores directory references, shared credentials and one automat
 
 | Component | Version |
 | --- | --- |
-| Host | `3.18.1` |
+| Host | `3.19.0` |
 | SDK | `2.9.0` |
-| `download` | `2.11.1` |
-| `search` | `2.19.0` |
+| `download` | `2.11.2` |
+| `search` | `2.20.0` |
 | `rename` | `2.12.2` |
 | `sync` | `2.2.2` |
 | `caption` | `1.12.2` |
 
-Search picks up to eight top-ranked releases per resolution, then groups them by source. If a link cannot be verified, the next eligible release takes its place. Select a release and confirm again to download. The download summary identifies where the specs came from. Reply to a subtitle result with `/caption` to see details or resume.
+Search picks up to eight top-ranked releases per resolution, then groups them by source. If a link cannot be verified, the next eligible release takes its place. Select a release and confirm again to download. Search displays known specs immediately and checks file names in the background. You can select a release while the row shows “补全中”. The download completion message omits the specs. Reply to a subtitle result with `/caption` to see details or resume.
 
-To upgrade from 3.18.0, update only the Host when no tasks are running. Version 3.18.1 improves progress and result messages for settings, module management and Plex scans, and prevents repeated clicks from submitting the same action twice. All five Features keep their current versions.
+To upgrade from 3.18.1, update Host first, then Search and Download. Selecting a series shows its poster. Choose “重选作品” to return to the original poster grid.
+
+For magnet-only releases, public P2P metadata lookup is off by default. It only applies to indexers marked public. Peers can see your server IP address and the resource identifier. To enable it, send `/search_config` and choose “Prowlarr 连接与搜索参数” → “通过公共 P2P 补全磁力规格” → “启用” → “确认保存 1 项”.
 
 The post-rename prompt for a series still expires after 60 seconds. Rename organizes verified sidecars with their videos and requests external subtitles only for uncovered videos. Disabling automatic retrieval leaves bundled subtitle inspection active.
 
-Host 3.18.1 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
+Host 3.19.0 checks the existing v2 file and migrates it to v3 when behavior can be preserved. If a field is ambiguous, the original file stays in place. Inspect the field in Telegram /config, repair it and retry. Compatible Features can still be managed and updated. Code rollback keeps the latest credentials and settings. Exporting a configuration for an older Host fails if it would change behavior.
 
 Use the cancel button for pending handoffs. Reply to the subtitle result with `/caption` to see details or review the remaining files. See the [local test results for iterations 16–20](archive/audits/2026-12-18-iterations-16-20.md) (in Chinese). Earlier SDK versions cannot read the new `episode_range` field.
 

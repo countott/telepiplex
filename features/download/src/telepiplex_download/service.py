@@ -3,7 +3,6 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 import hashlib
-from pathlib import PurePosixPath
 import threading
 import uuid
 
@@ -11,7 +10,6 @@ from telepiplex_plugin_sdk import FeatureError
 from telepiplex_plugin_sdk.operation_cache import OperationCache
 from telepiplex_plugin_sdk.operation_receipts import segment_sealed
 from telepiplex_plugin_sdk.release_links import submission_info_hash
-from telepiplex_plugin_sdk.release_formats import merge_release_specs, parse_release_specs
 from telepiplex_plugin_sdk.media_metadata_v2 import (
     validate_media_metadata_v2,
 )
@@ -63,26 +61,8 @@ _STORAGE_METHODS = {
 }
 
 
-def _download_completion_text(resource_name, video_paths):
-    """Describe name evidence from the verified download, never the destination."""
-    root = PurePosixPath(resource_name).name
-    specs = parse_release_specs(root)
-    origin = "目录名标注"
-    if len(video_paths) == 1:
-        filename = PurePosixPath(video_paths[0]).name
-        file_specs = parse_release_specs(filename)
-        specs = merge_release_specs(file_specs, specs)
-        origin = "文件名标注" if specs == file_specs else "文件名和目录名标注"
-    summary = specs.summary(show_missing_audio=False)
-    return f"下载完成\n{origin} · {summary}" if summary else "下载完成"
-
-
-def _unorganized_text(payload, report):
-    lines = ["已下载，未自动整理", payload.get("final_path")]
-    status = str(report.get("status_text") or "")
-    if status.startswith("下载完成\n"):
-        lines.append(status.partition("\n")[2])
-    return "\n".join(filter(None, lines))
+def _unorganized_text(payload):
+    return "\n".join(filter(None, ("已下载，未自动整理", payload.get("final_path"))))
 
 
 def _link_fingerprint(value: str) -> str:
@@ -1445,7 +1425,7 @@ class DownloadFeature:
             # is not a handoff revision and must never trigger legacy migration.
             event_payload["download_completion_report"] = self._advance_operation(
                 operation_id, state="running", stage="downloaded",
-                status_text=_download_completion_text(resource_name, verified_plan.retained_video_paths),
+                status_text="下载完成",
                 control="cancel", details={},
             )
             if self.jobs:
@@ -1568,7 +1548,7 @@ class DownloadFeature:
             operation_id,
             state="handed_off",
             stage="handoff_rename",
-            status_text=operation.get("status_text") or "下载完成",
+            status_text="下载完成",
             control="cancel",
             next_plugin_id="rename",
             details={
@@ -1746,7 +1726,7 @@ class DownloadFeature:
                     payload["downstream_skipped"] = "rename"
                     terminal = self._advance_operation(
                         operation_id, state="completed", stage="completed", control="",
-                        status_text=_unorganized_text(payload, completion),
+                        status_text=_unorganized_text(payload),
                         details={"downstream_skipped": "rename"},
                     )
                     payload["download_completion_report"] = terminal
@@ -1801,7 +1781,7 @@ class DownloadFeature:
                     operation_id,
                     state="completed",
                     stage="completed",
-                    status_text=_unorganized_text(payload, handoff),
+                    status_text=_unorganized_text(payload),
                     control="",
                     details={"downstream_skipped": "rename"},
                 )

@@ -79,7 +79,7 @@
   },
   "features": {
     "download": {
-      "version": "2.11.1",
+      "version": "2.11.2",
       "config_schema_version": 1,
       "defaults": {
         "base_url": "https://proapi.115.com",
@@ -279,7 +279,7 @@
       }
     },
     "search": {
-      "version": "2.19.0",
+      "version": "2.20.0",
       "config_schema_version": 2,
       "defaults": {
         "category_folder": [
@@ -316,6 +316,8 @@
             "timeout": 200,
             "indexer_timeout": 75,
             "status_timeout": 15,
+            "spec_timeout": 30,
+            "public_magnet_metadata": false,
             "indexer_ids": "-2",
             "first_wave_indexer_ids": [],
             "wave_delay": 1.5,
@@ -483,6 +485,17 @@
                     "minimum": 1,
                     "maximum": 300,
                     "title": "状态超时（秒）"
+                  },
+                  "spec_timeout": {
+                    "type": "number",
+                    "minimum": 1,
+                    "maximum": 120,
+                    "title": "单条片源规格补全超时（秒）"
+                  },
+                  "public_magnet_metadata": {
+                    "type": "boolean",
+                    "title": "通过公共 P2P 补全磁力规格",
+                    "description": "仅用于公开站点。公共节点可以看到服务器 IP 和资源标识。"
                   },
                   "indexer_ids": {
                     "type": "string",

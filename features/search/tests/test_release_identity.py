@@ -84,9 +84,9 @@ def test_same_hash_preserves_compatible_specs_across_waves_and_full_search(monke
             short = next(row for row in result if row["magnet_url"] == first["magnet_url"])
             assert short["title"] == first["title"]
             text = release_confirmation("plan", "id", short, "/电影")["text"]
-            assert "4K · 10bit\n蓝光压制 · 7.1 声道 · 无损" in text
+            assert "4K · 10bit\n蓝光压制 · 7.1无损" in text
             assert "HDR10" not in text
-            assert "7.1 声道" not in release_confirmation("plan", "id", other, "/电影")["text"]
+            assert "7.1无损" not in release_confirmation("plan", "id", other, "/电影")["text"]
 
 
 def test_incremental_rank_visits_only_changed_releases(monkeypatch):

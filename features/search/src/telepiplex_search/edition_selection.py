@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .identity_presentation import build_identity_presentation, country_labels, scope_label
+from .identity_presentation import country_labels, identity_photo_url, scope_label
 from .release_editions import FRAMING_TAGS
 
 
@@ -89,10 +89,10 @@ def edition_title(contract):
 
 
 def scope_with_edition(stored, text):
-    if "selected_edition" not in stored:
-        return text
-    current = stored["selected_edition"].get("label") or ANY_EDITION
-    return f"{edition_title(stored['plan']['media_metadata'])} · {current}\n{text}"
+    title = edition_title(stored["plan"]["media_metadata"])
+    if "selected_edition" in stored:
+        title += " · " + (stored["selected_edition"].get("label") or ANY_EDITION)
+    return f"{title}\n{text}"
 
 
 def edition_menu(plan_id, stored, *, page=0, changing=False):
@@ -120,14 +120,13 @@ def edition_menu(plan_id, stored, *, page=0, changing=False):
         controls.append(button("返回结果", "back"))
     elif stored.get("edition_scope_contract"):
         controls.append(button("重选季集", "back"))
-    elif stored.get("edition_return"):
+    elif stored.get("candidate_return"):
         controls.append(button("重选作品", "back"))
     controls.append({"text": "退出", "callback_data": f"search:cancel:{plan_id}"})
     keyboard.append(controls)
     data = {"keyboard": keyboard}
-    if not changing:
-        presentation = build_identity_presentation(contract, candidate)
-        data.update(photo_url=presentation["photo_url"], identity_confirmed=True)
+    if not changing and (photo_url := identity_photo_url(contract, candidate)):
+        data["photo_url"] = photo_url
     retrieval = contract.get("retrieval") or {}
     media_type = retrieval.get("media_type") or (contract.get("placement") or {}).get("library_type")
     facts = ["电影" if media_type == "movie" else "剧集"]
@@ -143,4 +142,5 @@ def edition_menu(plan_id, stored, *, page=0, changing=False):
         lines.extend(option["detail"] for option in visible)
         lines.append("")
     lines.append("切换版本不会重新搜索。" if changing else "「不限版本」也会显示未标注版本的片源。")
-    return {"kind": "edit_message", "text": "\n".join(lines), "data": data}
+    return {"kind": "edit_photo" if "photo_url" in data else "edit_message",
+            "text": "\n".join(lines), "data": data}

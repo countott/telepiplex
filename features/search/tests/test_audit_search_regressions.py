@@ -145,7 +145,7 @@ async def select_rendered_scope(query, *, episode=None):
             assert operation["stage"] == "series_scope"
             assert [button["text"] for button in buttons()] == [
                 "第二季 全季", "第一集", "第二集", "第三集",
-                *(["返回选季"] if query == "Fargo" else []), "退出",
+                *(["返回选季"] if query == "Fargo" else []), "重选作品", "退出",
             ]
             assert buttons()[-1]["callback_data"] == f"search:cancel:{plan_id}"
             # Opening a scope menu must keep the complete frozen facts intact.

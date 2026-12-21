@@ -64,6 +64,8 @@ def _input_hint(row):
         return '按优先级输入语言代码，如 zh,en。'
     if row.field == 'source_profile' and {'balanced', 'all'}.issubset(spec.get('enum', ())):
         return '精简常用：按作品筛选\n全部来源：尝试所有适用的已启用来源'
+    if row.field == 'search.prowlarr.public_magnet_metadata' and spec.get('description'):
+        return spec['description']
     if spec.get('type') == 'boolean':
         return '也可发送 true 或 false。'
     if row.sensitive:

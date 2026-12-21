@@ -33,6 +33,12 @@
             "timeout": {"type": "number", "minimum": 1, "maximum": 600, "title": "搜索超时（秒）"},
             "indexer_timeout": {"type": "number", "minimum": 1, "maximum": 600, "title": "单 Indexer 超时（秒）"},
             "status_timeout": {"type": "number", "minimum": 1, "maximum": 300, "title": "状态超时（秒）"},
+            "spec_timeout": {"type": "number", "minimum": 1, "maximum": 120, "title": "单条片源规格补全超时（秒）"},
+            "public_magnet_metadata": {
+              "type": "boolean",
+              "title": "通过公共 P2P 补全磁力规格",
+              "description": "仅用于公开站点。公共节点可以看到服务器 IP 和资源标识。"
+            },
             "indexer_ids": {"type": "string", "title": "Indexer IDs"},
             "first_wave_indexer_ids": {
               "type": "array",

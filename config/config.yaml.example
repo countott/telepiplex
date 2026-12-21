@@ -126,6 +126,8 @@ features:
       timeout: 200
       indexer_timeout: 75
       status_timeout: 15
+      spec_timeout: 30
+      public_magnet_metadata: false
       indexer_ids: '-2'
       first_wave_indexer_ids: []
       wave_delay: 1.5

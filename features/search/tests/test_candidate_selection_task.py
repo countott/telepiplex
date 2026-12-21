@@ -32,6 +32,77 @@ def setup_selection():
     return feature, runtime, stored, request
 
 
+def test_series_selection_replaces_grid_and_reselect_restores_the_original_page(tmp_path):
+    from telepiplex_search.content_cache import ContentCache
+
+    async def run():
+        feature, runtime, stored, request = setup_selection()
+        feature.content_cache = ContentCache(tmp_path / "cache.db")
+        feature.release_search = Mock()
+        plan = stored["plan"]
+        plan.update(links_frozen=True, raw_query="黑暗荣耀")
+        first = stored["candidates"][0]
+        other = deepcopy(first)
+        other["poster_url"] = "https://image.example/preview.jpg"
+        other["media_metadata"]["identity"].update(chinese_title="另一部", poster_url=other["poster_url"])
+        stored["candidates"] = [first] * 5 + [other, first]
+        exact = deepcopy(other)
+        exact["media_metadata"]["identity"].update(chinese_title="确认后的标题", poster_url="https://image.example/exact.jpg")
+        feature._hydrate_selected_candidate = AsyncMock(side_effect=[exact, deepcopy(first)])
+
+        async def click(view, label, **kwargs):
+            button = next(b for row in view["details"]["keyboard"] for b in row if b["text"].startswith(label))
+            payload = button["callback_data"].removeprefix("search:")
+            return (await feature.callback(dict(request, payload=payload, **kwargs)))["operation"]
+
+        original = (await feature.callback(dict(request, payload="candidate_page:selected:1")))["operation"]
+        reading = await click(original, "⑥", update_id=101)
+        assert reading["details"]["photo_url"] == other["poster_url"]
+        assert not reading["details"]["keyboard"] and "poster_items" not in reading["details"]
+        await runtime.run("search-select-")
+        scope = feature.host.reports[-1]
+        assert scope["stage"] == "series_scope" and "确认后的标题" in scope["status_text"]
+        assert scope["details"]["identity_confirmed"] is True
+        assert scope["details"]["photo_url"] == "https://image.example/exact.jpg"
+        assert "poster_items" not in scope["details"]
+        assert feature.content_cache.get("continuation", stored["operation_id"])
+
+        restored = await click(scope, "重选作品")
+        assert restored["stage"] == "candidate_selection"
+        assert restored["status_text"] == original["status_text"] and "另一部" in restored["status_text"]
+        assert restored["details"] == original["details"]
+        assert restored["segment"] == scope["segment"] == original["segment"]
+        assert restored["revision"] > scope["revision"] > reading["revision"]
+        assert stored["plan"] is plan and "selected_candidate" not in stored
+        assert not ContentCache(tmp_path / "cache.db").get("continuation", stored["operation_id"])
+        with pytest.raises(FeatureError, match="no longer active"):
+            await click(scope, "全剧")
+        with pytest.raises(FeatureError, match="already consumed"):
+            await click(original, "⑥", update_id=101)
+        await click(restored, "⑦", update_id=102)
+        await runtime.run("search-select-")
+        assert feature.host.reports[-1]["details"]["photo_url"] == first["poster_url"]
+        assert feature._hydrate_selected_candidate.await_args.kwargs["raw_query"] == "黑暗荣耀"
+        assert not feature.host.segments_sealed and not runtime.tasks
+        feature.release_search.assert_not_called()
+    asyncio.run(run())
+
+
+def test_missing_series_poster_uses_the_selected_title_and_auto_selection_has_no_grid_back():
+    async def run():
+        feature, _, stored, _ = setup_selection()
+        stored["plan"].update(links_frozen=True, auto_confirm=True)
+        candidate = stored["candidates"][0]
+        candidate["poster_url"] = ""
+        candidate["media_metadata"]["identity"]["poster_url"] = ""
+        feature._hydrate_selected_candidate = AsyncMock(return_value=deepcopy(candidate))
+        scope = (await feature._select_candidate("selected", stored, "0"))["operation"]
+        assert scope["details"]["identity_confirmed"] is True and not scope["details"].get("photo_url")
+        assert scope["status_text"].startswith("黑暗荣耀 (2022)")
+        assert "重选作品" not in str(scope["details"]["keyboard"])
+    asyncio.run(run())
+
+
 def test_slow_confirmation_returns_immediately_and_repeated_clicks_do_not_rehydrate():
     async def run():
         feature, runtime, stored, request = setup_selection()

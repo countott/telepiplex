@@ -178,6 +178,23 @@ def test_whole_series_edition_precedes_scope_and_is_not_requested_twice():
     asyncio.run(run())
 
 
+def test_reselect_from_scope_discards_edition_and_rejects_old_version_buttons():
+    async def run():
+        feature, runtime, stored, menu = await choose_work([option("extended", scope="series")], series=True)
+        scope = (await click(feature, menu, "加长版"))["operation"]
+        grid = (await click(feature, scope, "重选作品"))["operation"]
+        assert grid["stage"] == "candidate_selection" and grid["details"]["poster_items"]
+        assert not {"selected_edition", "edition_options", "edition_before_scope", "edition_scope_contract"} & stored.keys()
+        await feature.callback({"payload": "select:selected:0", "chat_id": 10, "user_id": 1})
+        await runtime.run("search-select-")
+        assert feature.host.reports[-1]["stage"] == "edition_selection"
+        with pytest.raises(FeatureError):
+            await click(feature, menu, "加长版")
+        assert not feature.host.segments_sealed and not runtime.tasks
+        feature.release_search.assert_not_called()
+    asyncio.run(run())
+
+
 def test_only_selected_episode_gets_its_edition_menu_and_back_restores_inventory():
     async def run():
         feature, runtime, stored, scope = await choose_work([

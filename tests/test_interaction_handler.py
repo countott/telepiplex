@@ -1238,6 +1238,34 @@ class InteractionHandlerTest(unittest.IsolatedAsyncioTestCase):
         context.bot.edit_message_media.assert_awaited_once()
         context.bot.edit_message_caption.assert_not_awaited()
 
+    async def test_uncertain_grid_edit_invalidates_the_previous_identity_photo(self):
+        from app.handlers.interaction_handler import _edit_segment_message
+
+        context = self.context()
+        context.bot.edit_message_media.side_effect = [True, TimedOut("lost reply"), True]
+        selected = {"photo_url": "https://img.example/selected.jpg", "identity_confirmed": True}
+        record = SimpleNamespace(status_text="Selected", chat_id=10, operation_id="op-1", details=selected)
+        segment = SimpleNamespace(role="identity", presentation_kind="photo", message_kind="photo", message_id=91)
+        await _edit_segment_message(context.application, record, segment, markup=None)
+        record.details = {"poster_items": [{"number": 6, "title": "候选"}]}
+        with self.assertRaises(TimedOut):
+            await _edit_segment_message(context.application, record, segment, markup=None)
+        record.details = selected
+        await _edit_segment_message(context.application, record, segment, markup=None)
+        self.assertEqual(context.bot.edit_message_media.await_count, 3)
+        context.bot.edit_message_caption.assert_not_awaited()
+
+    async def test_restore_candidate_titles_when_remote_grid_posters_expire(self):
+        from app.handlers.interaction_handler import _segment_photo_media
+        from app.runtime.poster_grid import PosterGridUnavailable
+
+        items = [{"number": 6, "title": "另一部", "poster_url": "https://img.example/expired.jpg"}]
+        record = SimpleNamespace(status_text="选择作品", details={"poster_items": items})
+        with patch("app.handlers.interaction_handler.build_poster_grid",
+                   side_effect=[PosterGridUnavailable(), b"numbered titles"]) as build:
+            self.assertEqual(await _segment_photo_media(record), b"numbered titles")
+        build.assert_called_with([{"number": 6, "title": "另一部", "poster_url": ""}])
+
     async def test_failed_or_unacknowledged_identity_image_never_seals_and_can_retry(self):
         from app.handlers.interaction_handler import OperationReportSink, render_operation
 

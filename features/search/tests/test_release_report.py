@@ -119,7 +119,7 @@ class ReleaseReportTest(unittest.TestCase):
                 text = format_release_report("Movie", None, [item], {})
                 self.assertEqual(text.splitlines()[2:], ["⬆️ 超分", "① 15.2GB · 5.1无损"])
                 self.assertEqual(release_confirmation("p", "r", item, "/电影")["text"].splitlines(), [
-                    "下载到 115 · /电影", item["title"], "", "15.2GB · 4K", "超分 · 蓝光压制 · 5.1 声道 · 无损",
+                    "下载到 115 · /电影", item["title"], "", "15.2GB · 4K", "超分 · 蓝光压制 · 5.1无损",
                     "", "🟢 活种　做种 3 · 下载中 2", "站点 Site · 共 4 个文件", "发布于 2026-12-09",
                 ])
         normal = format_release_report("Movie", None, [{"title": "Movie.2026.8K.WEB.TheUpscaler"}], {})
@@ -240,10 +240,10 @@ class ReleaseReportTest(unittest.TestCase):
                 self.assertNotIn("排序标题", preview)
                 self.assertNotIn("?ch", preview)
                 if digest == "a"*40:
-                    self.assertIn("4K · DV HDR10+ · 10bit\n蓝光压制 · 7.1 声道 · 无损", preview)
+                    self.assertIn("4K · DV HDR10+ · 10bit\n蓝光压制 · 7.1无损", preview)
                     self.assertIn("7.1无损", self._specification_row(item))
                 else:
-                    self.assertNotIn("7.1 声道", preview)
+                    self.assertNotIn("7.1无损", preview)
                     self.assertNotIn("10bit", preview)
 
     def test_primary_specs_win_over_conflicting_fallback(self):
@@ -708,7 +708,7 @@ class ReleaseReportTest(unittest.TestCase):
                 self.assertNotIn("private", final)
                 self.assertEqual(len(final.splitlines()), 2)
 
-    def test_cut_on_unrestricted_results_and_missing_codec_in_confirmation(self):
+    def test_cut_on_unrestricted_results_without_extra_video_codec(self):
         from telepiplex_search.release_report import ReleasePage
 
         item = {
@@ -718,7 +718,7 @@ class ReleaseReportTest(unittest.TestCase):
         page = ReleasePage.from_versions([item])
         self.assertIn("① 大小未知 · 加长版", page.render("p", "Film", {})["text"])
         self.assertEqual(page.render("p", "Film", {}, edition="加长版")["text"].count("加长版"), 1)
-        self.assertIn("4K · HEVC", release_confirmation("p", "r", item, "/电影")["text"])
+        self.assertNotIn("HEVC", release_confirmation("p", "r", item, "/电影")["text"])
         conflict = dict(item, fileName="Film.2026.Theatrical.2160p")
         self.assertNotIn("加长版", self._specification_row(conflict))
         self.assertNotIn("院线版", self._specification_row(conflict))

@@ -79,6 +79,23 @@ def test_site_id_validation_repeats_the_accepted_format(tmp_path, monkeypatch):
     assert '确认保存 1 项' in editor.buttons()
 
 
+def test_search_public_metadata_is_opt_in_and_shows_privacy_before_save(tmp_path, monkeypatch):
+    editor = Editor(tmp_path, monkeypatch)
+    editor.open('search')
+    editor.press(editor.buttons()['Prowlarr 连接与搜索参数'])
+    assert '单条片源规格补全超时（秒） · 默认（30）' in editor.buttons()
+    editor.press(editor.buttons()['通过公共 P2P 补全磁力规格 · 默认（已停用）'])
+    prompt = editor.update.callback_query.edit_message_text.await_args.args[0]
+    assert '公开站点' in prompt and '服务器 IP 和资源标识' in prompt
+    editor.press(editor.buttons()['启用'])
+    assert not editor.read()
+    editor.press(editor.buttons()['确认保存 1 项'])
+    assert editor.read() == {'search': {'prowlarr': {'public_magnet_metadata': True}}}
+    editor.open('search')
+    editor.press(editor.buttons()['Prowlarr 连接与搜索参数'])
+    assert '通过公共 P2P 补全磁力规格 · 自定义（已启用）' in editor.buttons()
+
+
 def test_search_parameters_keep_types_and_one_commit_across_providers(tmp_path, monkeypatch):
     editor = Editor(tmp_path, monkeypatch)
     editor.open('search')

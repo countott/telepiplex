@@ -94,7 +94,7 @@ def test_combined_range_and_compact_audio_are_identical_in_list_and_confirmation
     assert specification_row(item) == f"① 大小未知 · {expected} · 10bit · 7.1无损"
     preview = release_confirmation("plan", "id", item, "/电影")["text"].splitlines()
     assert preview[1] == title
-    assert preview[3:5] == [f"大小未知 · 4K · {expected} · 10bit", "蓝光 · 7.1 声道 · 无损"]
+    assert preview[3:5] == [f"大小未知 · 4K · {expected} · 10bit", "蓝光 · 7.1无损"]
 
 
 def test_only_technical_web_marker_contributes_a_short_source_without_changing_ranking():
@@ -156,7 +156,7 @@ def test_absent_capabilities_stay_unknown_and_decimals_are_not_channels(title, e
 
 def test_container_and_frame_rate_do_not_imply_codec_or_audio_channels():
     item = {"title": "Feature.2026.1080p.23.976fps.mkv"}
-    assert specification_row(item) == "① 大小未知"
+    assert specification_row(item) == "① 大小未知 · 23.976fps"
     assert "大小未知 · FHD · 23.976fps" in release_confirmation("p", "r", item, "/电影")["text"]
 
 
@@ -271,7 +271,7 @@ def test_eight_dense_format_results_keep_their_callback_targets():
         row = lines[3 + index]
         assert row.startswith("①②③④⑤⑥⑦⑧⑨⑩⑪⑫"[index] + " ")
         assert len(row) <= 180
-        assert f"{30 + index}GB · DV HDR10+ · 12bit · 7.1无损" in row
+        assert f"{30 + index}GB · DV HDR10+ · 12bit · 23.976fps · 7.1无损" in row
         assert "活种" not in row
     buttons = [button for row in release_keyboard("formats", ranked)[1:-1] for button in row]
     assert [button["callback_data"] for button in buttons] == [

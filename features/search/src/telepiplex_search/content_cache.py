@@ -68,6 +68,13 @@ class ContentCache:
                        (now, namespace, key))
         return json.loads(row[0])
 
+    def delete(self, namespace: str, key: str) -> None:
+        if not self.path:
+            self._memory.pop((namespace, key), None)
+            return
+        with sqlite3.connect(self.path) as db:
+            db.execute("DELETE FROM search_content WHERE namespace=? AND key=?", (namespace, key))
+
     def put(self, namespace: str, key: str, payload: dict, ttl: float):
         now = self.now()
         encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)

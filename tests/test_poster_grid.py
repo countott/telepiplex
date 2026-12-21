@@ -43,6 +43,17 @@ def jpeg_payload() -> bytes:
 
 
 class PosterGridTest(unittest.TestCase):
+    def test_later_candidate_pages_require_positive_consecutive_numbers(self):
+        def normalized(*numbers):
+            return poster_grid.normalize_poster_items({
+                "poster_items": [{"number": number, "title": "作品"} for number in numbers],
+            })
+
+        self.assertEqual([item["number"] for item in normalized(6, 7)], [6, 7])
+        for numbers in [(0, 1), (-1,), (6, 6), (7, 6), (6, 8)]:
+            with self.subTest(numbers=numbers):
+                self.assertEqual(normalized(*numbers), [])
+
     def test_optional_cache_encoding_failure_keeps_the_candidate_grid(self):
         url = "https://img.example/uncached-grid.jpg"
         with patch.object(poster_grid, "urlopen", return_value=ImageResponse(jpeg_payload(), url)), \

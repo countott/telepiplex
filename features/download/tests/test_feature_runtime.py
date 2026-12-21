@@ -1359,7 +1359,7 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.host.events[0][1]["chat_id"], 10)
         self.assertEqual(self.host.notifications, [])
 
-    async def test_verified_filename_and_folder_specs_are_visible_before_sealing(self):
+    async def test_verified_specs_are_not_repeated_at_completion_or_handoff(self):
         stem = "Spider-Man - Brand New Day (2026) (2160p UHD BluRay x265 10bit DV HDR10+"
         folder = stem + " TrueHD Atmos 7.1 r00t)"
         filename = stem + " r00t).mkv"
@@ -1382,19 +1382,14 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
         await self.runtime.tasks.pop("download-specs")
         reports = [report for report in self.host.reports if report["stage"] in ("downloaded", "handoff_rename")]
         self.assertEqual([report["stage"] for report in reports], ["downloaded", "handoff_rename"])
-        self.assertEqual([report["status_text"] for report in reports], [
-            "下载完成\n文件名和目录名标注 · 4K · 蓝光压制 · DV HDR10+ · 10bit · 7.1无损",
-        ] * 2)
+        self.assertEqual([report["status_text"] for report in reports], ["下载完成"] * 2)
         self.assertEqual(self.host.events[0][1]["resource_name"], folder)
 
-    def test_completion_does_not_borrow_specs_from_another_video_or_selected_path(self):
-        from telepiplex_download.service import _download_completion_text
+    def test_unorganized_completion_keeps_path_without_repeating_specs(self):
+        from telepiplex_download.service import _unorganized_text
 
-        paths = ["/4K.TrueHD/Show/Show.S01E01.1080p.mkv", "/4K.TrueHD/Show/Show.S01E02.AAC.mkv"]
-        self.assertEqual(_download_completion_text("Show", paths), "下载完成")
-        self.assertEqual(_download_completion_text("Show.2160p.TrueHD", paths[:1]),
-                         "下载完成\n文件名标注 · FHD")
-        self.assertEqual(_download_completion_text("Show.1080p", paths), "下载完成\n目录名标注 · FHD")
+        self.assertEqual(_unorganized_text({"final_path": "/剧集"}), "已下载，未自动整理\n/剧集")
+        self.assertEqual(_unorganized_text({}), "已下载，未自动整理")
 
     async def test_download_stage_seals_before_rename_event_is_published(self):
         original_seal = self.host.seal_operation_segment
@@ -3180,18 +3175,18 @@ class FeatureSourceContractTest(unittest.TestCase):
         commands = [item["name"] for item in manifest["commands"]]
         self.assertNotIn("config", commands)
         self.assertIn("auth", commands)
-        self.assertEqual(manifest["version"], "2.11.1")
+        self.assertEqual(manifest["version"], "2.11.2")
         self.assertEqual(manifest["optional_requires"], ["subtitle.caption"])
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertEqual(manifest["config_schema_version"], 1)
         self.assertEqual(manifest["state_schema_version"], 1)
-        self.assertEqual(project["project"]["version"], "2.11.1")
+        self.assertEqual(project["project"]["version"], "2.11.2")
         self.assertEqual(
             project["project"]["dependencies"][0],
             "telepiplex-plugin-sdk==2.9.0",
         )
-        self.assertIn("/tmp/download-2.11.1.tpx", readme)
-        self.assertNotIn("dist/download-2.11.1.tpx", readme)
+        self.assertIn("/tmp/download-2.11.2.tpx", readme)
+        self.assertNotIn("dist/download-2.11.2.tpx", readme)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

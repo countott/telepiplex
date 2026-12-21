@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from dataclasses import replace
 from weakref import WeakValueDictionary
@@ -19,7 +20,10 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - package-imported test/runtime fallback
     from app import init
 from app.runtime.interaction_coordinator import TERMINAL_STATES, OperationRecord
-from app.runtime.poster_grid import build_identity_poster, build_poster_grid, cached_identity_poster
+from app.runtime.operation_segments import projection_hash
+from app.runtime.poster_grid import (
+    PosterGridUnavailable, build_identity_poster, build_poster_grid, cached_identity_poster, normalize_poster_items,
+)
 from app.runtime.search_timeouts import expire_interaction, interrupt_search
 from app.runtime.telegram_actions import actions_for, message_key
 from app.runtime.telegram_feedback import answer_button
@@ -32,6 +36,7 @@ ROUTER_KEY = "telepiplex_plugin_router"
 OPERATION_RECOVERY_TASK_KEY = "telepiplex_operation_recovery_task"
 CONFIG_OPERATION_TASKS_KEY = "telepisync_config_operation_tasks"
 OPERATION_RENDER_LOCKS_KEY = "telepiplex_operation_render_locks"
+_IDENTITY_MEDIA_KEY = "telepiplex_identity_media"
 CALLBACK_FEEDBACK_TASKS_KEY = "telepiplex_callback_feedback_tasks"
 FEATURE_SESSION_KEY = "telepiplex_plugin_sessions"
 CONTROL_CALLBACK_PREFIX = "host-operation:"
@@ -1933,6 +1938,8 @@ def _segment_callback_busy_text(segment, callback_data="") -> str:
         return "正在退出搜索…"
     if callback_data.startswith(("search:release_back:", "search:raw_back:")):
         return "正在返回搜索结果…"
+    if callback_data.startswith("search:reselect:"):
+        return "正在返回候选作品…"
     if callback_data.startswith("search:raw_sort:"):
         return "正在排序…"
     if callback_data.startswith("search:raw_path:"):
@@ -2464,7 +2471,21 @@ async def _edit_segment_message(application, record, segment, *, markup):
         text,
         record.details.get("parse_mode"),
     )
-    if poster_items or photo_url or record.details.get("identity_confirmed") is True:
+    replace_media = bool(poster_items or photo_url or confirmed)
+    if replace_media and segment.role == "identity":
+        # A callback can redraw the same photo twice, first with controls locked
+        # and again with the new keyboard. Only reuse an acknowledged edit.
+        displayed = application.bot_data.setdefault(_IDENTITY_MEDIA_KEY, OrderedDict())
+        target = (record.operation_id, record.chat_id, segment.message_id)
+        image = projection_hash({
+            "items": poster_items, "url": photo_url,
+            "title": text.splitlines()[0] if not poster_items and not photo_url else "",
+        })
+        replace_media = displayed.get(target) != image
+        if replace_media:
+            # A timeout may mean Telegram already changed the picture.
+            displayed.pop(target, None)
+    if replace_media:
         try:
             result = await application.bot.edit_message_media(
                 chat_id=record.chat_id,
@@ -2476,8 +2497,12 @@ async def _edit_segment_message(application, record, segment, *, markup):
                 ),
                 reply_markup=markup,
             )
-            if confirmed and (result is None or result is False):
+            if (confirmed or poster_items) and (result is None or result is False):
                 raise RuntimeError("identity_media_edit_not_acknowledged")
+            if segment.role == "identity" and result is not None and result is not False:
+                displayed[target] = image
+                if len(displayed) > 64:
+                    displayed.popitem(last=False)
             return
         except Exception as exc:
             if _message_not_modified(exc):
@@ -2614,7 +2639,13 @@ async def _segment_photo_media(record, *, upload_confirmed=False):
         )
     poster_items = _operation_poster_items(record.details)
     if poster_items:
-        return await asyncio.to_thread(build_poster_grid, poster_items)
+        try:
+            return await asyncio.to_thread(build_poster_grid, poster_items)
+        except PosterGridUnavailable:
+            # Returning to the grid must replace the previous work's image even
+            # if all poster links have expired since the first visit.
+            titles = [dict(item, poster_url="") for item in poster_items]
+            return await asyncio.to_thread(build_poster_grid, titles)
     if photo_url:
         return photo_url
     return await asyncio.to_thread(
@@ -2864,43 +2895,7 @@ def _operation_photo_url(details) -> str:
 
 
 def _operation_poster_items(details) -> list[dict]:
-    if not isinstance(details, Mapping):
-        return []
-    raw_items = details.get("poster_items")
-    if not isinstance(raw_items, list) or not 1 <= len(raw_items) <= 6:
-        return []
-    result = []
-    for index, item in enumerate(raw_items, 1):
-        if not isinstance(item, Mapping):
-            return []
-        try:
-            number = int(item.get("number"))
-        except (TypeError, ValueError):
-            return []
-        title = " ".join(str(item.get("title") or "").split())
-        poster_url = str(item.get("poster_url") or "").strip()
-        if (
-            number != index
-            or not title
-            or (
-                poster_url
-                and (
-                    not poster_url.startswith("https://")
-                    or len(poster_url) > 2048
-                    or any(
-                        character.isspace()
-                        for character in poster_url
-                    )
-                )
-            )
-        ):
-            return []
-        result.append({
-            "number": number,
-            "title": title[:200],
-            "poster_url": poster_url,
-        })
-    return result
+    return normalize_poster_items(details, truncate_titles=True)
 
 
 async def recover_active_operations(application, router, coordinator):
