@@ -97,18 +97,6 @@ def _preferred_fact_values(candidate: CandidateEntity, field: str) -> list[str]:
     return [value for _, value in ranked]
 
 
-def _chinese_values(candidate: CandidateEntity, provider: str) -> list[str]:
-    result = []
-    for fact in candidate.facts:
-        if fact.provider != provider:
-            continue
-        for value in (fact.chinese_title, *fact.titles):
-            value = _text(value)
-            if value and _CJK.search(value) and value not in result:
-                result.append(value)
-    return result
-
-
 def _chinese_title(
     candidate: CandidateEntity,
     preferred_chinese_title: str = "",
@@ -116,12 +104,23 @@ def _chinese_title(
     original_titles = {
         _text(fact.original_title) for fact in candidate.facts if fact.original_title
     }
-    douban_titles = _chinese_values(candidate, "douban")
-    for title in douban_titles:
-        if title not in original_titles:
-            return title
-    for title in douban_titles:
-        return title
+    for provider in ("douban", "wikipedia", "tmdb"):
+        for fact in candidate.facts:
+            title = _text(fact.chinese_title)
+            if (
+                fact.provider == provider
+                and _CJK.search(title)
+                and (provider == "douban" or title not in original_titles)
+            ):
+                return title
+        # Older Douban facts can carry their Chinese label in titles only.
+        if provider == "douban":
+            labels = [
+                _text(label) for fact in candidate.facts if fact.provider == provider
+                for label in fact.titles if _CJK.search(_text(label))
+            ]
+            if labels:
+                return next((label for label in labels if label not in original_titles), labels[0])
     preferred = _text(preferred_chinese_title)
     if (
         preferred
@@ -130,25 +129,6 @@ def _chinese_title(
         and normalize_title(preferred) in candidate.normalized_titles
     ):
         return preferred
-    for provider in ("wikipedia",):
-        for fact in candidate.facts:
-            title = _text(fact.chinese_title)
-            if (
-                fact.provider == provider
-                and title
-                and _CJK.search(title)
-                and title not in original_titles
-            ):
-                return title
-    for fact in candidate.facts:
-        title = _text(fact.chinese_title)
-        if (
-            fact.provider == "tmdb"
-            and title
-            and _CJK.search(title)
-            and title not in original_titles
-        ):
-            return title
     return ""
 
 

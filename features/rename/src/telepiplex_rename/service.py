@@ -27,8 +27,8 @@ from .config_wizard import retired_config_reply
 from .content_probe import build_metadata_probe
 from .context import runtime_context
 from .file_facts import build_file_facts, parse_file_evidence
-from .inventory_recognition import group_inventory, inventory_query
-from .models import DownloadCompletedEvent, PostDownloadResult
+from .inventory_recognition import group_inventory, inventory_query, inventory_signature
+from .models import DownloadCompletedEvent, InventoryDirectories, PostDownloadResult
 from .media_metadata_v2 import (
     naming_identity_from_v2,
 )
@@ -186,6 +186,9 @@ _IRREVERSIBLE_METHODS = {
     "delete_single_file",
 }
 
+_PROVIDER_BLOCKED = "770004"
+
+
 def _metadata_callback_token(job_id: str) -> str:
     return uuid.uuid5(
         uuid.NAMESPACE_URL,
@@ -200,8 +203,9 @@ def _inventory_completion_text(
     failed: int,
     file_counts: dict,
     partial: int = 0,
+    blocked_at: str = "",
 ) -> str:
-    if success == total and not partial and not failed:
+    if success == total and not partial and not failed and not blocked_at:
         if (
             file_counts.get("organized_files")
             and file_counts["organized_files"] == file_counts.get("media_files_total")
@@ -211,14 +215,21 @@ def _inventory_completion_text(
         return _file_result_summary(file_counts) or f"已整理 {total} 部作品。"
 
     lines = []
-    if failed:
+    if blocked_at:
+        lines.append(f"115 拒绝了请求（{_PROVIDER_BLOCKED}），整理已停止。")
+        lines.append(f"受阻目录 · {blocked_at}")
+    elif failed:
         lines.append(f"{failed} 部作品未能整理。")
     summary = _file_result_summary(file_counts)
     if summary:
         lines.append(summary)
     elif partial:
         lines.append(f"{partial} 部作品只整理了部分文件。")
-    if failed and not file_counts.get("failed_files"):
+    if blocked_at:
+        if remaining := file_counts.get("unprocessed_files"):
+            lines.append(f"另有 {remaining} 个文件尚未处理。")
+        lines.append("待 115 恢复访问后，用 /rename 重扫。")
+    elif failed and not file_counts.get("failed_files"):
         lines.append("核对文件后用 /rename 重扫。")
     return "\n".join(lines)
 
@@ -229,12 +240,17 @@ def _inventory_ready_text(
     ready_groups: int,
     media_files: int,
     kept_unresolved: int,
+    skipped_groups: int = 0,
 ) -> str:
     lines = [f"{root_name or '所选目录'} · {media_files} 个媒体文件"]
+    if skipped_groups:
+        lines.append(f"已跳过 {skipped_groups} 部未变化的作品。")
     if kept_unresolved:
         lines.append(f"无法确认 {kept_unresolved} 个，保留在原目录。")
     if ready_groups:
         lines.append(f"将为 {ready_groups} 部作品改名并移动文件。")
+    elif skipped_groups and not kept_unresolved:
+        lines.append("无需更改。需要重新核对时可用 /rename all。")
     elif media_files:
         lines.append("没有可整理的作品，请核对文件名。")
     else:
@@ -550,6 +566,28 @@ class StorageProxy:
         return str(value.get("file_id") or value.get("fid") or "")
 
 
+class InventoryStorageProxy(StorageProxy):
+    """Stop this inventory's storage calls on an explicit 115 rejection."""
+
+    blocked_code = ""
+    last_error_code = ""
+
+    def note_provider_rejection(self, code):
+        if str(code) == _PROVIDER_BLOCKED:
+            self.blocked_code = _PROVIDER_BLOCKED
+
+    def _storage_call(self, method, args, kwargs):
+        if self.blocked_code:
+            # Directory preflight can otherwise fall back to one read per file.
+            raise FeatureError(self.blocked_code, "115 已拒绝本次整理请求")
+        try:
+            return super()._storage_call(method, args, kwargs)
+        except FeatureError as exc:
+            self.last_error_code = exc.code
+            self.note_provider_rejection(exc.code)
+            raise
+
+
 class RenameFeature:
     def __init__(self, *, config: dict, host, jobs=None):
         self.config = config
@@ -772,9 +810,10 @@ class RenameFeature:
         return inventory_roots(self.config)
 
     def _inventory_menu(self, request: dict) -> dict:
-        if request.get("args"):
+        args = request.get("args") or []
+        if args and args != ["all"]:
             return {
-                "actions": [{"kind": "send_message", "text": "直接发送 /rename 选目录。"}],
+                "actions": [{"kind": "send_message", "text": "发送 /rename 选目录，或用 /rename all 重新核对全部作品。"}],
             }
         roots = self._inventory_roots()
         if not roots:
@@ -795,6 +834,7 @@ class RenameFeature:
         owner = self._owner_key(request)
         self.inventory_sessions[owner] = {
             "stage": "root_selection",
+            "recheck_all": args == ["all"],
             "roots": roots,
             "operation_id": operation["operation_id"],
         }
@@ -1175,34 +1215,48 @@ class RenameFeature:
         return tree
 
     @classmethod
-    def _inventory_plan(cls, file_tree, root_path, root_id, snapshot_id, cancel_event):
+    def _inventory_plan(
+        cls, file_tree, root_path, root_id, snapshot_id, cancel_event, *, jobs=None, recheck_all=False,
+    ):
         """Build a preview from the private scan tree without touching live sessions."""
         by_id, by_path = {}, {}
+        directory_ids, nonempty = {}, set()
         for node in file_tree:
             node.update(snapshot_id=snapshot_id, snapshot_complete=True, provider="inventory")
+            path = str(node.get("path") or "")
+            nonempty.add(path.rpartition("/")[0])
             if node.get("is_dir"):
+                directory_ids[path] = cls._inventory_item_id(node)
                 continue
             if source_id := cls._inventory_item_id(node):
                 by_id[source_id] = node
-            by_path[str(node.get("path") or "")] = node
+            by_path[path] = node
 
         inventory = group_inventory(file_tree, root_path, snapshot_id)
         nodes = {fact.source_id: by_id.get(fact.source_id) or by_path.get(fact.absolute_path)
                  for fact in inventory.media}
         pending = []
         unresolved = 0
+        completed = jobs.completed_inventory(root_id) if jobs else {}
+        skipped_groups = skipped_files = 0
+        parent_groups = Counter()
         for group in inventory.groups:
             if cancel_event is not None and cancel_event.is_set():
                 raise OperationCancelled("rename operation cancelled")
-            if group.status != "ready":
+            members = [nodes[key] for key in group.source_ids if nodes[key] is not None]
+            parent_groups.update({node["path"].rpartition("/")[0] for node in members if node.get("path")})
+            if group.status != "ready" or not members or len(members) != len(group.source_ids):
                 unresolved += len(group.source_ids)
                 continue
-            group_tree = [dict(nodes[key]) for key in group.source_ids if nodes[key] is not None]
-            if not group_tree:
-                unresolved += len(group.source_ids)
+            previous_job = completed.get(inventory_signature(members)) if completed else None
+            if previous_job and not recheck_all:
+                skipped_groups += 1
+                skipped_files += len(members)
                 continue
+            group_tree = [dict(node) for node in members]
             pending.append({
-                "job_id": f"inventory:file-first-v1:{group.group_id.removeprefix('group:')}",
+                # A move can reveal a year and change group_id. Reopen the actual receipt on recheck.
+                "job_id": previous_job or f"inventory:file-first-v1:{group.group_id.removeprefix('group:')}",
                 "source_path": cls._inventory_group_source_path(root_path, group_tree),
                 "resource_name": group.query_candidates[0] if group.query_candidates else group.title_key,
                 "inventory_year": next(iter(group.year_hints), None),
@@ -1216,6 +1270,11 @@ class RenameFeature:
             "pending": pending, "snapshot_id": snapshot_id, "snapshot_complete": True,
             "snapshot_file_count": len(inventory.facts), "media_files_total": len(inventory.media),
             "kept_unresolved": unresolved,
+            "skipped_groups": skipped_groups, "skipped_files": skipped_files,
+            "directories": InventoryDirectories(
+                empty_ids={path: key for path, key in directory_ids.items() if key and path not in nonempty},
+                shared=frozenset(path for path, groups in parent_groups.items() if groups > 1),
+            ),
         }
 
     async def _scan_inventory(self, owner, operation_id):
@@ -1246,11 +1305,29 @@ class RenameFeature:
             plan = await asyncio.to_thread(
                 self._inventory_plan, file_tree, root_path, root_id, snapshot_id,
                 self.operations[operation_id].get("cancel_event"),
+                jobs=self.jobs if root.get("source_kind") == "category" else None,
+                recheck_all=session.get("recheck_all", False),
             )
             self._raise_if_cancelled(operation_id)
             if self.inventory_sessions.get(owner) is not session:
                 raise OperationCancelled("inventory session replaced")
             counts["pending"] = len(plan["pending"])
+            if plan["skipped_groups"]:
+                counts.update(skipped=plan["skipped_groups"], skipped_files=plan["skipped_files"])
+            text = _inventory_ready_text(
+                root_name=str(root.get("name") or "所选目录"),
+                ready_groups=counts["pending"],
+                media_files=plan["media_files_total"],
+                kept_unresolved=plan["kept_unresolved"],
+                skipped_groups=plan["skipped_groups"],
+            )
+            if plan["skipped_files"] and plan["skipped_files"] == plan["media_files_total"]:
+                self.inventory_sessions.pop(owner, None)
+                await self._report_if_active(
+                    operation_id, state="completed", stage="completed", status_text=text,
+                    control="", details={"counts": counts},
+                )
+                return
             session.update(plan, stage="confirmation", counts=counts)
             keyboard = []
             if counts["pending"]:
@@ -1262,12 +1339,6 @@ class RenameFeature:
                 "text": "取消",
                 "callback_data": "rename:inventory:cancel",
             }])
-            text = _inventory_ready_text(
-                root_name=str(root.get("name") or "所选目录"),
-                ready_groups=counts["pending"],
-                media_files=plan["media_files_total"],
-                kept_unresolved=plan["kept_unresolved"],
-            )
             await self._report_if_active(
                 operation_id,
                 state="awaiting_input",
@@ -1287,14 +1358,18 @@ class RenameFeature:
                 control="",
                 details={"counts": counts},
             )
-        except Exception:
+        except Exception as exc:
             if self.inventory_sessions.get(owner) is session:
                 self.inventory_sessions.pop(owner)
+            blocked = getattr(exc, "code", "") == _PROVIDER_BLOCKED
             await self._report_if_active(
                 operation_id,
                 state="failed",
                 stage="inventory_scan",
-                status_text="扫描失败。请检查 115 授权和目录访问权限，再发送 /rename。",
+                status_text=(
+                    f"115 拒绝了目录读取请求（{_PROVIDER_BLOCKED}），扫描已停止。请在访问恢复后用 /rename 重扫。"
+                    if blocked else "扫描失败。请检查 115 授权和目录访问权限，再发送 /rename。"
+                ),
                 control="",
                 details={"counts": counts},
             )
@@ -1330,6 +1405,7 @@ class RenameFeature:
             "_inventory_batch_id": operation_id,
             "_inventory_index": int(session.get("index") or 0),
             "_inventory_source_kind": str(root.get("source_kind") or ""),
+            "_inventory_root_id": item.get("source_file_id") if root.get("source_kind") == "category" else None,
         }
 
     async def _run_inventory_batch(self, owner, operation_id: str) -> None:
@@ -1337,6 +1413,7 @@ class RenameFeature:
         if not session or session.get("operation_id") != operation_id:
             return
         pending = list(session.get("pending") or [])
+        blocked_at = ""
         try:
             while int(session.get("index") or 0) < len(pending):
                 self._raise_if_cancelled(operation_id)
@@ -1403,14 +1480,13 @@ class RenameFeature:
                         file_results.get(counter) or 0
                     )
                 if not file_results:
-                    # Metadata failure must still account for scanned media.
-                    unresolved_count = len(item.get("source_ids") or [])
+                    # Storage preflight can fail before a per-file receipt exists.
+                    count = len(item.get("source_ids") or [])
+                    counter = "failed_files" if result.get("storage_error_code") else "kept_unresolved"
                     aggregate["media_files_total"] = int(
                         aggregate.get("media_files_total") or 0
-                    ) + unresolved_count
-                    aggregate["kept_unresolved"] = int(
-                        aggregate.get("kept_unresolved") or 0
-                    ) + unresolved_count
+                    ) + count
+                    aggregate[counter] = int(aggregate.get(counter) or 0) + count
                 if (
                     current
                     and current.get("state") == "partial_completed"
@@ -1424,6 +1500,13 @@ class RenameFeature:
                 else:
                     session["failed"] = int(session.get("failed") or 0) + 1
                 session["index"] = index + 1
+                if result.get("storage_error_code") == _PROVIDER_BLOCKED:
+                    blocked_at = next((
+                        str(PurePosixPath(row["source_path"]).parent)
+                        for row in file_results.get("files") or ()
+                        if row.get("state") == "failed" and row.get("source_path")
+                    ), item.get("source_path") or item.get("resource_name") or "所选目录")
+                    break
             session["stage"] = "completed"
             total = len(pending)
             success = int(session.get("success") or 0)
@@ -1447,16 +1530,26 @@ class RenameFeature:
             skipped = int(session.get("kept_unresolved") or 0)
             file_counts["kept_unresolved"] += skipped
             file_counts["media_files_total"] += skipped
+            unchanged = session.get("skipped_files", 0)
+            file_counts["canonical_no_ops"] += unchanged
+            file_counts["media_files_total"] += unchanged
             file_counts["verified_work_groups"] = success + partial
+            processed = int(session.get("index") or 0)
+            if blocked_at:
+                unprocessed = sum(len(group.get("source_ids") or []) for group in pending[processed:])
+                file_counts["unprocessed_files"] = unprocessed
+                file_counts["media_files_total"] += unprocessed
             text = _inventory_completion_text(
                 total=total,
                 success=success,
                 failed=failed,
                 file_counts=file_counts,
                 partial=partial,
+                blocked_at=blocked_at,
             )
             complete = bool(
-                success + partial == total
+                not blocked_at
+                and success + partial == total
                 and failed == 0
                 and file_counts["target_conflicts"] == 0
                 and file_counts["failed_files"] == 0
@@ -1474,7 +1567,10 @@ class RenameFeature:
                 control="",
                 details={
                     "total": total,
-                    "completed": total,
+                    "completed": processed,
+                    **({"skipped": session["skipped_groups"]} if unchanged else {}),
+                    **({"provider_code": _PROVIDER_BLOCKED, "unprocessed": total - processed}
+                       if blocked_at else {}),
                     "success": success,
                     "partial": partial,
                     "failed": failed,
@@ -2597,7 +2693,8 @@ class RenameFeature:
             loop = asyncio.get_running_loop()
             journal = operation_state.get("journal") or RenameOperationJournal()
             operation_state["journal"] = journal
-            storage = StorageProxy(
+            storage_class = InventoryStorageProxy if is_inventory else StorageProxy
+            storage = storage_class(
                 self.host,
                 loop,
                 timeout=float(self.config.get("storage_timeout") or 120),
@@ -2637,6 +2734,10 @@ class RenameFeature:
                 snapshot_verified=verified_reference,
                 storage=storage,
             )
+            if is_inventory:
+                session = self.inventory_sessions.get(self._owner_key(payload)) or {}
+                if session.get("operation_id") == operation_id and session.get("snapshot_id") == event.snapshot_id:
+                    event.inventory_directories = session.get("directories")
             # Validate and, for old events, strictly rescan before any processor
             # (including fallback placement) can rename, delete, or move files.
             from .processor import _event_file_tree
@@ -2771,6 +2872,13 @@ class RenameFeature:
             }
             if is_inventory:
                 outcome["inventory_batch_id"] = operation_id
+                if storage.blocked_code:
+                    outcome["storage_error_code"] = storage.blocked_code
+                elif (outcome["completion_kind"] == "completed" and cleanup_complete
+                      and public_contract and payload.get("_inventory_root_id")):
+                    signature = inventory_signature(event.file_tree, file_results.get("files") or [])
+                    if signature:
+                        outcome.update(inventory_root_id=payload["_inventory_root_id"], inventory_signature=signature)
             else:
                 self._prepare_terminal_outcome(job_id, outcome, operation_id)
             if self.jobs:
@@ -2935,6 +3043,11 @@ class RenameFeature:
                 "error": error_details,
             }
             _retain_caption_terminal_context(outcome, payload, operation_id)
+            if is_inventory and event is not None:
+                if event.storage.blocked_code:
+                    outcome["storage_error_code"] = event.storage.blocked_code
+                elif error_code == event.storage.last_error_code:
+                    outcome["storage_error_code"] = error_code
             if self.jobs:
                 self.jobs.update(job_id, "failed", outcome)
             if is_inventory:

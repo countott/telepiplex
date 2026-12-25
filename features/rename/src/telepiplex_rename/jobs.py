@@ -50,12 +50,24 @@ class RenameJobStore:
                 result_json TEXT NOT NULL DEFAULT '{}', updated_at REAL NOT NULL
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS rename_jobs_state_updated ON rename_jobs(state, updated_at)")
+            db.execute("""CREATE INDEX IF NOT EXISTS rename_inventory_completed ON rename_jobs(
+                json_extract(result_json,'$.inventory_root_id'), json_extract(result_json,'$.inventory_signature'), job_id)
+                WHERE state='completed' AND json_extract(result_json,'$.inventory_root_id') IS NOT NULL""")
             for field in ("resume", "results_id"):
                 db.execute(f"""CREATE INDEX IF NOT EXISTS rename_caption_{field} ON rename_jobs(
                     json_extract(result_json,'$.event_payload.caption_result.{field}'),
                     json_extract(result_json,'$.event_payload.chat_id'),
                     json_extract(result_json,'$.event_payload.user_id'))""")
             db.execute("UPDATE rename_jobs SET state='failed' WHERE state='processing'")
+
+    def completed_inventory(self, root_id):
+        """Read only the verified signatures for this library, once per scan."""
+        with sqlite3.connect(self.path) as db:
+            return dict(db.execute("""
+                SELECT json_extract(result_json,'$.inventory_signature'), job_id FROM rename_jobs
+                WHERE state='completed' AND json_extract(result_json,'$.inventory_root_id')=?
+                AND json_extract(result_json,'$.inventory_signature') IS NOT NULL
+            """, (root_id,)))
 
     def get(self, job_id):
         with sqlite3.connect(self.path) as db:

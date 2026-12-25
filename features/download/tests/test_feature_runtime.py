@@ -3175,18 +3175,18 @@ class FeatureSourceContractTest(unittest.TestCase):
         commands = [item["name"] for item in manifest["commands"]]
         self.assertNotIn("config", commands)
         self.assertIn("auth", commands)
-        self.assertEqual(manifest["version"], "2.11.2")
+        self.assertEqual(manifest["version"], "2.11.3")
         self.assertEqual(manifest["optional_requires"], ["subtitle.caption"])
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertEqual(manifest["config_schema_version"], 1)
         self.assertEqual(manifest["state_schema_version"], 1)
-        self.assertEqual(project["project"]["version"], "2.11.2")
+        self.assertEqual(project["project"]["version"], "2.11.3")
         self.assertEqual(
             project["project"]["dependencies"][0],
             "telepiplex-plugin-sdk==2.9.0",
         )
-        self.assertIn("/tmp/download-2.11.2.tpx", readme)
-        self.assertNotIn("dist/download-2.11.2.tpx", readme)
+        self.assertIn("/tmp/download-2.11.3.tpx", readme)
+        self.assertNotIn("dist/download-2.11.3.tpx", readme)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

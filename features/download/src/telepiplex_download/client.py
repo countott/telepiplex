@@ -29,6 +29,7 @@ class Open115Error(RuntimeError):
 
 class Open115Client:
     TOKEN_EXPIRED_CODES = {40140125, 40140126}
+    STORAGE_BLOCKED_CODE = "770004"
     _ENDPOINT_CLASSES = {
         ("GET", "/open/offline/get_task_list"): "offline.poll",
         ("POST", "/open/offline/add_task_urls"): "offline.mutation",
@@ -608,6 +609,12 @@ class Open115Client:
                 return value
         return ""
 
+    def _check_storage_block(self, result, operation):
+        if self._provider_code(result) == self.STORAGE_BLOCKED_CODE:
+            raise Open115Error(
+                "115 rejected storage request", code=self.STORAGE_BLOCKED_CODE, operation=operation,
+            )
+
     def _begin_storage_mutation(self) -> None:
         with self._cache_condition:
             while self._storage_mutation_active:
@@ -782,15 +789,32 @@ class Open115Client:
         if missing:
             worker_count = min(self.storage_read_workers, len(missing))
             first_error = None
+            blocked = threading.Event()
+            read = self._fresh_file_info if fresh else self.get_file_info
+
+            def read_path(path):
+                if blocked.is_set():
+                    raise Open115Error(
+                        "115 rejected file lookups", code=self.STORAGE_BLOCKED_CODE,
+                        operation="get_file_info",
+                    )
+                try:
+                    return read(path)
+                except Open115Error as exc:
+                    if exc.code == self.STORAGE_BLOCKED_CODE:
+                        blocked.set()
+                    raise
+
             with ThreadPoolExecutor(max_workers=worker_count) as executor:
                 # A failed query is not proof that a target is absent. Let it
                 # fail the batch while retaining successful reads in cache.
-                read = self._fresh_file_info if fresh else self.get_file_info
-                pending = [(path, executor.submit(read, path)) for path in missing]
+                pending = [(path, executor.submit(read_path, path)) for path in missing]
                 for path, future in pending:
                     try:
                         values[path] = future.result()
                     except Exception as exc:
+                        if getattr(exc, "code", "") == self.STORAGE_BLOCKED_CODE:
+                            raise
                         if first_error is None:
                             first_error = exc
             if first_error is not None:
@@ -806,6 +830,7 @@ class Open115Client:
         # Account-level remembered filters/sorting must not change a tree scan.
         query = {"cur": 1, "custom_order": 1, "o": "file_name", "asc": 1, **params}
         result = self._request("GET", "/open/ufile/files", params=query)
+        self._check_storage_block(result, "get_file_list")
         try:
             parse_listing_page(result, offset=query.get("offset", 0))
         except ListingIntegrityError as exc:
@@ -827,6 +852,7 @@ class Open115Client:
         result = self._request(
             "POST", "/open/folder/add", data={"pid": parent_id, "file_name": name}
         )
+        self._check_storage_block(result, "create_directory")
         if self._successful(result):
             return result.get("data") or True
         if result.get("code") == 20004:
@@ -1102,6 +1128,7 @@ class Open115Client:
             "/open/ufile/update",
             data={"file_id": self._move_provider_id(info), "file_name": new_name},
         )
+        self._check_storage_block(result, "rename")
         if not self._successful(result):
             return False
         if return_receipt:
@@ -1154,6 +1181,7 @@ class Open115Client:
         result = self._request(
             "POST", "/open/ufile/delete", data={"file_ids": captured_id}
         )
+        self._check_storage_block(result, "delete_single_file")
         if self._successful(result):
             return True
         return False

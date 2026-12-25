@@ -3,12 +3,15 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+import hashlib
+import json
 from pathlib import PurePosixPath
 import re
 
 from telepiplex_plugin_sdk.episode_markers import episode_coordinates, has_multiple_episode_markers
 
 from .content_probe import _is_usable_identity, _observed_markers, identity_query_for_paths
+from .file_executor import trusted_listing_file_info
 from .file_facts import FileFact, build_file_facts, marked_release_year, movie_edition, normalize_title_key, parse_file_evidence
 from .file_groups import ProvisionalWorkGroup, build_provisional_groups
 from .media_naming import parse_episode_marker
@@ -113,6 +116,35 @@ def group_inventory(tree, root, snapshot_id):
     primary_videos = {fact.source_id: fact for fact, item in zip(media, evidence, strict=True)
                       if item.content_role == "main"}
     return Inventory(facts, media, build_provisional_groups(evidence), primary_videos)
+
+
+def inventory_signature(nodes: list[dict], verified_files: list[dict] | None = None) -> str | None:
+    """Compare a whole work at its verified destinations, independent of listing order."""
+    if not nodes:
+        return None
+    paths = None
+    if verified_files is not None:
+        paths = {
+            row["source_id"]: row["observed_path"] for row in verified_files
+            if row.get("source_id") and row.get("state") in {"organized", "no_op"}
+            and row.get("observed_path") and row["observed_path"] == row.get("target_path")
+        }
+        if len(paths) != len(nodes) or len(paths) != len(verified_files):
+            return None
+    rows = []
+    for node in nodes:
+        try:
+            info = trusted_listing_file_info(node)
+        except (TypeError, ValueError):
+            return None
+        if (not info or not info.size or info.provider_id != node.get("file_id")
+                or not re.fullmatch(r"[0-9a-f]{40}", info.sha1)):
+            return None
+        path = node.get("path") if paths is None else paths.get(info.provider_id)
+        if not path:
+            return None
+        rows.append((info.provider_id, path, info.size, info.sha1))
+    return hashlib.sha256(json.dumps(sorted(rows), ensure_ascii=False).encode()).hexdigest()
 
 
 def inventory_query(title, year):

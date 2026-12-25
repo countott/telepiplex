@@ -2,6 +2,12 @@ from dataclasses import dataclass
 from typing import Any
 
 
+@dataclass(frozen=True)
+class InventoryDirectories:
+    empty_ids: dict[str, str]
+    shared: frozenset[str]
+
+
 @dataclass
 class DownloadCompletedEvent:
     link: str
@@ -22,6 +28,7 @@ class DownloadCompletedEvent:
     caption_tree_verified: bool = False
     storage: Any = None
     movie_targets: dict[str, str] | None = None
+    inventory_directories: InventoryDirectories | None = None
 
 
 @dataclass

@@ -1,5 +1,7 @@
 # download Feature
 
+2.11.3 115 拒绝文件请求时保留错误码 770004，停止批次中尚未发出的查询，方便 Rename 提示受阻位置。
+
 2.11.2 完成提示精简为“下载完成”。未自动整理时保留保存路径。片源规格可在搜索时查看。
 
 2.11.1 手动下载 `/m` 和 Search 提交下载使用相同的磁力链接校验。链接须包含一个可确定的 BTIH。多个 `xt` 参数指向不同 BTIH 时，Download 不创建任务。校验同一资源的不同编码时保留原始链接。
@@ -30,7 +32,7 @@
 
 2.2.4 撤回 2.2.3 为矛盾分页和清理后文件树复核增加的自动读重试：现有日志不足以证明这是暂态问题，重复读取不能作为根因修复。保留当前目录与稳定排序查询、严格完整性检查、具体 Storage 错误码及不含文件名的分页诊断。清理后仍进行一次必要的完整复核；不一致时停止后续文件变更。下载已完成而复核失败会明确提示已有文件尚未整理。115 分页异常的根因仍待实际响应证据确认，本版本不宣称已修复该根因。
 
-当前版本为 `2.11.2`，随包提供 SDK `2.9.0`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.19.0`。
+当前版本为 `2.11.3`，随包提供 SDK `2.9.0`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.19.0`。
 
 2.2.2 区分路径查询返回的明确不存在与服务错误，使 Rename 能继续创建尚不存在的规范目录。批量查询失败直接上报，避免把查询失败当作不存在；身份不明时仍停止文件变更。
 
@@ -53,7 +55,7 @@
 纯本地验证构建（不读取 Git 元数据）：
 
 ```bash
-python tools/build_feature.py features/download /tmp/download-2.11.2.tpx \
+python tools/build_feature.py features/download /tmp/download-2.11.3.tpx \
   --repository local/telepiplex --branch main \
   --commit 0000000000000000000000000000000000000000
 ```

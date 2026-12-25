@@ -320,6 +320,10 @@ def test_shared_tmdb_link_uses_existing_detail_before_starting_indexers(monkeypa
             host=FakeHost(), indexer_loader=Mock(return_value=[{"id": 5, "name": "test"}]),
             indexer_search=Mock(return_value=[movie_release("Directors.Cut", 2)]),
         )
+        feature._douban_provider = Mock(return_value={"status": "ok", "facts": [{
+            "subject_id": "9001", "media_type": "movie", "chinese_title": "豆瓣电影名",
+            "english_title": "English Title", "original_language": "en", "year": "2024",
+        }]})
         runtime = FakeRuntime()
         feature.bind_runtime(runtime)
         request = {"chat_id": 10, "user_id": 1, "text": "https://www.themoviedb.org/movie/101"}
@@ -327,6 +331,9 @@ def test_shared_tmdb_link_uses_existing_detail_before_starting_indexers(monkeypa
         await runtime.run("search-plan-")
         menu = feature.host.reports[-1]
         assert menu["stage"] == "edition_selection", menu["status_text"]
+        candidate = next(iter(feature.plans.values()))["selected_candidate"]
+        assert candidate["media_metadata"]["identity"]["chinese_title"] == "豆瓣电影名"
+        assert candidate["anchor_fact_id"] == "tmdb:101"
         assert "导演剪辑版 · 182 分钟" in menu["status_text"]
         assert list(buttons(menu)) == ["院线版", "导演剪辑版", "不限版本", "退出"]
         feature.indexer_loader.assert_not_called()
@@ -343,6 +350,7 @@ def test_shared_tmdb_link_uses_existing_detail_before_starting_indexers(monkeypa
         await runtime.run("search-plan-")
         assert detail.call_count == reads
         assert feature.host.reports[-1]["stage"] == "edition_selection"
+        feature._douban_provider.assert_called_once()
         await click(feature, feature.host.reports[-1], "退出")
     asyncio.run(run())
 

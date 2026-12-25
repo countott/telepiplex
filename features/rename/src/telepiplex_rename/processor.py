@@ -310,6 +310,8 @@ def process_file_first_media(
         selected_root=source_root,
         include_selected_root=True,
         protected_roots=tuple(filter(None, (protected_category_root,))),
+        execution=execution,
+        inventory_directories=event.inventory_directories,
         source_directories=tuple(_source_path(event, node) for node in file_tree if node.get("is_dir")),
     )
     outcome_by_source = {

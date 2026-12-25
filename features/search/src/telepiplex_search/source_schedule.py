@@ -142,6 +142,7 @@ class SourceScheduler:
         key: SourceRequestKey,
         fetch,
         cacheable,
+        success_ttl: float,
     ):
         current = asyncio.current_task()
         started_at = self._clock()
@@ -166,7 +167,7 @@ class SourceScheduler:
             )
             if (
                 should_cache
-                and self._success_ttl > 0
+                and success_ttl > 0
                 and self._max_success_entries > 0
             ):
                 cached = deepcopy(value)
@@ -175,7 +176,7 @@ class SourceScheduler:
                     self._purge_expired_locked(completed_at)
                     self._successes.pop(key, None)
                     self._successes[key] = (
-                        completed_at + self._success_ttl,
+                        completed_at + success_ttl,
                         cached,
                     )
                     while (
@@ -215,6 +216,7 @@ class SourceScheduler:
         fetch,
         *,
         cacheable=None,
+        max_cache_ttl: float | None = None,
     ):
         if not isinstance(key, SourceRequestKey):
             raise TypeError("key must be a SourceRequestKey")
@@ -236,8 +238,11 @@ class SourceScheduler:
                 flight = self._flights.get(key)
                 joined_flight = flight is not None
                 if flight is None:
+                    ttl = self._success_ttl
+                    if max_cache_ttl is not None:
+                        ttl = min(ttl, max_cache_ttl)
                     flight = asyncio.create_task(
-                        self._execute(key, fetch, cacheable)
+                        self._execute(key, fetch, cacheable, ttl)
                     )
                     flight.add_done_callback(self._consume_completion)
                     self._flights[key] = flight

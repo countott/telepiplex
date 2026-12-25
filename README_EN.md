@@ -41,7 +41,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.19.0 supports old and new Features together. Search 2.21.0 requires Host API 1.12. Download 2.11.2 still supports Host API 1.11. Both packages bundle SDK 2.9.0.
+Host 3.19.0 supports old and new Features together. Search 2.22.0 requires Host API 1.12. Download 2.11.3 and Rename 2.13.0 still support Host API 1.11. All three packages bundle SDK 2.9.0.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -161,7 +161,7 @@ Search requires an accurate media title. Descriptive discovery, typo inference, 
 
 ### Organize existing media
 
-Send `/rename` and choose a folder on 115. Review the scan results before selecting “开始整理” (Start organizing). Telepiplex renames and moves files it can identify. Unidentified files stay in their original folders.
+Send `/rename` and choose a folder on 115. In a category folder, Telepiplex skips works whose files still match the last successful run. If nothing has changed, the scan ends automatically. Use `/rename all` to check every work again, including its current title. Review the scan results before selecting “开始整理” (Start organizing). Telepiplex renames and moves files it can identify. Unidentified files stay in their original folders.
 
 Typical output looks like this. Actual names come from confirmed metadata:
 
@@ -322,13 +322,13 @@ The v3 main YAML stores directory references, shared credentials and one automat
 | --- | --- |
 | Host | `3.19.0` |
 | SDK | `2.9.0` |
-| `download` | `2.11.2` |
-| `search` | `2.21.0` |
-| `rename` | `2.12.2` |
+| `download` | `2.11.3` |
+| `search` | `2.22.0` |
+| `rename` | `2.13.0` |
 | `sync` | `2.2.2` |
 | `caption` | `1.12.2` |
 
-Search 2.21.0 shows how many Prowlarr indexers are available on the confirmation card. It skips temporarily disabled indexers and stops on the same card if none are available. On Host 3.19.0, only Search needs an update.
+On Host 3.19.0, update Download, Search and Rename in that order. Search prefers verified Douban titles in Simplified Chinese, followed by Wikipedia and TMDB. After the first successful run, Rename skips unchanged works. If 115 returns `770004`, Rename stops and identifies the affected folder.
 
 Search picks up to eight top-ranked releases per resolution, then groups them by source. If a link cannot be verified, the next eligible release takes its place. Select a release and confirm again to download. Search displays known specs immediately and checks file names in the background. You can select a release while the row shows “补全中”. The download completion message omits the specs. Reply to a subtitle result with `/caption` to see details or resume.
 

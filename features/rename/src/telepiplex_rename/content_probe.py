@@ -15,6 +15,7 @@ from .file_facts import (
     marked_release_year,
     parse_file_evidence,
     strip_release_source_suffix,
+    strip_sidecar_suffix,
 )
 
 
@@ -138,7 +139,8 @@ def _root_name(payload: dict) -> str:
 def _identity_query_value(raw_value: str) -> str:
     value = _text(raw_value)
     value = _VIDEO.sub("", value)
-    value = _SUBTITLE.sub("", value)
+    if _SUBTITLE.search(value):
+        value = strip_sidecar_suffix(_SUBTITLE.sub("", value))
     value = _SITE_PREFIX.sub("", value)
     value = strip_release_source_suffix(value)
     if numeric_title := re.fullmatch(r"\s*[（(]((?:19|20)\d{2})[）)]\s*", value):

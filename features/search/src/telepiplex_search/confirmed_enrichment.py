@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .adapters.douban import clean_douban_series_title
 from .entity_graph import normalize_title
 from .title_policy import is_japanese_animation
 
@@ -254,12 +255,19 @@ def select_unique_douban_fact(
     for fact in result.get("facts") or ():
         if not isinstance(fact, dict):
             continue
+        subject = _text(fact.get("subject_id"))
+        if subject and _external_id(fact, "douban_subject") not in {"", subject}:
+            return None
         match_mode = douban_identity_match(fact, identity)
         if not match_mode:
             continue
         selected = dict(fact)
         selected["douban_match_mode"] = match_mode
         matches.append(selected)
+    # A weaker name match cannot displace an exact cross-provider binding.
+    exact = [fact for fact in matches if fact["douban_match_mode"] == "imdb_exact"]
+    if exact:
+        matches = exact
     stable_ids = {
         _text(
             fact.get("subject_id")
@@ -269,6 +277,8 @@ def select_unique_douban_fact(
     }
     stable_ids.discard("")
     if len(stable_ids) == 1:
+        if len({_text(fact.get("chinese_title")) for fact in matches}) > 1:
+            return None
         return dict(matches[0])
     if matches and all(
         fact.get("douban_match_mode") == "imdb_exact"
@@ -333,10 +343,13 @@ def _latin_identity_titles(value: dict) -> set[str]:
             value.get("english_title"),
             value.get("official_english_title"),
             value.get("original_title"),
+            value.get("source_original_title"),
             *(value.get("aliases") or ()),
         )
         if re.search(r"[A-Za-z]", _text(title))
-        and (normalized := normalize_title(title))
+        and (normalized := normalize_title(
+            clean_douban_series_title(title, value.get("media_type"))[0]
+        ))
     }
 
 
@@ -368,7 +381,7 @@ def douban_identity_match(
     identity: ConfirmedIdentity,
 ) -> str:
     raw_type = _text(fact.get("media_type")).casefold()
-    if not raw_type or raw_type != identity.media_type:
+    if not raw_type or raw_type != identity.media_type or fact.get("identity_conflicts"):
         return ""
 
     expected_subject = _text(
@@ -378,6 +391,12 @@ def douban_identity_match(
         fact.get("subject_id")
         or (fact.get("external_ids") or {}).get("douban_subject")
     )
+    if not fact_subject:
+        return ""
+    expected_imdb = _text(identity.external_ids.get("imdb")).casefold()
+    fact_imdb = _external_id(fact, "imdb")
+    if expected_imdb and fact_imdb and expected_imdb != fact_imdb:
+        return ""
     if expected_subject:
         return (
             "wikidata_exact"
@@ -385,10 +404,8 @@ def douban_identity_match(
             else ""
         )
 
-    expected_imdb = _text(identity.external_ids.get("imdb")).casefold()
-    fact_imdb = _external_id(fact, "imdb")
     if expected_imdb and fact_imdb:
-        return "imdb_exact" if expected_imdb == fact_imdb else ""
+        return "imdb_exact"
 
     fact_year = _text(fact.get("year"))[:4]
     if identity.year and fact_year and identity.year != fact_year:

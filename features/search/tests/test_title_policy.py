@@ -372,6 +372,28 @@ class TitlePolicyTest(unittest.TestCase):
 
         self.assertEqual(titles.chinese_title, "副总统")
 
+    def test_explicit_douban_title_beats_alias_even_when_also_the_original(self):
+        candidate = CandidateEntity("example", (fact(
+            provider="douban", chinese_title="原片名", original_title="原片名",
+            titles=("发行别名", "原片名"),
+        ),))
+        self.assertEqual(resolve_title_policy(candidate).chinese_title, "原片名")
+
+    def test_provider_labels_take_precedence_over_query_alias_in_any_order(self):
+        providers = [
+            fact(provider=provider, fact_id=f"{provider}:1", chinese_title=title,
+                 titles=(title, "搜索别名"), official_english_title="Example")
+            for provider, title in (
+                ("douban", "豆瓣片名"), ("wikipedia", "百科片名"), ("tmdb", "电影库片名"),
+            )
+        ]
+        for index, preferred in enumerate(providers):
+            for facts in (providers[index:], list(reversed(providers[index:]))):
+                with self.subTest(first=preferred.provider, order=[f.provider for f in facts]):
+                    titles = resolve_title_policy(CandidateEntity("example", tuple(facts)),
+                                                  preferred_chinese_title="搜索别名")
+                    self.assertEqual(titles.chinese_title, preferred.chinese_title)
+
 
 if __name__ == "__main__":
     unittest.main()

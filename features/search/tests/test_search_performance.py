@@ -151,7 +151,9 @@ def test_locale_budget_with_real_page_confirmation_cancel_and_restart(scenario):
             ('Q91000014', 'Fargo', '冰血暴', '2024', 'movie', 0),
         ]
         config = audit_config()
-        config['metadata']['douban']['enable'] = True
+        # Hold the response past both independent budgets, including the
+        # selected-work lookup that now precedes contract confirmation.
+        config['metadata']['douban'].update(enable=True, timeout=.05)
         host, runtime = AuditHost(), AuditRuntime()
         gate = threading.Event()
         started = threading.Event()

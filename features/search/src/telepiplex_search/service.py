@@ -83,9 +83,14 @@ from .candidate_hydration import (
     hydrate_frozen_candidate_anchor,
 )
 from .candidate_locale import (
+    CandidateLocaleError,
+    apply_confirmed_title,
     commit_candidate_localization,
-    localize_candidate_from_exact_douban,
     localize_candidate_from_verified_douban,
+    structural_candidate,
+    verified_title_record,
+    work_title_cache_key,
+    work_title_identity,
 )
 from .direct_link import (
     DirectLinkError,
@@ -299,29 +304,6 @@ def _cacheable_wikipedia_raw(value, identity: ConfirmedIdentity) -> bool:
     except Exception:
         return False
     return isinstance(selected, dict)
-
-
-def _cacheable_douban_raw(value, identity: ConfirmedIdentity) -> bool:
-    try:
-        selected = select_unique_douban_fact(value, identity)
-    except Exception:
-        return False
-    return isinstance(selected, dict)
-
-
-def _cacheable_douban_subject(value, subject_id: str) -> bool:
-    if not isinstance(value, dict) or not value:
-        return False
-    external_ids = (
-        value.get("external_ids")
-        if isinstance(value.get("external_ids"), dict)
-        else {}
-    )
-    actual = _text(
-        value.get("subject_id")
-        or external_ids.get("douban_subject")
-    )
-    return bool(actual and actual == _text(subject_id))
 
 
 def _tvdb_source_result(value) -> dict:
@@ -880,6 +862,7 @@ class SearchFeature:
         episode_number: int | None,
         fetch,
         cacheable,
+        max_cache_ttl: float | None = None,
     ):
         return await self.source_scheduler.run(
             SourceRequestKey(
@@ -893,6 +876,7 @@ class SearchFeature:
             ),
             fetch,
             cacheable=cacheable,
+            max_cache_ttl=max_cache_ttl,
         )
 
     @staticmethod
@@ -1041,11 +1025,18 @@ class SearchFeature:
         raw_query: str,
         require_anchor: bool,
     ) -> dict:
+        preview = candidate
+        candidate = structural_candidate(preview)
+        # The same inventory can be previewed with different translated titles and posters.
+        identity = (candidate.get("media_metadata") or {}).get("identity") or {}
         key = cache_key({
-            "version": 2, "config": self.config,
+            "version": 3, "config": self.config,
             "links": candidate.get("source_links"),
             "anchor": candidate.get("anchor_fact_id"),
-            "identity": (candidate.get("media_metadata") or {}).get("identity"),
+            "identity": {
+                name: value for name, value in identity.items()
+                if name not in {"chinese_title", "aliases", "field_sources", "poster_url", "poster_source"}
+            },
             "scope": candidate.get("intended_scope"),
             "season": candidate.get("requested_season_number"),
             "episode": candidate.get("requested_episode_number"),
@@ -1064,7 +1055,12 @@ class SearchFeature:
             ttl = self._inventory_cache_ttl(result)
             result["_inventory_expires_at"] = self.content_cache.now() + ttl
             self.content_cache.put("hydrated", key, result, ttl)
-        retain_candidate_presentation(candidate, result)
+        # A cached inventory may have been built when Douban was unavailable.
+        # Resolve the title separately, including on inventory cache hits.
+        result = await self._confirm_chinese_title(
+            result, candidate, metadata_id=metadata_id,
+        )
+        retain_candidate_presentation(preview, result)
         self._retain_editions(result, ((candidate.get("media_metadata") or {}).get("evidence") or {}))
         return result
 
@@ -3318,12 +3314,11 @@ class SearchFeature:
                     )
                 )
                 if can_degrade_tvdb:
-                    degraded = deepcopy(candidate)
+                    degraded = deepcopy(structural_candidate(candidate))
                     degraded["source_links"] = [
                         item
-                        for item in source_links
-                        if _text(item.get("provider")).casefold()
-                        != "tvdb"
+                        for item in degraded.get("source_links") or ()
+                        if isinstance(item, dict) and _text(item.get("provider")).casefold() != "tvdb"
                     ]
                     degraded["intended_scope"] = "whole_series"
                     degraded["requested_season_number"] = None
@@ -3348,6 +3343,10 @@ class SearchFeature:
                         ensure_current()
                         exc = degraded_exc
                     else:
+                        ensure_current()
+                        candidate = await self._confirm_chinese_title(
+                            candidate, degraded, metadata_id=plan_id,
+                        )
                         ensure_current()
                         retain_candidate_presentation(degraded, candidate)
                         log_search_event(
@@ -5237,14 +5236,146 @@ class SearchFeature:
                 f"Host did not accept the {role} segment seal",
             )
 
+    @property
+    def _douban_config(self) -> dict:
+        return (self.config.get("metadata") or {}).get("douban") or {}
+
+    def _cached_douban_title(
+        self, identity: ConfirmedIdentity, *, preview: bool = False,
+    ) -> tuple[str, dict | None]:
+        config = self._douban_config
+        if not config.get("enable", True) or float(config.get("cache_ttl", 900)) <= 0:
+            return "", None
+        key = work_title_cache_key(identity, config)
+        if not key:
+            return "", None
+        # Preliminary matches can be displayed again but cannot authorize a name.
+        namespaces = ("douban_title", "douban_preview") if preview else ("douban_title",)
+        for namespace in namespaces:
+            cached = self.content_cache.get(namespace, key)
+            if cached is None:
+                continue
+            try:
+                record = verified_title_record(cached, identity)
+            except CandidateLocaleError:
+                # A newer explicit cross-site ID takes precedence over old bindings.
+                self.content_cache.delete(namespace, key)
+                continue
+            if preview:
+                record["cover_url"] = cached.get("cover_url")
+            return key, record
+        return key, None
+
+    async def _lookup_douban_title(self, identity: ConfirmedIdentity) -> dict:
+        """Share raw reads between preview and selection, then verify per identity."""
+        config = self._douban_config
+        if not config.get("enable", True):
+            raise CandidateLocaleError("disabled")
+        subject = identity.external_ids.get("douban_subject")
+        title = identity.english_title or identity.original_title
+        if identity.media_type not in {"movie", "series"} or not (subject or title):
+            raise CandidateLocaleError("missing_identity")
+        query = _text(f"{title} {identity.year}")
+
+        def fetch():
+            if subject:
+                options = {
+                    key: config[key] for key in ("timeout", "cache_ttl", "max_concurrency")
+                    if key in config
+                }
+                return asyncio.to_thread(lookup_douban_subject, subject, **options)
+            return asyncio.to_thread(self._douban_provider, {"source_queries": {"douban": [query]}})
+
+        def select(raw):
+            if subject:
+                raw = {"status": "ok", "facts": [raw]}
+            fact = select_unique_douban_fact(raw, identity)
+            if not fact:
+                status = raw.get("status") if isinstance(raw, dict) else None
+                raise CandidateLocaleError("not_bound" if status == "ok" else status or "unavailable")
+            record = verified_title_record(fact, identity)
+            return {
+                **fact,
+                "chinese_title": record["chinese_title"],
+                "douban_title_raw": record["douban_title_raw"],
+                "season_number": record["season_number"],
+            }
+
+        def cacheable(raw):
+            if float(config.get("cache_ttl", 900)) <= 0:
+                return False
+            try:
+                select(raw)
+            except (CandidateLocaleError, TypeError, AttributeError):
+                return False
+            return True
+
+        raw = await self._run_source_request(
+            provider="douban", purpose="presentation_locale",
+            media_type=identity.media_type, scope="work", season_number=None, episode_number=None,
+            identity=f"douban_subject:{subject}" if subject else f"query:{query}",
+            fetch=fetch, cacheable=cacheable,
+            max_cache_ttl=float(config.get("cache_ttl", 900)),
+        )
+        return select(raw)
+
+    async def _confirm_chinese_title(
+        self, candidate: dict, preview: dict, *, metadata_id: str,
+    ) -> dict:
+        """Only the selected work gets a separate bounded naming lookup."""
+        config = self._douban_config
+        if not candidate.get("metadata_hydrated") or not config.get("enable", True):
+            return candidate
+        contract = candidate.get("media_metadata") or {}
+        if not contract.get("identity") or contract.get("confirmed"):
+            return candidate
+        # Exact Douban anchors have already been read and verified by hydration.
+        if any(link.get("provider") == "douban" for link in candidate.get("source_links") or ()):
+            return candidate
+        self._measurement_session_id.set(metadata_id)
+        started = time.monotonic()
+        result = candidate
+        try:
+            identity = work_title_identity(
+                self._candidate_confirmed_identity(candidate),
+                self._candidate_confirmed_identity(preview),
+            )
+            key, record = self._cached_douban_title(identity)
+            if record is not None:
+                outcome = "cache_hit"
+            else:
+                fact = await asyncio.wait_for(
+                    self._lookup_douban_title(identity),
+                    timeout=float(config.get("timeout") or 10),
+                )
+                record = verified_title_record(fact, identity)
+                outcome = "verified"
+            result = apply_confirmed_title(candidate, record)
+            if key and outcome == "verified":
+                self.content_cache.put("douban_title", key, record, float(config.get("cache_ttl", 900)))
+        except asyncio.TimeoutError:
+            outcome = "timeout"
+        except CandidateLocaleError as exc:
+            outcome = exc.code
+        except Exception as exc:
+            # Optional locale failures must not invalidate a verified work.
+            outcome = type(exc).__name__
+        self._log_measurement(
+            "search.confirmed_locale", search_session_id=metadata_id,
+            duration_ms=round((time.monotonic() - started) * 1000),
+            provider="douban", outcome=outcome,
+        )
+        return result
+
     async def _localize_exact_douban_candidates(
         self,
         plan: dict,
         *,
         plan_id: str,
     ) -> dict:
-        if not isinstance(plan, dict):
+        if not isinstance(plan, dict) or not self._douban_config.get("enable", True):
             return plan
+        self._measurement_session_id.set(plan_id)
         snapshot = deepcopy(plan)
         try:
             localized = await asyncio.wait_for(
@@ -5256,8 +5387,8 @@ class SearchFeature:
         except asyncio.TimeoutError:
             # Cancel only our locale consumer. SourceScheduler shields shared
             # reads, whose bounded HTTP calls may still finish in their thread.
-            # Discard the whole transaction: no late title/source binding may
-            # reach a selected candidate or its confirmed metadata contract.
+            # A late result cannot mutate the displayed plan. Selection has
+            # its own bounded consumer and verifies the raw facts again.
             log_search_event(
                 runtime_context.logger,
                 "search.candidate_locale_budget_exhausted",
@@ -5272,6 +5403,7 @@ class SearchFeature:
         plan: dict,
         *,
         plan_id: str,
+        cache_only: bool = False,
     ) -> dict:
         if not isinstance(plan, dict):
             return plan
@@ -5284,140 +5416,31 @@ class SearchFeature:
         semaphore = asyncio.Semaphore(4)
 
         async def localize(index: int, candidate: dict):
-            identity = (
-                (candidate.get("media_metadata") or {}).get("identity") or {}
-            )
-            scope, season_number, episode_number = self._source_coordinates(
-                candidate
-            )
-            candidate_media_type = _candidate_media_type(candidate)
-            subject_id = _text(
-                (identity.get("external_ids") or {}).get("douban_subject")
-            )
-            if subject_id:
-                try:
-                    async with semaphore:
-                        fact = await self._run_source_request(
-                            provider="douban",
-                            purpose="presentation_locale",
-                            media_type=candidate_media_type,
-                            identity=f"douban_subject:{subject_id}",
-                            scope=scope,
-                            season_number=season_number,
-                            episode_number=episode_number,
-                            fetch=lambda: asyncio.to_thread(
-                                lookup_douban_subject,
-                                subject_id,
-                            ),
-                            cacheable=lambda value: (
-                                _cacheable_douban_subject(value, subject_id)
-                            ),
-                        )
-                    localized = localize_candidate_from_exact_douban(
-                        candidate,
-                        fact,
-                    )
-                    return index, localized, "wikidata_exact"
-                except Exception:
-                    return index, candidate, "douban_exact_binding_failed"
-            if index >= 5:
+            identity = work_title_identity(self._candidate_confirmed_identity(candidate))
+            subject = identity.external_ids.get("douban_subject")
+            if not subject and index >= 5:
                 return index, candidate, "not_bound"
-
-            english_title = _text(
-                identity.get("official_english_title")
-                or identity.get("english_title")
-                or identity.get("original_title")
-            )
-            year = _text(identity.get("year"))[:4]
-            query = _text(" ".join(filter(None, (english_title, year))))
-            media_type = _text(identity.get("content_kind")).casefold()
-            if not query or media_type not in {"movie", "series"}:
-                return index, candidate, "not_bound"
-            confirmed = ConfirmedIdentity(
-                provider="candidate_preview",
-                stable_id=_text(
-                    candidate.get("candidate_id")
-                    or candidate.get("candidate_key")
-                ),
-                chinese_title=_text(identity.get("chinese_title")),
-                english_title=english_title,
-                original_title=_text(identity.get("original_title")),
-                year=year,
-                media_type=media_type,
-                requested_scope=_text(
-                    candidate.get("intended_scope")
-                    or (candidate.get("media_metadata") or {})
-                    .get("retrieval", {}).get("scope")
-                ).casefold(),
-                original_language=_text(
-                    identity.get("original_language")
-                ).casefold(),
-                genres=tuple(
-                    _text(item)
-                    for item in identity.get("genres") or ()
-                    if _text(item)
-                ),
-                external_ids={
-                    _text(key): _text(value)
-                    for key, value in (
-                        identity.get("external_ids") or {}
-                    ).items()
-                    if _text(key) and _text(value)
-                },
-                countries=tuple(
-                    _text(item)
-                    for item in identity.get("countries") or ()
-                    if _text(item)
-                ),
-                cast_names=tuple(
-                    _text(
-                        item.get("name")
-                        if isinstance(item, dict)
-                        else item
-                    )
-                    for item in (
-                        list(identity.get("cast") or ())
-                        + list(identity.get("crew") or ())
-                    )
-                    if _text(
-                        item.get("name")
-                        if isinstance(item, dict)
-                        else item
-                    )
-                ),
-            )
             try:
-                async with semaphore:
-                    result = await self._run_source_request(
-                        provider="douban",
-                        purpose="presentation_locale",
-                        media_type=media_type,
-                        identity=f"query:{query}",
-                        scope=scope,
-                        season_number=season_number,
-                        episode_number=episode_number,
-                        fetch=lambda: asyncio.to_thread(
-                            self._douban_provider,
-                            {"source_queries": {"douban": [query]}},
-                        ),
-                        cacheable=lambda value: _cacheable_douban_raw(
-                            value,
-                            confirmed,
-                        ),
-                    )
-                fact = select_unique_douban_fact(result, confirmed)
-                if not isinstance(fact, dict) or _text(
-                    fact.get("douban_match_mode")
-                ) != "strong_fields":
-                    return index, candidate, "not_bound"
-                localized = localize_candidate_from_verified_douban(
-                    candidate,
-                    fact,
-                    match_mode="strong_fields",
-                )
-                return index, localized, "strong_fields"
+                key, fact = self._cached_douban_title(identity, preview=True)
+                if fact is None:
+                    if cache_only:
+                        return index, candidate, "not_bound"
+                    async with semaphore:
+                        fact = await self._lookup_douban_title(identity)
+                    if key:
+                        record = verified_title_record(fact, identity)
+                        record["cover_url"] = _text(fact.get("cover_url"))
+                        self.content_cache.put(
+                            "douban_preview", key, record, float(self._douban_config.get("cache_ttl", 900)),
+                        )
+                mode = fact["douban_match_mode"]
+                localized = localize_candidate_from_verified_douban(candidate, fact, match_mode=mode)
+                return index, localized, mode
+            except CandidateLocaleError as exc:
+                return index, candidate, exc.code
             except Exception:
-                return index, candidate, "douban_strong_fields_failed"
+                reason = "douban_exact_binding_failed" if subject else "douban_strong_fields_failed"
+                return index, candidate, reason
 
         localized = await asyncio.gather(*(
             localize(index, candidate)
@@ -5447,7 +5470,7 @@ class SearchFeature:
                 candidates[0].get("prowlarr_queries") or ()
             )
         summary = result.get("discovery_summary") or {}
-        if summary:
+        if summary and not cache_only:
             log_search_event(
                 runtime_context.logger,
                 "search.discovery_graph_completed",
@@ -5463,16 +5486,24 @@ class SearchFeature:
         *,
         locked_identity: tuple[str, str] | None = None,
     ):
-        key = cache_key({"version": 3, "query": normalized_query(raw_query),
+        key = cache_key({"version": 4, "query": normalized_query(raw_query),
                          "config": self.config, "lock": locked_identity})
         cached = self.content_cache.get("discovery", key)
         if cached is not None:
             self._log_measurement("search.content_cache.hit", search_session_id=plan_id,
                                   cache_kind="discovery")
-            return rebind_metadata(cached, plan_id)
+            plan = rebind_metadata(cached, plan_id)
+            if plan.get("entry_kind") == "text" and self._douban_config.get("enable", True):
+                return await self._collect_douban_candidate_localizations(
+                    plan, plan_id=plan_id, cache_only=True,
+                )
+            return plan
         result = await self._build_uncached_plan(raw_query, plan_id, locked_identity=locked_identity)
         if result.get("candidates") or result.get("media_metadata"):
+            # Store the original provider labels. Localized previews have their own expiry.
             self.content_cache.put("discovery", key, result, 900)
+        if result.get("entry_kind") == "text":
+            return await self._localize_exact_douban_candidates(result, plan_id=plan_id)
         return result
 
     async def _build_uncached_plan(
@@ -5497,17 +5528,13 @@ class SearchFeature:
                         search_session_id=plan_id,
                         fallback_title=fallback_title,
                     )
-                    plan = await asyncio.to_thread(
+                    return await asyncio.to_thread(
                         build_root_work_search_plan,
                         fallback_title,
                         plan_id,
                         self._wikipedia_provider,
                         enrich_wikidata_entities,
                         search_wikidata_entities,
-                    )
-                    return await self._localize_exact_douban_candidates(
-                        plan,
-                        plan_id=plan_id,
                     )
                 direct = await asyncio.to_thread(
                     resolve_direct_link,
@@ -5529,17 +5556,13 @@ class SearchFeature:
                     and getattr(exc, "details", ())
                     and _text(exc.details[0])
                 ):
-                    plan = await asyncio.to_thread(
+                    return await asyncio.to_thread(
                         build_root_work_search_plan,
                         _text(exc.details[0]),
                         plan_id,
                         self._wikipedia_provider,
                         enrich_wikidata_entities,
                         search_wikidata_entities,
-                    )
-                    return await self._localize_exact_douban_candidates(
-                        plan,
-                        plan_id=plan_id,
                     )
                 raise SearchPlanningError(
                     getattr(exc, "code", str(exc)),
@@ -5550,17 +5573,13 @@ class SearchFeature:
                 raw_query=raw_query,
                 plan_id=plan_id,
             )
-        plan = await asyncio.to_thread(
+        return await asyncio.to_thread(
             build_root_work_search_plan,
             raw_query,
             plan_id,
             self._wikipedia_provider,
             enrich_wikidata_entities,
             search_wikidata_entities,
-        )
-        return await self._localize_exact_douban_candidates(
-            plan,
-            plan_id=plan_id,
         )
 
     @staticmethod
@@ -6998,104 +7017,19 @@ class SearchFeature:
                     )
                 ),
             )
-            douban_query = _text(" ".join(filter(None, (
-                confirmed.english_title or confirmed.original_title,
-                confirmed.year,
-            ))))
-            douban_status = "unavailable"
-            douban_fact = None
-            if douban_query:
-                try:
-                    douban_result = await self._run_source_request(
-                        provider="douban",
-                        purpose="presentation_locale",
-                        media_type=confirmed.media_type,
-                        identity=f"query:{douban_query}",
-                        scope=source_scope,
-                        season_number=source_season,
-                        episode_number=source_episode,
-                        fetch=lambda: asyncio.to_thread(
-                            self._douban_provider,
-                            {
-                                "source_queries": {
-                                    "douban": [douban_query],
-                                },
-                            },
-                        ),
-                        cacheable=lambda value: _cacheable_douban_raw(
-                            value,
-                            douban_identity,
-                        ),
-                    )
-                    douban_status = _text(
-                        douban_result.get("status")
-                        if isinstance(douban_result, dict)
-                        else "unavailable"
-                    ).casefold() or "not_found"
-                    douban_fact = select_unique_douban_fact(
-                        douban_result,
-                        douban_identity,
-                    )
-                except Exception:
-                    douban_status = "unavailable"
-            if douban_fact is not None:
-                subject_id = _text(
-                    douban_fact.get("subject_id")
-                    or (douban_fact.get("external_ids") or {}).get(
-                        "douban_subject"
-                    )
-                )
-                douban_external_ids = {
-                    _text(key): _text(value)
-                    for key, value in (
-                        douban_fact.get("external_ids") or {}
-                    ).items()
-                    if _text(key) and _text(value)
-                }
-                douban_external_ids["douban_subject"] = subject_id
-                source_links.append({
-                    "provider": "douban",
-                    "fact_id": f"douban:{subject_id}",
-                    "url": _text(douban_fact.get("url"))
-                    or f"https://movie.douban.com/subject/{subject_id}/",
-                    "external_ids": douban_external_ids,
-                    "role": (
-                        "movie"
-                        if confirmed.media_type == "movie"
-                        else "series_root"
-                    ),
-                    "season_number": None,
-                    "episode_number": None,
-                    "verification": "fact_verified",
-                    "proposed_season_number": None,
-                    "proposed_episode_number": None,
-                })
-                result["douban_match_mode"] = _text(
-                    douban_fact.get("douban_match_mode")
-                )
-                log_search_event(
-                    runtime_context.logger,
-                    "search.douban_title_verified",
-                    search_session_id=search_session_id,
-                    match_mode=result["douban_match_mode"],
-                    douban_title_raw=douban_fact.get("douban_title_raw"),
-                    selected_chinese_title=douban_fact.get("chinese_title"),
-                    subject_id=subject_id,
-                )
+            try:
+                douban_fact = await self._lookup_douban_title(work_title_identity(douban_identity))
                 result["source_links"] = source_links
                 result = localize_candidate_from_verified_douban(
-                    result,
-                    douban_fact,
-                    match_mode=result["douban_match_mode"],
+                    result, douban_fact, match_mode=douban_fact["douban_match_mode"],
                 )
-                source_links = [
-                    dict(item)
-                    for item in result.get("source_links") or ()
-                    if isinstance(item, dict)
-                ]
+            except CandidateLocaleError as exc:
+                unresolved.append(f"douban:{exc.code}")
+            except Exception:
+                unresolved.append("douban:unavailable")
+            else:
+                source_links = result["source_links"]
                 providers.add("douban")
-            if "douban" not in providers:
-                unresolved.append(f"douban:{douban_status}")
 
         confirmed_anime = is_confirmed_japanese_animation(confirmed)
         anilist_links = [
@@ -7291,7 +7225,7 @@ class SearchFeature:
 
     def _douban_provider(self, hypotheses: dict):
         queries = ((hypotheses.get("source_queries") or {}).get("douban") or [])
-        config = ((self.config.get("metadata") or {}).get("douban") or {})
+        config = self._douban_config
         if not config.get("enable", True):
             return {
                 "source": "douban",

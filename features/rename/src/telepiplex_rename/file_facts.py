@@ -186,8 +186,15 @@ def strip_release_source_suffix(value: str) -> str:
     return _SOURCE_SUFFIX.sub("", value)
 
 
+def strip_sidecar_suffix(stem: str) -> str:
+    """Remove Rename's generated markers from a subtitle stem only."""
+    return re.sub(r"(?:\.variant-\d{2,})?\.(?:chi|cht)$", "", stem)
+
+
 def _filename_title(fact: FileFact) -> tuple[str, int | None]:
     value = unicodedata.normalize("NFKC", PurePosixPath(fact.basename).stem)
+    if fact.media_kind == "subtitle":
+        value = strip_sidecar_suffix(value)
     value = strip_release_source_suffix(value)
     if numeric_title := _PARENTHESIZED_YEAR.fullmatch(value.strip()):
         return numeric_title.group(1), None

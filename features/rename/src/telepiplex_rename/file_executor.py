@@ -10,6 +10,7 @@ from typing import Mapping
 
 from .file_plan import FileResolution, normalize_storage_path
 from .directory_listing import parse_directory_page, read_directory_items
+from .models import InventoryDirectories
 
 
 def _normalized_text_scalar(value, *, field: str, lower=False) -> str:
@@ -449,7 +450,7 @@ def _build_directory_preflight_snapshot(
             if not path:
                 continue
             try:
-                fact = _trusted_listing_file_info(item)
+                fact = trusted_listing_file_info(item)
             except (TypeError, ValueError):
                 return None
             if not fact:
@@ -478,7 +479,7 @@ def _build_directory_preflight_snapshot(
         return None
 
 
-def _trusted_listing_file_info(value) -> PreflightFileInfo | None:
+def trusted_listing_file_info(value) -> PreflightFileInfo | None:
     provider_id, _name, sha1, size = _listing_item_facts(value)
     has_size = any(
         key in value and value[key] not in (None, "")
@@ -1523,8 +1524,9 @@ def _execute_with_native_batches(
                     item["current_path"],
                     native_batch=True,
                 )
+            receipt = None
             try:
-                storage.move_files_by_id(
+                receipt = storage.move_files_by_id(
                     [item["resolution"].source_id for item in chunk],
                     chunk[0]["target_dir_id"],
                 )
@@ -1540,6 +1542,15 @@ def _execute_with_native_batches(
                         )
                     continue
             reconciled = _reconcile_native_chunk(storage, chunk, journal)
+            # Fresh identity checks take precedence even over a negative receipt.
+            if (
+                isinstance(receipt, dict)
+                and receipt.get("state") == "provider_rejected"
+                and any(outcome.state == "failed" for outcome in reconciled)
+            ):
+                notify = getattr(storage, "note_provider_rejection", None)
+                if callable(notify):
+                    notify(receipt.get("provider_code"))
             for item, outcome in zip(chunk, reconciled):
                 indexed_outcomes[item["index"]] = outcome
     return tuple(indexed_outcomes[index] for index in range(len(resolutions)))
@@ -1590,6 +1601,44 @@ def _fresh_directory_is_empty(storage, path: str) -> bool:
     return _fresh_directory_state(storage, path) == "empty"
 
 
+def _empty_source_peers(
+    execution: FileExecutionSummary,
+    category: PurePosixPath,
+    candidates: set[str],
+    empty_ids: dict[str, str],
+) -> dict[str, str]:
+    """Match empty source branches after resuming a partially moved work."""
+    if execution.failed_files or execution.kept_files or not empty_ids:
+        return {}
+    # A verified move with unchanged relative path links two work roots.
+    # Only an already verified file at the destination can identify a peer.
+    moved_roots = set()
+    existing_dirs = set()
+    for item in execution.outcomes:
+        target = PurePosixPath(item.observed_path)
+        if item.state == "no_op":
+            existing_dirs.add(target.parent)
+            continue
+        source = PurePosixPath(item.source_path)
+        old, new = source.parent.parent, target.parent.parent
+        if (
+            item.state == "organized" and old.parent == new.parent == category
+            and source.relative_to(old) == target.relative_to(new)
+            and str(old) in candidates
+        ):
+            moved_roots.add((old, new))
+    if len(moved_roots) != 1:
+        return {}
+    old, new = moved_roots.pop()
+    peers = {}
+    for directory in existing_dirs:
+        if directory.parent == new:
+            peer = str(old / directory.name)
+            if directory_id := empty_ids.get(peer):
+                peers[peer] = directory_id
+    return peers
+
+
 def cleanup_source_directories(
     storage,
     resolutions: list[FileResolution],
@@ -1597,6 +1646,8 @@ def cleanup_source_directories(
     selected_root: str,
     include_selected_root: bool,
     protected_roots: tuple[str, ...] = (),
+    execution: FileExecutionSummary | None = None,
+    inventory_directories: InventoryDirectories | None = None,
     source_directories: tuple[str, ...] = (),
 ) -> DirectoryCleanupSummary:
     """Freshly verify and clean source ancestors after file verification."""
@@ -1632,6 +1683,17 @@ def cleanup_source_directories(
             if resolution.action == "keep_original":
                 expected_retained.add(root_value)
 
+    # A source ancestor may also be the permanent home of verified files.
+    # It is never an empty release directory, even after an in-place rename.
+    empty_peers = {}
+    if execution:
+        for item in execution.outcomes:
+            if item.state in {"organized", "no_op"}:
+                candidates.difference_update(map(str, PurePosixPath(item.observed_path).parents))
+        if inventory_directories and root_value in protected:
+            empty_peers = _empty_source_peers(execution, root, candidates, inventory_directories.empty_ids)
+            candidates.update(empty_peers)
+
     outcomes = []
     for path in sorted(
         candidates,
@@ -1645,7 +1707,17 @@ def cleanup_source_directories(
             ))
             continue
         state, observed_directory_id = _fresh_directory_observation(storage, path)
+        if state == "empty" and path in empty_peers and observed_directory_id != empty_peers[path]:
+            outcomes.append(DirectoryCleanupOutcome(
+                path=path, state="lookup_failed", reason_code="directory_identity_changed",
+            ))
+            continue
         if state == "nonempty":
+            if inventory_directories and path in inventory_directories.shared:
+                outcomes.append(DirectoryCleanupOutcome(
+                    path=path, state="protected", reason_code="shared_inventory_directory",
+                ))
+                continue
             outcomes.append(DirectoryCleanupOutcome(
                 path=path,
                 state=(
