@@ -45,7 +45,7 @@ _STORAGE_METHODS = {
     "create_directory", "create_dir_recursive", "rename", "copy_file",
     "delete_single_file", "move_file", "is_directory", "get_files_from_dir",
     "move_file_detailed",
-    "move_files_by_id",
+    "move_files_by_id", "replace_reviewed_video",
 }
 
 
@@ -179,11 +179,12 @@ _STORAGE_STAGES = {
     "move_file": ("moving", "正在移动媒体文件。"),
     "move_file_detailed": ("moving", "正在移动媒体文件。"),
     "move_files_by_id": ("moving", "正在批量移动媒体文件。"),
+    "replace_reviewed_video": ("moving", "正在替换已核对的视频。"),
     "delete_single_file": ("cleanup", "正在清理已处理的源文件。"),
 }
 _IRREVERSIBLE_METHODS = {
     "copy_file", "move_file", "move_file_detailed", "move_files_by_id",
-    "delete_single_file",
+    "delete_single_file", "replace_reviewed_video",
 }
 
 _PROVIDER_BLOCKED = "770004"
@@ -523,7 +524,7 @@ class StorageProxy:
             value = self._storage_call(method, list(args), kwargs)
             if method in {
                 "copy_file", "move_file", "move_file_detailed",
-                "move_files_by_id", "delete_single_file",
+                "move_files_by_id", "delete_single_file", "replace_reviewed_video",
             }:
                 self._file_info_cache.clear()
             self._raise_if_cancelled()
@@ -797,6 +798,9 @@ class RenameFeature:
 
     async def callback(self, request: dict) -> dict:
         payload = str(request.get("payload") or "")
+        if payload.startswith("replace:"):
+            from .library_review import answer_prompt
+            return answer_prompt(self, request, payload)
         if payload.startswith("inventory:"):
             return await self._inventory_callback(request, payload)
         if payload.startswith("metadata:"):
@@ -1002,6 +1006,9 @@ class RenameFeature:
         return response.get("value") if isinstance(response, dict) else None
 
     async def rename_capability(self, request: dict) -> dict:
+        if request.get("method") == "preview_library":
+            from .library_review import preview
+            return await preview(self, request)
         from .caption_bridge import capability
         return await capability(self, request)
 
@@ -2738,6 +2745,17 @@ class RenameFeature:
                 session = self.inventory_sessions.get(self._owner_key(payload)) or {}
                 if session.get("operation_id") == operation_id and session.get("snapshot_id") == event.snapshot_id:
                     event.inventory_directories = session.get("directories")
+            elif public_contract and operation_id and isinstance(payload.get("library_review"), dict):
+                from .library_review import review_targets
+
+                def review_videos(targets):
+                    # The processor runs in a worker. Only the event loop owns the
+                    # interaction and can wait for the user's late confirmation.
+                    return asyncio.run_coroutine_threadsafe(
+                        review_targets(self, payload, targets), loop,
+                    ).result()
+
+                event.review_videos = review_videos
             # Validate and, for old events, strictly rescan before any processor
             # (including fallback placement) can rename, delete, or move files.
             from .processor import _event_file_tree
@@ -2970,7 +2988,8 @@ class RenameFeature:
                 "final_path": event.final_path if event else str(
                     payload.get("final_path") or ""
                 ),
-                "message": "整理已停止，已完成的改动保留。",
+                "message": ("已停止整理，新旧视频均保留。" if stopped_at == "replacement_confirmation"
+                            else "整理已停止，已完成的改动保留。"),
                 "user_id": user_id,
                 "job_id": job_id,
             }
@@ -3026,7 +3045,11 @@ class RenameFeature:
                 "retryable": retryable,
                 "stopped_at": stopped_at,
             }
-            if error_code in {"download_tree_incomplete", "unsupported_file_tree_transport"}:
+            if error_code == "library_check_failed":
+                error_message = "无法核对 115 媒体库，未覆盖旧视频。新下载保留在原目录。"
+            elif error_code == "library_ambiguous":
+                error_message = "同一影片或同一集有多个版本，未覆盖。请在 115 核对新旧文件。"
+            elif error_code in {"download_tree_incomplete", "unsupported_file_tree_transport"}:
                 error_message = "文件列表不全，未移动文件。请用 /rename 重扫。"
             elif stopped_at == "metadata_resolution":
                 error_message = "无法确认作品，未移动文件。请核对片名、年份和季集。"
@@ -3559,6 +3582,9 @@ class RenameFeature:
         cancel_event = operation.get("cancel_event")
         if cancel_event is not None:
             cancel_event.set()
+        prompt = operation.get("replacement_prompt")
+        if prompt and not prompt[1].done():
+            prompt[1].set_result(False)
         if action == "rollback":
             journal = operation.get("journal")
             if journal is None or not journal.can_rollback:

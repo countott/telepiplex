@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 import hashlib
+from pathlib import PurePosixPath
 import threading
 import uuid
 
@@ -15,6 +16,7 @@ from telepiplex_plugin_sdk.media_metadata_v2 import (
 )
 
 from .versions import apply_choices, tree_identity, version_groups
+from .video_replacement import replace_reviewed_video, validate_review
 from .client import Open115Error
 from .bundled import annotate_tree, inspect_for_cleanup
 from .cleanup import (
@@ -51,6 +53,7 @@ _STORAGE_METHODS = {
     "move_file",
     "move_file_detailed",
     "move_files_by_id",
+    "supports_video_replacement", "replace_reviewed_video",
     "is_directory",
     "get_files_from_dir",
     "get_file_tree",
@@ -213,6 +216,14 @@ class DownloadFeature:
         kwargs = payload.get("kwargs") or {}
         if not isinstance(args, list) or not isinstance(kwargs, dict):
             raise FeatureError("invalid_request", "storage args/kwargs are invalid")
+        if method in {"supports_video_replacement", "replace_reviewed_video"}:
+            if (request.get("context") or {}).get("caller_plugin_id") != "rename":
+                raise FeatureError("method_not_allowed", "only Rename may replace a reviewed video")
+            if method == "supports_video_replacement":
+                return {"value": True}
+            if len(args) != 3 or kwargs:
+                raise FeatureError("invalid_request", "invalid replacement arguments")
+            return {"value": await asyncio.to_thread(replace_reviewed_video, self.client, *args)}
         if method in {"get_tree_snapshot_page", "acknowledge_tree_snapshot"}:
             try:
                 store = store_for(self.jobs)
@@ -932,6 +943,11 @@ class DownloadFeature:
             f"{link}\0{selected_path}".encode("utf-8")
         ).hexdigest()
         requested_operation_id = str(payload.get("operation_id") or "")
+        if "library_review" in payload:
+            if (call_context.get("caller_plugin_id") != "search" or not payload.get("media_metadata")
+                    or not requested_operation_id or not call_context.get("idempotency_key")):
+                raise FeatureError("invalid_request", "library review requires a confirmed Search download")
+            validate_review(payload["library_review"], selected_path)
         operation_id = requested_operation_id
         if self.jobs:
             persisted = self.jobs.get(job_id)
@@ -1245,6 +1261,12 @@ class DownloadFeature:
             if not resource_name:
                 raise RuntimeError("115 completed task has no resource name")
             final_path = f"{selected_path.rstrip('/')}/{resource_name}"
+            if "library_review" in payload:
+                root = payload["library_review"].get("root")
+                path = PurePosixPath(final_path)
+                if (".." in path.parts or "\\" in resource_name or path == PurePosixPath(selected_path)
+                        or (root and (path == PurePosixPath(root) or PurePosixPath(root) in path.parents))):
+                    raise DownloadCleanupError("下载目录与已有作品目录重叠", reason="library_overlap")
             hidden_details = dict(operation.get("details") or {})
             hidden_details["telegram_visibility"] = "silent"
             await self._report_operation(
@@ -1321,6 +1343,8 @@ class DownloadFeature:
             }
             if isinstance(payload.get("subtitle_context"), dict):
                 event_payload["subtitle_context"] = deepcopy(payload["subtitle_context"])
+            if "library_review" in payload:
+                event_payload["library_review"] = deepcopy(payload["library_review"])
             uses_reference = snapshot_enabled and len(file_tree) > 1000
             snapshot_store = None
             if uses_reference:

@@ -20,6 +20,7 @@ class FileResolution:
     action: str
     reason_codes: tuple[str, ...]
     source_fingerprint: dict = field(default_factory=dict)
+    reviewed_video: dict = field(default_factory=dict)
 
     @property
     def target_dir(self) -> str:
@@ -65,6 +66,7 @@ def plan_file_resolutions(
     work_identity_by_source: dict[str, dict],
     *,
     existing_targets: dict[str, dict] | None = None,
+    reviewed_videos: dict[str, dict] | None = None,
 ) -> list[FileResolution]:
     """Return one immutable decision for every fact in the snapshot."""
 
@@ -145,6 +147,28 @@ def plan_file_resolutions(
             continue
 
         target_info = existing.get(target_path)
+        reviewed = (reviewed_videos or {}).get(str(PurePosixPath(target_path).with_suffix("")))
+        if reviewed and fact.media_kind == "video" and fact.source_id != reviewed["file_id"]:
+            same_path = reviewed["path"] == target_path
+            same_content = (fact.sha1 and fact.sha1.lower() == reviewed["sha1"] and fact.size == reviewed["size"])
+            if not (same_path and same_content):
+                # A different extension is allowed only if the new destination
+                # is vacant. Never grant a second release the same permission.
+                safe = ((same_path and target_info and target_info.get("file_id") == reviewed["file_id"])
+                        or (not same_path and target_info is None))
+                resolutions.append(FileResolution(
+                    source_id=fact.source_id,
+                    source_path=normalize_storage_path(fact.absolute_path),
+                    status="resolved" if safe else "ambiguous",
+                    work_identity=dict(work_identity),
+                    item_identity=_item_identity(evidence),
+                    target_path=target_path,
+                    action="replace_video" if safe else "keep_original",
+                    reason_codes=("reviewed_video",) if safe else ("target_conflict",),
+                    source_fingerprint={"sha1": fact.sha1, "size": fact.size},
+                    reviewed_video=dict(reviewed) if safe else {},
+                ))
+                continue
         if target_info:
             target_id = str(
                 target_info.get("source_id")

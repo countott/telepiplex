@@ -82,6 +82,9 @@ class AuditHost:
         self.lose_submit_response = lose_submit_response
 
     async def call_capability(self, capability, method, payload, **kwargs):
+        if (capability, method) == ("media.rename", "preview_library"):
+            return {"status": "checked", "root": payload["selected_path"] + "/fixture",
+                    "signature": "a" * 64, "count": 0, "examples": []}
         if (capability, method) != ('download.provider', 'submit'):
             raise AssertionError('audit_forbidden_capability')
         self.submissions.append((deepcopy(payload), deepcopy(kwargs)))

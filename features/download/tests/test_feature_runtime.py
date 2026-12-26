@@ -490,6 +490,48 @@ class DownloadFeatureTest(unittest.IsolatedAsyncioTestCase):
             if asyncio.iscoroutine(task):
                 task.close()
 
+    async def test_review_is_bound_to_search_and_its_category_before_submission(self):
+        from telepiplex_plugin_sdk import FeatureError
+        request = {
+            "method": "submit",
+            "payload": {
+                "link": "magnet:?xt=urn:btih:" + "a" * 40, "selected_path": "/Movies",
+                "operation_id": "operation", "media_metadata": media_metadata_v2(),
+                "library_review": {"root": "/Movies/Movie", "signature": "a" * 64},
+            },
+            "context": {"idempotency_key": "preview", "caller_plugin_id": "other"},
+        }
+        with self.assertRaises(FeatureError):
+            await self.feature.download_capability(request)
+        request["context"]["caller_plugin_id"] = "search"
+        for review in ({"root": "/Other/Movie"}, {"root": "/Movies/Movie", "signature": "invalid"},
+                       {"root": "/Movies/.."}, {"root": "/Movies/Movie", "overwrite": True}):
+            request["payload"]["library_review"] = review
+            with self.assertRaises(FeatureError):
+                await self.feature.download_capability(request)
+        with self.assertRaises(FeatureError):
+            await self.feature.storage_capability({
+                "method": "replace_reviewed_video", "payload": {"args": [{}, {}, "/Movies/Movie.mkv"]},
+                "context": {"caller_plugin_id": "search"},
+            })
+        self.assertFalse(self.runtime.tasks)
+
+    async def test_reviewed_work_directory_is_never_subject_to_download_cleanup(self):
+        self.client.wait_for_download = lambda *a, **kw: {"resource_name": "Movie", "info_hash": "hash-1"}
+        result = await self.feature.download_capability({
+            "method": "submit",
+            "payload": {
+                "link": "magnet:?xt=urn:btih:" + "a" * 40, "selected_path": "/Movies",
+                "operation_id": "operation", "chat_id": 10, "user_id": 1,
+                "media_metadata": media_metadata_v2(), "library_review": {"root": "/Movies/Movie"},
+            },
+            "context": {"idempotency_key": "preview", "caller_plugin_id": "search"},
+        })
+        await self.runtime.tasks.pop(result["job_id"])
+        self.assertEqual(self.host.events[-1][0], "download.failed")
+        self.assertIn("目录重叠", self.host.reports[-1]["status_text"])
+        self.assertFalse(self.client.deleted_files)
+
     async def test_conflicting_magnet_identities_cannot_create_a_job_or_manual_session(self):
         from telepiplex_plugin_sdk import FeatureError
 
@@ -3175,18 +3217,18 @@ class FeatureSourceContractTest(unittest.TestCase):
         commands = [item["name"] for item in manifest["commands"]]
         self.assertNotIn("config", commands)
         self.assertIn("auth", commands)
-        self.assertEqual(manifest["version"], "2.11.3")
+        self.assertEqual(manifest["version"], "2.12.0")
         self.assertEqual(manifest["optional_requires"], ["subtitle.caption"])
         self.assertEqual(manifest["host_api"], ">=1.11,<2.0")
         self.assertEqual(manifest["config_schema_version"], 1)
         self.assertEqual(manifest["state_schema_version"], 1)
-        self.assertEqual(project["project"]["version"], "2.11.3")
+        self.assertEqual(project["project"]["version"], "2.12.0")
         self.assertEqual(
             project["project"]["dependencies"][0],
             "telepiplex-plugin-sdk==2.9.0",
         )
-        self.assertIn("/tmp/download-2.11.3.tpx", readme)
-        self.assertNotIn("dist/download-2.11.3.tpx", readme)
+        self.assertIn("/tmp/download-2.12.0.tpx", readme)
+        self.assertNotIn("dist/download-2.12.0.tpx", readme)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

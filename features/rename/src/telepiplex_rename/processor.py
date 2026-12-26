@@ -285,12 +285,19 @@ def process_file_first_media(
                 "size": target_info.size,
             }
 
+    reviewed_videos = {}
+    if event.review_videos:
+        video_targets = {fact.source_id: targets[fact.source_id] for fact in facts
+                         if fact.media_kind == "video" and fact.source_id in targets}
+        if video_targets:
+            reviewed_videos = event.review_videos(video_targets)
     resolutions = plan_file_resolutions(
         facts,
         evidence,
         targets,
         identities,
         existing_targets=existing_targets,
+        reviewed_videos=reviewed_videos,
     )
     execution = execute_file_resolutions(
         storage,
@@ -337,6 +344,7 @@ def process_file_first_media(
         "successful_operations": successful_operations,
         "media_files_total": len(media_resolutions),
         "organized_files": execution.organized_files,
+        "replaced_videos": sum("video_replaced" in item.reason_codes for item in execution.outcomes),
         "canonical_no_ops": execution.canonical_no_ops,
         "kept_unresolved": sum(
             resolution.action == "keep_original"
@@ -487,6 +495,10 @@ def _public_file_results(file_first: dict) -> dict:
         result["ambiguity_explanation"] = dict(
             file_first.get("ambiguity_explanation") or {}
         )
+    if file_first.get("replaced_videos"):
+        result["replaced_videos"] = file_first["replaced_videos"]
+    if paths := [item["observed_path"] for item in files if "replacement_needs_review" in item["reason_codes"]]:
+        result["replacement_paths"] = paths
     return result
 
 
@@ -1047,6 +1059,8 @@ def _file_result_summary(files: dict, *, path: str = "") -> str:
         lines.append(f"无需更改 · {path}")
     if unchanged and (changed or not path):
         lines.append(f"{unchanged} 个文件无需更改。")
+    if replaced := files.get("replaced_videos"):
+        lines.append(f"已覆盖 {replaced} 个旧视频。")
     if kept:
         lines.append(f"{kept} 个文件无法识别，留在原目录。")
         names = [item["source_name"] for item in files.get("unresolved_files") or [] if item.get("source_name")]
@@ -1058,6 +1072,9 @@ def _file_result_summary(files: dict, *, path: str = "") -> str:
         lines.append(f"{conflicts} 个文件重名，未覆盖。")
     if failed:
         lines.append(f"{failed} 个文件整理失败，请核对原目录和目标目录。")
+    if paths := files.get("replacement_paths"):
+        lines.append("替换未完全确认，请在 115 核对以下位置。")
+        lines.extend(path[-450:] for path in paths[:3])
     if path and not changed and not unchanged and (kept or conflicts or failed):
         lines.append(path)
 

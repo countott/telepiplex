@@ -554,6 +554,20 @@ def _execute_one(
         _transition(journal, resolution, "verified", target, replay=True)
         return _outcome(resolution, "no_op", target, "target_identity_verified")
 
+    if resolution.action == "replace_video":
+        receipt = storage.replace_reviewed_video(
+            {"path": source, "file_id": resolution.source_id, **resolution.source_fingerprint},
+            resolution.reviewed_video, target,
+        )
+        if (isinstance(receipt, dict) and receipt.get("state") == "replaced"
+                and receipt.get("file_id") == resolution.source_id and receipt.get("path") == target):
+            _transition(journal, resolution, "verified", target)
+            return _outcome(resolution, "organized", target, "video_replaced")
+        check_path = receipt.get("check_path") if isinstance(receipt, dict) else None
+        reason = "replacement_needs_review" if check_path else "replacement_unconfirmed"
+        _transition(journal, resolution, "failed", check_path or source, reason=reason)
+        return _outcome(resolution, "failed", check_path or source, reason)
+
     if resolution.action == "recover_duplicate_copy":
         expected = dict(resolution.source_fingerprint or {})
         if not _matches_fingerprint(expected, target_info):

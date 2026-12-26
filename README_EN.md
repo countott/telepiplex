@@ -41,7 +41,7 @@ The automatic task ends with file organization. Plex scans are initiated separat
 | `sync` | Manually manage Plex scans and metadata enhancements | None | [Module guide](features/sync/README.md) |
 | `caption` | Chinese external subtitles after download, from a library, or by query | `download`, `search`, `rename` | [Module guide](features/caption/README.md) |
 
-Host 3.19.0 supports old and new Features together. Search 2.22.0 requires Host API 1.12. Download 2.11.3 and Rename 2.13.0 still support Host API 1.11. All three packages bundle SDK 2.9.0.
+Host 3.19.0 supports old and new Features together. Search 2.23.0 requires Host API 1.12. Download 2.12.0 and Rename 2.14.0 still support Host API 1.11. All three packages bundle SDK 2.9.0.
 
 For the complete search and organization flow, install `download → search → rename` in that order. Install `sync` as needed. Install `caption` after Rename to add external subtitle lookup before organization, library selection through `/caption` or `/caption scan`, and standalone `/caption Title Year` queries.
 
@@ -148,6 +148,10 @@ After you confirm a title, Telepiplex shows alternate cuts documented in the met
 Switch between 2160p, 1080p and “其他” (Other) to see the top eight releases in each tab. Telepiplex ranks releases using your `scoring` settings, then groups the selected releases under source headings. If a download link fails or cannot be matched to the selected release, the next eligible release takes its place when available. Select a release and confirm again to start the download.
 
 Select the episode range if needed, then select a release number. Check the original title and destination folder before choosing “确认下载” (Confirm download). After the download, `rename` organizes your files if enabled. Otherwise, Telepiplex shows the destination and tells you it skipped automatic organization.
+
+For confirmed works, the download confirmation shows existing videos in the expected 115 library folder. Confirming the download replaces the listed videos once the new files are verified, even if the extension changes. Only episodes actually mapped in the new download are eligible. Files moved to a local archive are outside this check.
+
+If organization finds a new or changed conflict, choose “确认覆盖” (Confirm replacement) or “停止整理” (Stop organizing). Stopping or waiting 30 minutes keeps both copies. Ambiguous matches and unverifiable files require manual review. This requires Download 2.12.0, Rename 2.14.0 and Search 2.23.0 or compatible newer versions.
 
 If you know the release name, try `/pr Interstellar 2014 2160p`. This searches the exact text you enter and skips title confirmation. The order by publication time stays fixed as you browse. Select the release and destination, then confirm the download.
 
@@ -322,9 +326,9 @@ The v3 main YAML stores directory references, shared credentials and one automat
 | --- | --- |
 | Host | `3.19.0` |
 | SDK | `2.9.0` |
-| `download` | `2.11.3` |
-| `search` | `2.22.0` |
-| `rename` | `2.13.0` |
+| `download` | `2.12.0` |
+| `search` | `2.23.0` |
+| `rename` | `2.14.0` |
 | `sync` | `2.2.2` |
 | `caption` | `1.12.2` |
 

@@ -1,5 +1,9 @@
 # download Feature
 
+2.12.0 接收 Search 的媒体库核对结果。仅接受 Rename 的视频替换请求，先将新视频移至目标目录，核对正式文件后才清理已确认的旧视频。
+
+Search 2.23.0 通过独立字段 `library_review` 传递核对摘要，Download 在 `download.completed` 中原样交给 Rename 2.14.0。下载位置与已核实的作品目录重叠时，在清理前停止。替换时检查新旧文件的 ID、大小和 SHA1，先让新视频在目标目录就位。同名时临时改名保留旧版，新版正式文件通过核验后才删除旧版。115 分步完成这些操作。发生中断或回执不明时，请核对原目录和目标目录里的 `telepiplex-new-`、`telepiplex-old-` 临时文件。
+
 2.11.3 115 拒绝文件请求时保留错误码 770004，停止批次中尚未发出的查询，方便 Rename 提示受阻位置。
 
 2.11.2 完成提示精简为“下载完成”。未自动整理时保留保存路径。片源规格可在搜索时查看。
@@ -32,7 +36,7 @@
 
 2.2.4 撤回 2.2.3 为矛盾分页和清理后文件树复核增加的自动读重试：现有日志不足以证明这是暂态问题，重复读取不能作为根因修复。保留当前目录与稳定排序查询、严格完整性检查、具体 Storage 错误码及不含文件名的分页诊断。清理后仍进行一次必要的完整复核；不一致时停止后续文件变更。下载已完成而复核失败会明确提示已有文件尚未整理。115 分页异常的根因仍待实际响应证据确认，本版本不宣称已修复该根因。
 
-当前版本为 `2.11.3`，随包提供 SDK `2.9.0`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.19.0`。
+当前版本为 `2.12.0`，随包提供 SDK `2.9.0`。支持外挂字幕持久化分块接收及 115 OpenAPI / OSS 上传；继续提供 download.provider 与 storage.provider。要求 Host API 1.11，本轮配套 Host `3.19.0`。
 
 2.2.2 区分路径查询返回的明确不存在与服务错误，使 Rename 能继续创建尚不存在的规范目录。批量查询失败直接上报，避免把查询失败当作不存在；身份不明时仍停止文件变更。
 
@@ -55,7 +59,7 @@
 纯本地验证构建（不读取 Git 元数据）：
 
 ```bash
-python tools/build_feature.py features/download /tmp/download-2.11.3.tpx \
+python tools/build_feature.py features/download /tmp/download-2.12.0.tpx \
   --repository local/telepiplex --branch main \
   --commit 0000000000000000000000000000000000000000
 ```

@@ -212,7 +212,7 @@ class RawSearch:
         )
         return {"actions": [], "operation": view}
 
-    def callback(self, action, plan_id, stored, arguments):
+    async def callback(self, action, plan_id, stored, arguments):
         feature = self.feature
         operation = feature.operations[stored["operation_id"]]
         if stored.get("selection_frozen"):
@@ -270,7 +270,7 @@ class RawSearch:
             directories = stored["raw_directories"]
             index = self._index(value, len(directories))
             stored["selected_path"] = directories[index]["path"]
-            return feature._preview_release(
+            return await feature._preview_release(
                 plan_id, stored, stored["raw_selected_release"],
             )
         raise FeatureError("invalid_callback", "raw search callback is invalid")

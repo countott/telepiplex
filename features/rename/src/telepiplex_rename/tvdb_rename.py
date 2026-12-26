@@ -117,6 +117,24 @@ def _display_folder(chinese_title: str, english_title: str, year: str) -> str:
     return f"{title} ({year})" if title else ""
 
 
+def confirmed_series_target(selected_path: str, identity: dict) -> tuple[str, str]:
+    """Return the same work directory and title for preview and organization."""
+    chinese = sanitize_target_name(identity.get("title_zh"))
+    title = sanitize_target_name(identity.get("naming_title", identity.get("title_en")))
+    year = naming_year(identity, series=True)
+    if not (title or chinese) or not year:
+        return "", ""
+    return _join_path(selected_path, _display_folder(chinese, title, year)), title or chinese
+
+
+def season_directory(title: str, season: int) -> str:
+    return f"{title} Season {season:02d}"
+
+
+def episode_stem(title: str, season: int, episode: int) -> str:
+    return f"{title} {_episode_marker_text(season, episode)}"
+
+
 def _target_root(selected_path: str, metadata: dict, ai_plan: dict) -> str:
     series_name = sanitize_target_name(ai_plan.get("series_name") or metadata.get("english_title") or metadata.get("query"))
     chinese_title = sanitize_target_name(metadata.get("chinese_title"))
@@ -300,29 +318,23 @@ def build_confirmed_rename_plan(
     source_lookup = _source_index(file_tree)
     source_video_paths = {node["relative_path"] for node in _video_file_nodes(file_tree)}
     if is_v2:
-        chinese_title = sanitize_target_name(identity.get("title_zh"))
-        english_title = sanitize_target_name(
-            identity.get("naming_title", identity.get("title_en"))
-        )
+        target_root, series_name = confirmed_series_target(selected_path, identity)
+        if not target_root:
+            return None
     else:
         chinese_title, english_title = (
             sanitize_target_name(title)
             for title in series_titles(media_metadata)
         )
-    series_name = english_title or chinese_title
-    year_identity = identity
-    if not is_v2:
+        series_name = english_title or chinese_title
+        year_identity = identity
         target_series = (media_metadata.get("relation") or {}).get("target_series") or {}
         if target_series.get("chinese_title") or target_series.get("english_title"):
             year_identity = target_series
-    year = naming_year(year_identity, series=True)
-    if not series_name or not year:
-        return None
-
-    target_root = _join_path(
-        selected_path,
-        _display_folder(chinese_title, english_title, year),
-    )
+        year = naming_year(year_identity, series=True)
+        if not series_name or not year:
+            return None
+        target_root = _join_path(selected_path, _display_folder(chinese_title, english_title, year))
     operations = []
     video_targets = {}
     seen_sources = set()
@@ -344,13 +356,10 @@ def build_confirmed_rename_plan(
             continue
 
         source_relative_path = source_node["relative_path"]
-        marker = _episode_marker_text(season, episode)
         suffix = PurePosixPath(source_relative_path).suffix
-        rename_to = f"{series_name} {marker}{suffix}"
-        target_dir = _join_path(target_root, f"{series_name} Season {season:02d}")
-        target_relative_path = _join_path(
-            f"{series_name} Season {season:02d}", rename_to
-        )
+        rename_to = episode_stem(series_name, season, episode) + suffix
+        target_dir = _join_path(target_root, season_directory(series_name, season))
+        target_relative_path = _join_path(season_directory(series_name, season), rename_to)
         resolved_path = _join_path(target_dir, rename_to)
         if source_relative_path in seen_sources or resolved_path in seen_targets:
             continue

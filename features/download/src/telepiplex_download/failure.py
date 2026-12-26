@@ -91,6 +91,7 @@ def classify_download_failure(exc: Exception, *, stage: str) -> DownloadFailure:
         summary, remedy = {
             "no_video": ("没有符合要求的视频。", "请核对 /config 中的最小视频体积。"),
             "ambiguous": ("无法确定要保留哪个视频。", "文件已保留，请在 115 核对。"),
+            "library_overlap": ("下载位置与作品目录重叠，已停止清理。", "请在 115 核对新旧文件。"),
             "changed": ("文件已变化，未删除。", "请在 115 重新核对。"),
         }.get(exc.reason, ("文件清理未完成。", "请先在 115 核对剩余文件。"))
         return DownloadFailure(

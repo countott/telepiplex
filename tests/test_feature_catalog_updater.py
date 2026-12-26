@@ -202,12 +202,12 @@ class FeatureCatalogUpdaterTest(unittest.TestCase):
         new = release(self.root, "search")
         catalog = merge_feature_release(None, old, "local/telepiplex", "search-v2.11.2")
         catalog = merge_feature_release(catalog, previous, "local/telepiplex", "search-v2.18.0")
-        catalog = merge_feature_release(catalog, new, "local/telepiplex", "search-v2.22.0")
+        catalog = merge_feature_release(catalog, new, "local/telepiplex", "search-v2.23.0")
         path = self.root / "catalog.yaml"
         path.write_text(yaml.safe_dump(catalog))
         reader = PluginCatalog(path, self.root / "cache")
         for host, version, artifact in (
-            ("1.10", "2.11.2", old), ("1.11", "2.18.0", previous), ("1.12", "2.22.0", new),
+            ("1.10", "2.11.2", old), ("1.11", "2.18.0", previous), ("1.12", "2.23.0", new),
         ):
             update, = asyncio.run(reader.available_updates({"search": "2.11.1"}, host))
             self.assertEqual(update.target_version, version)

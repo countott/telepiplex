@@ -147,6 +147,10 @@ Wikipedia、Wikidata、豆瓣和 AniList 不需要 API Key。search 没有 AI �
 
 选好下载范围后，点击片源编号，核对片源标题和 115 保存目录。点击“确认下载”才会提交。下载完成后，已启用的 `rename` 会整理文件。未安装或未启用时，消息会显示“已下载，未自动整理”和保存目录。
 
+**换片源时，先看确认页的覆盖提示。** 普通搜索选中片源后，Telepiplex 按整理后的目录和文件名检查 115。已有同一电影或同一集时，确认页会列出旧视频和大小。点击“确认下载”后，整理时默认覆盖已告知且未变化的对应视频，即使扩展名不同。合集只替换实际下载到且能对应的集数。已移到本地的文件不参与检查。
+
+如果整理时才发现已有视频，或文件在下载期间发生变化，会先显示“确认覆盖”和“停止整理”。停止或等待 30 分钟超时都会保留新旧视频。无法可靠核对文件或同一目标已有多个版本时，保留文件供手动核对。此功能需要 Download 2.12.0、Rename 2.14.0 和 Search 2.23.0 或更高兼容版本。
+
 如果已有片源名称，可用 `/pr Interstellar 2014 2160p` 按原文搜索。这个命令会跳过作品确认。同一批结果的时间顺序不会随等待时间改变。选择片源和保存目录后，仍需点击“确认下载”。
 
 确认后，Telepiplex 会先获取下载链接。如果链接失效、解析超时或与已知的片源标识不符，会返回本次结果。请重新选择并确认，补位片源不会自动下载。
@@ -320,9 +324,9 @@ Host API 1.12 支持按 Search 包的配置上限转换旧的片源数量。Host
 | --- | --- |
 | Host | `3.19.0` |
 | SDK | `2.9.0` |
-| `download` | `2.11.3` |
-| `search` | `2.22.0` |
-| `rename` | `2.13.0` |
+| `download` | `2.12.0` |
+| `search` | `2.23.0` |
+| `rename` | `2.14.0` |
 | `sync` | `2.2.2` |
 | `caption` | `1.12.2` |
 
@@ -338,7 +342,7 @@ Search 按评分在每个分辨率中选出前 8 条片源，再按来源分组�
 
 Host 3.19.0 会预检 v2 主配置，能保留现有行为时自动迁移至 v3。若有歧义，原文件保留，可在 Telegram /config 查看字段、修复并重试。兼容的插件仍可管理和更新。回滚代码时保留最新授权和设置，不能无损转换时拒绝导出旧 Host 配置。
 
-Search 2.22.0 要求 Host API 1.12。Download 2.11.3 和 Rename 2.13.0 仍支持 Host API 1.11。三个包均提供 SDK 2.9.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
+Search 2.23.0 要求 Host API 1.12。Download 2.12.0 和 Rename 2.14.0 仍支持 Host API 1.11。三个包均提供 SDK 2.9.0。交接未确认时可在原会话点击“取消后续处理”，已下载内容保留。用 `/caption` 回复提示补字幕的结果消息，可查看明细或核对未完成的视频。详见 [Caption 说明](features/caption/README.md)、[迭代 11–15 验证记录](archive/audits/2026-12-17-iterations-11-15.md) 和 [迭代 16–20 验证记录](archive/audits/2026-12-18-iterations-16-20.md)。
 
 `main` 是 Core/Host 与五个 Feature 的有效源码分支。Host 使用 `telepiplex-v<semver>` tag，发布前验证提交已包含在远端 `main`；正式流水线生成 `ghcr.io/<owner>/telepiplex:<semver>` 与 `latest` 镜像，创建标题为 `Telepiplex <semver>` 的 GitHub Release 并强制设为 **Latest**。普通 `main` push 不更新正式镜像或 Latest 入口。
 

@@ -131,7 +131,7 @@ from .release_gate import gate_releases
 from .release_identity import confirmed_releases, expected_info_hash, stable_release_id, IncrementalReleases
 from .release_report import (
     MAX_RELEASES_PER_RESOLUTION, ReleasePage, circled_number, display_versions,
-    release_confirmation, release_page_key,
+    library_notice, release_confirmation, release_page_key,
 )
 from .release_score import rank_releases
 from .raw_search import RawSearch
@@ -1610,12 +1610,14 @@ class SearchFeature:
                 stored["selection_frozen"] = False
                 return self._start_submission_task(plan_id, stored, pending_id)
             stored.pop("pending_release_id", None)
+            stored.pop("library_review", None)
+            stored.pop("library_notice", None)
             stored["selection_frozen"] = False
             if stored.get("kind") == "raw":
                 return self.raw_search.present(plan_id, stored)
             return self._show_release_page(plan_id, stored)
         if stored.get("kind") == "raw" and action != "cancel":
-            return self.raw_search.callback(action, plan_id, stored, parts[2:])
+            return await self.raw_search.callback(action, plan_id, stored, parts[2:])
         if action == "edition":
             return self._edition_callback(plan_id, stored, payload)
         if action == "release_page":
@@ -1766,7 +1768,7 @@ class SearchFeature:
         if action == "placement" and len(parts) == 3:
             return self._placement_callback(plan_id, stored, parts[2])
         if action == "release" and len(parts) == 3:
-            return self._preview_release(plan_id, stored, parts[2])
+            return await self._preview_release(plan_id, stored, parts[2])
         raise FeatureError("invalid_callback", "search callback action is invalid")
 
     def _start_plan_task(
@@ -2336,7 +2338,33 @@ class SearchFeature:
             details=view["data"],
         )}
 
-    def _preview_release(self, plan_id, stored, release_id):
+    async def _check_library(self, plan_id, stored, release_id):
+        request = {
+            "selected_path": stored["selected_path"],
+            "media_metadata": deepcopy(stored["confirmed_contract"]),
+            "operation_id": stored["operation_id"],
+            "job_id": f"{plan_id}:release:{release_id}",
+        }
+        try:
+            async with asyncio.timeout(12):
+                result = await self.host.call_capability(
+                    "media.rename", "preview_library", request, deadline=11,
+                )
+            if not result["root"].startswith(request["selected_path"].rstrip("/") + "/"):
+                raise ValueError("library destination does not match the selection")
+            if result["status"] in {"ambiguous", "unsupported", "unchecked"}:
+                return {"root": result["root"]}, library_notice(result)
+            if (result["status"] != "checked" or type(result["count"]) is not int or result["count"] < 0
+                    or not re.fullmatch("[0-9a-f]{64}", result["signature"])
+                    or len(result["examples"]) != min(3, result["count"])):
+                raise ValueError("invalid library preview")
+            return {"root": result["root"], "signature": result["signature"]}, library_notice(result)
+        except Exception as exc:
+            if getattr(exc, "code", "") in {"capability_unavailable", "method_not_allowed"}:
+                return {}, "未核对 115 媒体库，请在 /plugin 启用或更新整理模块。"
+            return {}, library_notice({"status": "unchecked"})
+
+    async def _preview_release(self, plan_id, stored, release_id):
         operation = self.operations[stored["operation_id"]]
         if stored.get("selection_frozen"):
             return {"actions": [], "operation": self._operation_view(operation)}
@@ -2349,8 +2377,15 @@ class SearchFeature:
             stored["release_page"] = release_page_key(item)
         stored.update(pending_release_id=release_id, selection_frozen=True, release_search_stopped=True)
         self._cancel_release_tasks(stored)
+        if stored.get("kind") != "raw" and stored.get("confirmed_contract"):
+            review, notice = await self._check_library(plan_id, stored, release_id)
+            if (self.plans.get(plan_id) is not stored or stored.get("pending_release_id") != release_id
+                    or operation.get("state") not in {"running", "awaiting_input"}):
+                return {"actions": [], "operation": self._operation_view(operation)}
+            stored.update(library_review=review, library_notice=notice)
         enrichment = stored.get("_spec_enrichment")
         preview = release_confirmation(plan_id, release_id, item, stored.get("selected_path") or "",
+                                       notice=stored.get("library_notice", ""),
                                        file_specs=enrichment.completed.get(release_id) if enrichment else None)
         return {"actions": [], "operation": self._advance_operation(
             stored["operation_id"], state="awaiting_input", stage="release_confirmation",
@@ -2395,7 +2430,7 @@ class SearchFeature:
             enrichment = stored.get("_spec_enrichment")
             preview = release_confirmation(
                 plan_id, release_id, release_by_id[release_id], stored.get("selected_path") or "",
-                notice="未提交下载，请重试或返回结果。",
+                notice="\n".join(filter(None, (stored.get("library_notice"), "未提交下载，请重试或返回结果。"))),
                 file_specs=enrichment.completed.get(release_id) if enrichment else None,
             )
             restored = self._advance_operation(
@@ -5014,6 +5049,8 @@ class SearchFeature:
         self._display_ranked_releases(stored, remaining)
         stored["selection_frozen"] = False
         stored.pop("selected_release_id", None)
+        stored.pop("library_review", None)
+        stored.pop("library_notice", None)
         if runtime_context.logger:
             runtime_context.logger.warning(
                 "search_release_resolution "
@@ -5136,6 +5173,8 @@ class SearchFeature:
         try:
             metadata = {"media_metadata": contract} if contract is not None else {}
             if contract is not None:
+                if "library_review" in stored:
+                    metadata["library_review"] = deepcopy(stored["library_review"])
                 context = build_subtitle_context(
                     stored.get("private_confirmed_contract") or {},
                     stored.get("selected_candidate") or {},

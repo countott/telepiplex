@@ -263,12 +263,17 @@ def series_ranked_search_plan():
 class FakeHost:
     def __init__(self):
         self.calls = []
+        self.library_checks = []
         self.reports = []
         self.milestones = []
         self.segments_sealed = []
         self.timeline = []
 
     async def call_capability(self, capability, method, payload, **kwargs):
+        if (capability, method) == ("media.rename", "preview_library"):
+            self.library_checks.append(payload)
+            return {"status": "checked", "root": payload["selected_path"] + "/fixture",
+                    "signature": "b" * 64, "count": 0, "examples": []}
         self.timeline.append(("capability", capability, method))
         self.calls.append((capability, method, payload, kwargs))
         return {"accepted": True, "job_id": "download-1"}
@@ -3122,18 +3127,55 @@ class SearchFeatureTest(unittest.IsolatedAsyncioTestCase):
         preview = await self.feature.callback(request)
         self.assertEqual(preview["operation"]["stage"], "release_confirmation")
         self.assertEqual(preview["operation"]["segment"]["role"], "search")
+        self.assertEqual(self.host.library_checks, [{
+            "media_metadata": stored["confirmed_contract"], "selected_path": "/Movies",
+            "operation_id": stored["operation_id"], "job_id": f"{plan_id}:release:{release_id}",
+        }])
         self.assertIn(stored["release_by_id"][release_id]["title"], preview["operation"]["status_text"])
         self.assertFalse(any(key.startswith("search-submit-") for key in self.runtime.tasks))
         forged = await self.feature.callback({"payload": f"release_confirm:{plan_id}:{release_id}", "user_id": 2, "chat_id": 10})
         self.assertEqual(forged["session"]["state"], "close")
         returned = await self.feature.callback({"payload": f"release_back:{plan_id}", "user_id": 1, "chat_id": 10})
         self.assertEqual(returned["operation"]["stage"], "release_selection")
+        self.assertNotIn("library_review", stored)
         self.assertEqual(self.host.calls, [])
         stale = await self.feature.callback({"payload": f"release_confirm:{plan_id}:{release_id}", "user_id": 1, "chat_id": 10})
         self.assertEqual(stale["operation"]["stage"], "release_selection")
         await self.feature.callback(request)
+        self.assertEqual(len(self.host.library_checks), 2)
         with self.assertRaises(FeatureError):
             await self.feature.callback({"payload": f"release_confirm:{plan_id}:wrong-id", "user_id": 1, "chat_id": 10})
+        self.assertEqual(self.host.calls, [])
+
+    async def test_library_lookup_failure_and_exit_cannot_reuse_a_preview(self):
+        plan_id = await self._prepare_search()
+        owner = {"user_id": 1, "chat_id": 10}
+        await self.feature.callback(dict(owner, payload=f"confirm:{plan_id}"))
+        await self.runtime.run("search-releases-")
+        stored = self.feature.plans[plan_id]
+        release_id = next(iter(stored["release_by_id"]))
+        request = dict(owner, payload=f"release:{plan_id}:{release_id}")
+        with patch.object(self.host, "call_capability", AsyncMock(side_effect=TimeoutError)):
+            preview = await self.feature.callback(request)
+        self.assertIn("暂时无法核对", preview["operation"]["status_text"])
+        self.assertEqual(stored["library_review"], {})
+        await self.feature.callback(dict(owner, payload=f"release_back:{plan_id}"))
+        waiting, resume = asyncio.Event(), asyncio.Event()
+
+        async def lookup(*args, **kwargs):
+            waiting.set()
+            await resume.wait()
+            return {"status": "checked", "root": "/Movies/Test", "signature": "d" * 64,
+                    "count": 1, "examples": [{"name": "Test.mkv", "size": 1024**3}]}
+
+        with patch.object(self.host, "call_capability", lookup):
+            task = asyncio.create_task(self.feature.callback(request))
+            await asyncio.wait_for(waiting.wait(), 1)
+            await self.feature.callback(dict(owner, payload=f"cancel:{plan_id}"))
+            resume.set()
+            late = await task
+        self.assertEqual(late["operation"]["state"], "cancelled")
+        self.assertNotIn("keyboard", late["operation"]["details"])
         self.assertEqual(self.host.calls, [])
 
     async def test_selected_release_calls_download_provider_with_canonical_contract(self):
@@ -7229,9 +7271,9 @@ class FeatureSourceContractTest(unittest.TestCase):
             (ROOT / "pyproject.toml").read_text(encoding="utf-8")
         )
 
-        self.assertEqual(manifest["version"], "2.22.0")
+        self.assertEqual(manifest["version"], "2.23.0")
         self.assertEqual(manifest["host_api"], ">=1.12,<2.0")
-        self.assertEqual(project["project"]["version"], "2.22.0")
+        self.assertEqual(project["project"]["version"], "2.23.0")
         self.assertEqual(
             project["project"]["dependencies"][0],
             "telepiplex-plugin-sdk==2.9.0",
@@ -7265,14 +7307,14 @@ class FeatureSourceContractTest(unittest.TestCase):
 
     def test_readme_build_example_uses_current_version(self):
         source = (ROOT / "README.md").read_text(encoding="utf-8")
-        self.assertIn("/tmp/search-2.22.0.tpx", source)
+        self.assertIn("/tmp/search-2.23.0.tpx", source)
         self.assertIn("豆瓣", source)
         self.assertIn("用户确认", source)
         self.assertIn("不调用 AI", source)
         self.assertIn("Wikipedia", source)
         self.assertIn("TVDB", source)
         self.assertIn("Rename", source)
-        self.assertNotIn("dist/search-2.22.0.tpx", source)
+        self.assertNotIn("dist/search-2.23.0.tpx", source)
 
     def test_source_has_no_host_telegram_or_init_imports(self):
         forbidden = []

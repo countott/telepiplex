@@ -23,11 +23,15 @@ class EpisodePack115(Memory115):
         return True
 
 
-@pytest.mark.parametrize("lose_submission_response,large_tree,ongoing", [
-    (False, False, False), (True, False, False), (False, True, False),
-    pytest.param(False, False, True, id="ongoing-8-of-22"),
+@pytest.mark.parametrize("lose_submission_response,large_tree,ongoing,library", [
+    (False, False, False, ""), (True, False, False, ""), (False, True, False, ""),
+    pytest.param(False, False, True, "", id="ongoing-8-of-22"),
+    pytest.param(False, False, False, "existing", id="replace-reviewed-movie"),
+    pytest.param(False, False, True, "existing", id="replace-only-covered-episodes"),
+    pytest.param(False, False, False, "late", id="confirm-new-conflict"),
+    pytest.param(False, False, False, "changed", id="stop-changed-conflict"),
 ])
-def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch, lose_submission_response, large_tree, ongoing):
+def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch, lose_submission_response, large_tree, ongoing, library):
     runtimes = ("download", "search", "rename") + (("caption",) if ongoing else ())
     for name in (*runtimes, "sync"):
         monkeypatch.syspath_prepend(str(ROOT / "features" / name / "src"))
@@ -146,7 +150,9 @@ def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch
                                "capabilities": {"media.search": features["search"].metadata_capability}},
                     "download": {"capabilities": {"download.provider": features["download"].download_capability,
                                                   "storage.provider": features["download"].storage_capability}},
-                    "rename": {"events": {"download.completed": features["rename"].download_completed}},
+                    "rename": {"events": {"download.completed": features["rename"].download_completed},
+                               "callbacks": {"rename": features["rename"].callback},
+                               "capabilities": {"media.rename": features["rename"].rename_capability}},
                 }
                 if ongoing:
                     from telepiplex_caption.service import CaptionFeature
@@ -194,10 +200,54 @@ def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch
                 selected_link = selected_release["magnet_url"]
                 selected_path = stored["selected_path"]
                 release_receipt = {key: selected_release[key] for key in ("title", "indexer", "size")}
-                await click(f"release:{plan_id}:{release_id}")
+                old = (f"{selected_path}/梦响年代 (2026) ⋯ Tantara/Tantara Season 01/Tantara S01E01.mp4"
+                       if ongoing else f"{selected_path}/冰血暴 (1996) ⋯ Fargo/Fargo.mkv")
+
+                def seed_old(path):
+                    storage.create_dir_recursive(str(Path(path).parent))
+                    storage._put(path, directory=False)
+                    storage.nodes[path]["sha1"] = "c" * 40
+
+                if library in {"existing", "changed"}:
+                    seed_old(old)
+                    if ongoing:
+                        seed_old(old.replace("E01", "E09"))
+                preview = await click(f"release:{plan_id}:{release_id}")
+                notice = preview["operation"]["status_text"]
+                if library in {"existing", "changed"}:
+                    assert Path(old).name in notice and "覆盖" in notice, notice
+                    assert "E09" not in notice
+                else:
+                    assert "覆盖" not in notice, notice
+                assert preview["operation"]["details"]["keyboard"][0][0]["text"] == "确认下载"
                 assert not storage.added
+                assert not storage.writes
+                if library == "late":
+                    seed_old(old)
+                if library == "changed":
+                    storage.nodes[old]["sha1"] = "d" * 40
                 await click(f"release_confirm:{plan_id}:{release_id}")
                 await drain("download")
+                if library in {"late", "changed"}:
+                    async with asyncio.timeout(8):
+                        while harness.coordinator.get(operation_id).stage != "replacement_confirmation":
+                            await asyncio.sleep(0.01)
+                    prompt = harness.coordinator.get(operation_id)
+                    assert Path(old).name in prompt.status_text
+                    buttons = prompt.details["keyboard"][0]
+                    action = buttons[int(library == "changed")]["callback_data"].removeprefix("rename:")
+                    assert not any(write[0] in {"rename", "move", "delete"} for write in storage.writes)
+                    for user in (2, 1):
+                        result = await clients["rename"].request("callback.dispatch", {
+                            "namespace": "rename", "payload": action, "chat_id": 10, "user_id": user,
+                        }, deadline=10)
+                        assert bool(result["actions"]) == (user == 2)
+                    if library == "changed":
+                        await drain("rename")
+                        assert harness.coordinator.get(operation_id).state == "cancelled"
+                        assert storage.nodes[old]["sha1"] == "d" * 40
+                        assert sum(not node["is_dir"] for node in storage.nodes.values()) == 2
+                        return
                 # The large snapshot now verifies and cleans 1000 formerly
                 # retained empty branches through the real RPC boundary.
                 async with asyncio.timeout(180 if large_tree else 60):
@@ -230,7 +280,15 @@ def test_real_features_confirm_v2_download_and_rename_once(tmp_path, monkeypatch
                     assert storage.tree_reads == 2  # Retain independent post-cleanup verification.
                 assert frame_sizes and max(frame_sizes) <= 1_048_576
                 videos = [(path, node) for path, node in storage.nodes.items() if not node["is_dir"]]
+                if library:
+                    assert renamed["result"]["file_results"]["replaced_videos"] == 1
+                    assert "已覆盖 1 个旧视频" in harness.coordinator.get(operation_id).status_text
+                    assert all("telepiplex-" not in path for path, _ in videos)
                 if ongoing:
+                    if library:
+                        assert old not in storage.nodes
+                        assert storage.nodes[old.replace("E01", "E09")]["sha1"] == "c" * 40
+                        videos = [(p, n) for p, n in videos if "E09" not in p]
                     assert {Path(path).name for path, _ in videos} == {
                         f"Tantara S01E{n:02d}.mkv" for n in range(1, 9)}
                     queries = [call.args[0] for call in retrieve.await_args_list]

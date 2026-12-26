@@ -113,6 +113,25 @@ def _seed_status(item: dict) -> str:
     return f"{status}　{counts}"
 
 
+def library_notice(result):
+    if result["status"] == "unchecked":
+        return "暂时无法核对 115 媒体库。整理时如有重名视频，会先请你确认。"
+    count = result["count"]
+    if not count:
+        return ""
+    if result["status"] == "ambiguous":
+        return f"115 媒体库已有 {count} 个视频。存在多个版本，无法自动覆盖。"
+    if result["status"] == "unsupported":
+        return f"115 媒体库已有 {count} 个视频。请更新下载模块后再尝试覆盖。"
+    examples = "、".join(
+        f"{_clip(video['name'], 100)}（{size_label(video['size'])}）"
+        for video in result["examples"][:3]
+    )
+    if count > 3:
+        examples += f" 等 {count} 个视频"
+    return f"115 媒体库已有 {examples}。\n下载成功后将覆盖对应的旧视频。"
+
+
 def release_confirmation(plan_id: str, release_id: str, item: dict, selected_path: str, *,
                          notice="", file_specs=None) -> dict:
     """Expose the original provider facts before any download is submitted."""

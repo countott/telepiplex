@@ -1,6 +1,6 @@
 plugin_id: search
 name: search
-version: 2.22.0
+version: 2.23.0
 host_api: ">=1.12,<2.0"
 entry_point: telepiplex_search.runtime:main
 provides:
@@ -8,6 +8,8 @@ provides:
     exclusive: true
 requires:
   - download.provider
+optional_requires:
+  - media.rename
 subscribes: []
 publishes: []
 commands:

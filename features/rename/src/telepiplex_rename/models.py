@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Any
 
 
@@ -29,6 +30,7 @@ class DownloadCompletedEvent:
     storage: Any = None
     movie_targets: dict[str, str] | None = None
     inventory_directories: InventoryDirectories | None = None
+    review_videos: Callable | None = None
 
 
 @dataclass
